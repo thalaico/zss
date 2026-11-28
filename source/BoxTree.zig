@@ -272,7 +272,7 @@ pub const PercentWidth = union(enum) {
     }
 };
 
-pub const IntrinsicFlags = packed struct(u8) {
+pub const IntrinsicFlags = packed struct(u16) {
         width: enum(u2) { auto, fixed, percentage } = .auto,
         margin_start_auto: bool = false,
         margin_end_auto: bool = false,
@@ -281,7 +281,11 @@ pub const IntrinsicFlags = packed struct(u8) {
         /// A replaced element whose `auto` height is its used width through its
         /// natural ratio (CSS 2.1 §10.6.2): a new width gives a new height.
         replaced_auto_height: bool = false,
-        _: u1 = 0,
+        /// `margin-top` / `margin-bottom: auto` (a flex item's absorb free space,
+        /// CSS Flexbox §8.1; zero elsewhere).
+        margin_top_auto: bool = false,
+        margin_bottom_auto: bool = false,
+        _: u7 = 0,
     };
 
     pub const Block = struct {

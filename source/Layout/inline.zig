@@ -1161,9 +1161,17 @@ fn shapeRun(buffer: *hb.hb_buffer_t, font: *hb.hb_font_t, text: []const u8) ![]c
     assert(glyph_count == pos_count);
     const glyphs = try arena.alloc(ShapedGlyph, glyph_count);
     // The advances as HarfBuzz gives them (16.16, kerning / GPOS included);
-    // layout units are given out per text item (`ItemAdvance`).
+    // layout units are given out per text item (`ItemAdvance`). A web font's are
+    // whole pixels, as Blink positions glyphs without subpixel positioning
+    // (`Fonts.createHintedHbFont`).
+    const whole_px = Fonts.wholePixelAdvances(font);
     for (glyphs, 0..) |*g, i| {
-        g.* = .{ .index = glyph_infos[i].codepoint, .advance = glyph_positions[i].x_advance, .cluster = glyph_infos[i].cluster };
+        var advance = glyph_positions[i].x_advance;
+        if (whole_px) {
+            const px: i32 = Fonts.hb_units_per_px;
+            advance = @intCast(std.math.clamp(@divFloor(@as(i64, advance) + px / 2, px) * px, std.math.minInt(i32), std.math.maxInt(i32)));
+        }
+        g.* = .{ .index = glyph_infos[i].codepoint, .advance = advance, .cluster = glyph_infos[i].cluster };
     }
     try shape_cache.put(arena, .{ .font = key.font, .text = try arena.dupe(u8, text) }, glyphs);
     return glyphs;

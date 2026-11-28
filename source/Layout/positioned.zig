@@ -131,7 +131,14 @@ fn place(
     const mb = margins.bottom;
 
     // Width.
-    if (flags.width == .auto) {
+    if (flags.width == .percentage) {
+        // A percentage is of the containing block's padding box (CSS 2.1 §10.2,
+        // §10.1 rule 4) as it is now: box generation resolved it against what was
+        // known then (a flex item's width is not, before its container's layout).
+        const bo_w = view.items(.box_offsets)[index];
+        const content_w = relayout.usedInlineSize(env, view, index, cb.size.w).content_w;
+        relayout.resizeItem(layout, view, subtree_id, index, content_w +| (bo_w.border_size.w -| bo_w.content_size.w));
+    } else if (flags.width == .auto) {
         const border_w = if (left != null and right != null)
             @max(0, cb.size.w -| left.? - right.? - ml -| mr)
         else blk: {
@@ -143,7 +150,41 @@ fn place(
     }
     // Height.
     const bo = &view.items(.box_offsets)[index];
-    if (flags.height_auto and top != null and bottom != null) {
+    if (!flags.height_auto) {
+        // A percentage height, likewise against the final containing block
+        // (§10.5: it has a height here even when the block's own is auto).
+        if (computer.committedValue(.box_gen, .content_height, node)) |ch| {
+            const percent: ?Unit = switch (ch.height) {
+                .percentage => |p| solve.positivePercentage(p, cb.size.h),
+                .calc => |c| if (solve.calcHasPercentage(env, c)) solve.positiveCalc(env, c, cb.size.h) else null,
+                else => null,
+            };
+            if (percent) |resolved| {
+                const edges = bo.border_size.h -| bo.content_size.h;
+                const min_h: Unit = switch (ch.min_height) {
+                    .px => |v| solve.positiveLength(.px, v),
+                    .percentage => |p| solve.positivePercentage(p, cb.size.h),
+                    .calc => |c| solve.positiveCalc(env, c, cb.size.h) orelse 0,
+                    else => 0,
+                };
+                const max_h: Unit = switch (ch.max_height) {
+                    .px => |v| solve.positiveLength(.px, v),
+                    .percentage => |p| solve.positivePercentage(p, cb.size.h),
+                    .calc => |c| solve.positiveCalc(env, c, cb.size.h) orelse std.math.maxInt(Unit),
+                    else => std.math.maxInt(Unit),
+                };
+                // `box-sizing: border-box` sizes (and their limits) are of the border box.
+                const box_edges: Unit = if (flags.border_box) edges else 0;
+                const content_h = solve.clampSize(
+                    @max(0, resolved -| box_edges),
+                    @max(0, min_h -| box_edges),
+                    if (max_h == std.math.maxInt(Unit)) max_h else @max(0, max_h -| box_edges),
+                );
+                bo.content_size.h = content_h;
+                bo.border_size.h = content_h +| edges;
+            }
+        }
+    } else if (top != null and bottom != null) {
         const border_h = @max(0, cb.size.h -| top.? - bottom.? - mt -| mb);
         const edges = bo.border_size.h -| bo.content_size.h;
         bo.border_size.h = border_h;

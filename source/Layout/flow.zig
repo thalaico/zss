@@ -324,6 +324,8 @@ pub fn intrinsicFlags(env: *const zss.Environment, specified: BlockComputedSizes
         },
         .margin_start_auto = specified.horizontal_edges.margin_left == .auto,
         .margin_end_auto = specified.horizontal_edges.margin_right == .auto,
+        .margin_top_auto = specified.vertical_edges.margin_top == .auto,
+        .margin_bottom_auto = specified.vertical_edges.margin_bottom == .auto,
         .height_auto = specified.content_height.height == .auto,
         .border_box = specified.content_width.box_sizing == .border_box,
     };
@@ -1343,6 +1345,20 @@ pub fn offsetChildBlocksFlex(
         }
     }
 
+    // An auto margin is zero until alignment gives it free space (§9.5 step 12,
+    // §9.6 step 13); a layout before this one may have left its share in it.
+    for (children[0..child_count]) |child_idx| {
+        const flags = subtree.items(.intrinsic)[child_idx];
+        if (flags.margin_start_auto or flags.margin_end_auto) {
+            const m = subtree.items(.margins)[child_idx];
+            setHorizontalMargins(subtree, child_idx, if (flags.margin_start_auto) 0 else m.left, if (flags.margin_end_auto) 0 else m.right);
+        }
+        if (flags.margin_top_auto or flags.margin_bottom_auto) {
+            const m = subtree.items(.margins)[child_idx];
+            setVerticalMargins(subtree, child_idx, if (flags.margin_top_auto) 0 else m.top, if (flags.margin_bottom_auto) 0 else m.bottom);
+        }
+    }
+
     // --- Phase 1b (§9.2 step 2, §9.4 step 11): cross sizes of column items ---
     // A column item's height (its main size) depends on its width, so the
     // width is settled first. An item that stretches (`align-self: stretch`
@@ -1494,7 +1510,8 @@ pub fn offsetChildBlocksFlex(
         if (!any_non_stretch) {
             for (0..child_count) |ci| {
                 const s = subtree.items(.align_self)[children[ci]];
-                if (s != .auto and s != .stretch) {
+                const cross_auto = autoMargins(subtree, children[ci], !flex_is_column);
+                if ((s != .auto and s != .stretch) or cross_auto[0] or cross_auto[1]) {
                     any_non_stretch = true;
                     break;
                 }
@@ -1540,12 +1557,39 @@ pub fn offsetChildBlocksFlex(
         if (line_child_count > 1) line_total_main +|= flex_gap *| @as(Unit, @intCast(line_child_count - 1));
         max_main_extent = @max(max_main_extent, line_total_main);
 
+        // §9.5 step 12 (§8.1): positive free space goes to the line's auto main-axis
+        // margins in equal shares, before `justify-content` (which then has none
+        // left); the auto margins stay zero when there is no free space.
+        var auto_main_margins: Unit = 0;
+        for (ls..le) |ci| {
+            const auto = autoMargins(subtree, children[ci], flex_is_column);
+            auto_main_margins += @intFromBool(auto[0]);
+            auto_main_margins += @intFromBool(auto[1]);
+        }
+        if (auto_main_margins > 0 and container_main > line_total_main) {
+            const share = @divFloor(container_main -| line_total_main, auto_main_margins);
+            for (ls..le) |ci| {
+                const auto = autoMargins(subtree, children[ci], flex_is_column);
+                if (!auto[0] and !auto[1]) continue;
+                const mm = childMainMargins(subtree, children[ci], flex_is_column);
+                const start = if (auto[0]) share else mm[0];
+                const end_margin = if (auto[1]) share else mm[1];
+                if (flex_is_column) setVerticalMargins(subtree, children[ci], start, end_margin) else setHorizontalMargins(subtree, children[ci], start, end_margin);
+                line_total_main +|= (start -| mm[0]) +| (end_margin -| mm[1]);
+            }
+        }
+
         // Main-axis alignment (§9.5)
         const free_space = @max(0, container_main -| line_total_main);
+        // Negative free space (the items overflow a definite main size): `center`
+        // and `flex-end` keep their alignment and overflow the start edge;
+        // `space-between` falls back to `flex-start` (CSS Flexbox §8.2).
+        const main_definite = !flex_is_column or container_height != null;
+        const signed_free: Unit = if (main_definite) container_main -| line_total_main else 0;
         var main_cursor: Unit = switch (justify) {
             .flex_start => 0,
-            .flex_end => free_space,
-            .center => @divFloor(free_space, 2),
+            .flex_end => signed_free,
+            .center => @divFloor(signed_free, 2),
             .space_between => 0,
         };
         const sb_gap: Unit = if (justify == .space_between and line_child_count > 1)
@@ -1564,7 +1608,18 @@ pub fn offsetChildBlocksFlex(
             const child_idx = children[ci];
             const box_offsets = subtree.items(.box_offsets)[child_idx];
             const child_cross_sz = childCrossSize(subtree, child_idx, flex_is_column);
-            const cm = childCrossMargins(subtree, child_idx, flex_is_column);
+            var cm = childCrossMargins(subtree, child_idx, flex_is_column);
+            // §9.6 step 13 (§8.1): an item with an auto cross-axis margin is aligned
+            // by it — positive free cross space goes to its auto margins.
+            const cross_auto = autoMargins(subtree, child_idx, !flex_is_column);
+            const cross_auto_count: Unit = @as(Unit, @intFromBool(cross_auto[0])) + @intFromBool(cross_auto[1]);
+            if (cross_auto_count > 0) {
+                const free_cross = @max(0, line_cross -| child_cross_sz -| cm[0] -| cm[1]);
+                const share = @divFloor(free_cross, cross_auto_count);
+                if (cross_auto[0]) cm[0] = share;
+                if (cross_auto[1]) cm[1] = share;
+                if (flex_is_column) setHorizontalMargins(subtree, child_idx, cm[0], cm[1]) else setVerticalMargins(subtree, child_idx, cm[0], cm[1]);
+            }
             const outer_cross_sz = child_cross_sz +| cm[0] +| cm[1];
             const mm = childMainMargins(subtree, child_idx, flex_is_column);
             const effective_align: BlockInfo.FlexAlign = switch (subtree.items(.align_self)[child_idx]) {
@@ -1578,13 +1633,13 @@ pub fn offsetChildBlocksFlex(
             // §9.4 step 11: a stretched item with an auto cross size and
             // no auto cross margins takes the line's cross size minus its
             // margins. (Column items were stretched in Phase 1b.)
-            if (!flex_is_column and effective_align == .stretch and block_types[child_idx] == .block and
+            if (!flex_is_column and effective_align == .stretch and cross_auto_count == 0 and block_types[child_idx] == .block and
                 subtree.items(.intrinsic)[child_idx].height_auto)
             {
                 const edges = box_offsets.border_size.h -| box_offsets.content_size.h;
                 relayout.setContentHeight(subtree, child_idx, @max(0, line_cross - cm[0] - cm[1] - edges));
             }
-            const cross_offset: Unit = cross_cursor +| switch (effective_align) {
+            const cross_offset: Unit = cross_cursor +| if (cross_auto_count > 0) 0 else switch (effective_align) {
                 .flex_start => 0,
                 .flex_end => @max(0, line_cross -| outer_cross_sz),
                 .center => @max(0, @divFloor(line_cross -| outer_cross_sz, 2)),
@@ -1774,6 +1829,28 @@ fn childCrossSize(subtree: Subtree.View, child: Subtree.Size, flex_is_column: bo
 fn childMainMargins(subtree: Subtree.View, child: Subtree.Size, flex_is_column: bool) [2]Unit {
     const m = subtree.items(.margins)[child];
     return if (flex_is_column) .{ m.top, m.bottom } else .{ m.left, m.right };
+}
+
+/// Which of an item's two margins on an axis are `auto` (start, end): the
+/// vertical ones when `vertical`.
+fn autoMargins(subtree: Subtree.View, child: Subtree.Size, vertical: bool) [2]bool {
+    if (subtree.items(.type)[child] != .block) return .{ false, false };
+    const flags = subtree.items(.intrinsic)[child];
+    return if (vertical) .{ flags.margin_top_auto, flags.margin_bottom_auto } else .{ flags.margin_start_auto, flags.margin_end_auto };
+}
+
+/// Set a flex item's used horizontal margins (its border box starts after the
+/// left one).
+fn setHorizontalMargins(subtree: Subtree.View, child: Subtree.Size, left: Unit, right: Unit) void {
+    subtree.items(.margins)[child].left = left;
+    subtree.items(.margins)[child].right = right;
+    subtree.items(.box_offsets)[child].border_pos.x = left;
+}
+
+fn setVerticalMargins(subtree: Subtree.View, child: Subtree.Size, top: Unit, bottom: Unit) void {
+    subtree.items(.margins)[child].top = top;
+    subtree.items(.margins)[child].bottom = bottom;
+    subtree.items(.box_offsets)[child].border_pos.y = top;
 }
 
 fn childCrossMargins(subtree: Subtree.View, child: Subtree.Size, flex_is_column: bool) [2]Unit {

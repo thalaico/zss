@@ -134,6 +134,167 @@ const OtVarAxisInfo = extern struct {
 };
 extern fn hb_ot_var_find_axis_info(face: ?*hb.hb_face_t, axis_tag: hb.hb_tag_t, axis_info: *OtVarAxisInfo) hb.hb_bool_t;
 
+// ftmm.h, declared here (the HarfBuzz imports include only FT_FREETYPE_H).
+extern fn FT_Set_Var_Blend_Coordinates(face: hb.FT_Face, num_coords: hb.FT_UInt, coords: ?[*]const hb.FT_Fixed) hb.FT_Error;
+
+// ftsizes.h, declared here for the same reason.
+extern fn FT_New_Size(face: hb.FT_Face, size: *hb.FT_Size) hb.FT_Error;
+extern fn FT_Activate_Size(size: hb.FT_Size) hb.FT_Error;
+extern fn FT_Done_Size(size: hb.FT_Size) hb.FT_Error;
+
+/// How a web font's glyphs are hinted (the host's font configuration: fontconfig
+/// `hintstyle` for the face's family, as Chromium asks it).
+pub const Hinting = enum {
+    none,
+    /// FT_LOAD_TARGET_LIGHT (fontconfig `hintslight`).
+    light,
+    /// FT_LOAD_TARGET_NORMAL (`hintmedium` / `hintfull`).
+    normal,
+
+    fn loadFlags(hinting: Hinting) i32 {
+        return switch (hinting) {
+            .none => hb.FT_LOAD_NO_HINTING,
+            .light => 1 << 16,
+            .normal => hb.FT_LOAD_DEFAULT,
+        };
+    }
+};
+
+/// What a hinted web font keeps: a FreeType size object of its own (the face's
+/// active size stays the exact font size, for the metrics and the painter).
+const Hinted = struct {
+    face: hb.FT_Face,
+    size: hb.FT_Size,
+    /// The 26.6 size `size` is set to (0: not set yet).
+    px: i32 = 0,
+    hinting: Hinting,
+    /// `head.flags` bit 3 of a TrueType font: its ppem is forced to an integer.
+    integer_ppem: bool,
+
+    fn destroy(data: ?*anyopaque) callconv(.c) void {
+        const hinted: *Hinted = @ptrCast(@alignCast(data orelse return));
+        _ = FT_Done_Size(hinted.size);
+        std.heap.c_allocator.destroy(hinted);
+    }
+};
+
+var whole_px_key: hb.hb_user_data_key_t = undefined;
+var hinted_funcs: ?*hb.hb_font_funcs_t = null;
+var hinted_funcs_once = std.once(initHintedFuncs);
+
+fn initHintedFuncs() void {
+    const funcs = hb.hb_font_funcs_create() orelse return;
+    hb.hb_font_funcs_set_glyph_h_advance_func(funcs, hintedAdvance, null, null);
+    hb.hb_font_funcs_make_immutable(funcs);
+    hinted_funcs = funcs;
+}
+
+/// The size a web font's glyphs are scaled, hinted and drawn at for the font size
+/// `size_px`: a TrueType font whose `head.flags` bit 3 is set ("force ppem to
+/// integer values for all internal scaler math", OpenType `head`) is scaled at the
+/// size rounded to whole pixels, any other at the size itself. Measured against
+/// Chromium (its FreeType): Liberation Serif, DejaVu Sans Mono and DejaVu Math TeX
+/// Gyre (bit set) give 13px's advances at 12.5px; Noto Sans and Ubuntu's variable
+/// font (bit clear) their own.
+pub fn hintedSize(font: *hb.hb_font_t, size_px: f32) f32 {
+    const hinted: *const Hinted = @ptrCast(@alignCast(hb.hb_font_get_user_data(font, &whole_px_key) orelse return size_px));
+    if (!hinted.integer_ppem) return size_px;
+    return @max(1, @floor(size_px + 0.5));
+}
+
+// The start of FreeType's TT_Header (tttables.h).
+const TtHeaderStart = extern struct {
+    table_version: hb.FT_Fixed,
+    font_revision: hb.FT_Fixed,
+    checksum_adjust: hb.FT_Long,
+    magic_number: hb.FT_Long,
+    flags: hb.FT_UShort,
+};
+extern fn FT_Get_Font_Format(face: hb.FT_Face) ?[*:0]const u8;
+
+fn integerPpem(face: hb.FT_Face) bool {
+    const format = FT_Get_Font_Format(face) orelse return false;
+    if (!std.mem.eql(u8, std.mem.span(format), "TrueType")) return false;
+    // FT_SFNT_HEAD is 0.
+    const head: *const TtHeaderStart = @ptrCast(@alignCast(FT_Get_Sfnt_Table(face, 0) orelse return false));
+    return head.flags & 8 != 0;
+}
+
+/// FreeType's hinted advance of a glyph (whole pixels), in HarfBuzz positions: the
+/// glyph is loaded at `hintedSize` of the font's size, with the font's variation
+/// coordinates.
+fn hintedAdvance(font: ?*hb.hb_font_t, font_data: ?*anyopaque, glyph: hb.hb_codepoint_t, _: ?*anyopaque) callconv(.c) hb.hb_position_t {
+    const hinted: *Hinted = @ptrCast(@alignCast(font_data orelse return 0));
+    const hb_font = font orelse return 0;
+    const ft = hinted.face;
+    var x_scale: c_int = 0;
+    hb.hb_font_get_scale(hb_font, &x_scale, null);
+    const size_px = hintedSize(hb_font, @as(f32, @floatFromInt(x_scale)) / @as(f32, hb_units_per_px));
+    const size_26_6: i32 = @intFromFloat(std.math.clamp(size_px * 64.0, 0, 1 << 24));
+
+    const exact_size = ft.*.size;
+    if (FT_Activate_Size(hinted.size) != 0) return 0;
+    defer _ = FT_Activate_Size(exact_size);
+    if (hinted.px != size_26_6) {
+        if (hb.FT_Set_Char_Size(ft, 0, size_26_6, 72, 72) != 0) return 0;
+        hinted.px = size_26_6;
+    }
+    if (ft.*.face_flags & hb.FT_FACE_FLAG_MULTIPLE_MASTERS != 0) {
+        var len: c_uint = 0;
+        const coords = hb.hb_font_get_var_coords_normalized(hb_font, &len);
+        var fixed: [16]hb.FT_Fixed = undefined;
+        const n: usize = @min(len, fixed.len);
+        // HarfBuzz normalized coordinates are 2.14, FreeType's blend coordinates 16.16.
+        for (0..n) |i| fixed[i] = @as(hb.FT_Fixed, coords[i]) << 2;
+        _ = FT_Set_Var_Blend_Coordinates(ft, @intCast(n), if (n == 0) null else &fixed);
+    }
+    if (hb.FT_Load_Glyph(ft, glyph, hinted.hinting.loadFlags()) != 0) return 0;
+    // 26.6, rounded to whole pixels (FreeType rounds a hinted advance itself).
+    const px: i64 = (@as(i64, ft.*.glyph.*.advance.x) + 32) >> 6;
+    return @intCast(std.math.clamp(px * hb_units_per_px, std.math.minInt(i32), std.math.maxInt(i32)));
+}
+
+/// A HarfBuzz font for a web font face as Blink draws one on Linux: its web font
+/// render style has no subpixel positioning, so Skia gives FreeType's hinted
+/// advances at the size the font is scaled at (`hintedSize`), and the shaped
+/// positions are whole pixels (`wholePixelAdvances`). Measured against Chromium:
+/// wiki/rendering-gaps.md "Web font advances". The rest (GPOS kerning, extents)
+/// comes from HarfBuzz's OpenType functions at the exact size. Size it with
+/// `setFaceSize`.
+pub fn createHintedHbFont(face: FT_Face, hinting: Hinting) ?*hb.hb_font_t {
+    hinted_funcs_once.call();
+    const funcs = hinted_funcs orelse return null;
+    const parent = createHbFont(face) orelse return null;
+    defer hb.hb_font_destroy(parent);
+    const font = hb.hb_font_create_sub_font(parent) orelse return null;
+    if (hb.hb_font_is_immutable(font) != 0) {
+        hb.hb_font_destroy(font);
+        return null;
+    }
+    const hinted = std.heap.c_allocator.create(Hinted) catch {
+        hb.hb_font_destroy(font);
+        return null;
+    };
+    // FT_New_Size leaves the face's active size as it is.
+    var size: hb.FT_Size = undefined;
+    if (FT_New_Size(face, &size) != 0) {
+        std.heap.c_allocator.destroy(hinted);
+        hb.hb_font_destroy(font);
+        return null;
+    }
+    hinted.* = .{ .face = face, .size = size, .hinting = hinting, .integer_ppem = integerPpem(face) };
+    // The functions' data owns the state; the user data marks the font.
+    hb.hb_font_set_funcs(font, funcs, hinted, Hinted.destroy);
+    _ = hb.hb_font_set_user_data(font, &whole_px_key, hinted, null, 1);
+    return font;
+}
+
+/// Whether shaping with `font` rounds each glyph advance to whole pixels
+/// (`createHintedHbFont`).
+pub fn wholePixelAdvances(font: *hb.hb_font_t) bool {
+    return hb.hb_font_get_user_data(font, &whole_px_key) != null;
+}
+
 /// Whether a font has a `wght` variation axis.
 pub fn hasWeightAxis(font: *hb.hb_font_t) bool {
     var info: OtVarAxisInfo = undefined;
@@ -143,6 +304,16 @@ pub fn hasWeightAxis(font: *hb.hb_font_t) bool {
 /// Set the `wght` axis of a font to `wght` (0: the font's default instance). A face's
 /// HarfBuzz font is shared by every weight it serves: set it before each use.
 pub fn setWeightVariation(font: *hb.hb_font_t, wght: f32) void {
+    // A hinted web font takes everything but its advances from its parent font.
+    if (wholePixelAdvances(font)) {
+        if (hb.hb_font_get_parent(font)) |parent| {
+            if (hb.hb_font_is_immutable(parent) == 0) setVariation(parent, wght);
+        }
+    }
+    setVariation(font, wght);
+}
+
+fn setVariation(font: *hb.hb_font_t, wght: f32) void {
     if (wght == 0) {
         hb.hb_font_set_variations(font, null, 0);
         return;
