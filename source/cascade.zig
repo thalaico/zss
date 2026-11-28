@@ -1884,6 +1884,16 @@ pub const RestyleIndexes = struct {
 
     const SourceIndex = struct { source: *const Source, index: RuleIndex };
 
+    /// Whether some selector of the list tests the attribute `name` (anywhere: in a
+    /// compound, a nested list, a `:has()` argument). When none does, a change of that
+    /// attribute changes no selector match.
+    pub fn testsAttribute(indexes: *const RestyleIndexes, name: Environment.AttributeName) bool {
+        for (indexes.phases) |sources| {
+            for (sources) |*entry| if (entry.index.tested_attributes.contains(name)) return true;
+        }
+        return false;
+    }
+
     pub fn init(list: *const List, allocator: Allocator) !RestyleIndexes {
         var indexes: RestyleIndexes = .{ .arena = .init(allocator), .phases = undefined };
         errdefer indexes.arena.deinit();
@@ -1928,6 +1938,13 @@ pub fn restyle(indexes: *const RestyleIndexes, env: *Environment, nodes: []const
             const source = entry_source.source;
             const index = &entry_source.index;
             const data = source.selector_data.items;
+            // A source of a shadow tree (CSS Scoping 1): its rules apply in its own
+            // tree scope; its `:host` rules to the host and its `::slotted()` rules
+            // to the elements assigned to its slots, as in `applySourceImpl`.
+            const shadow_scoped = source.scope != Source.any_scope and source.scope != 0;
+            const scope_host: ?Environment.NodeId = if (shadow_scoped) env.scopeHost(source.scope) else null;
+            var assignments: std.ArrayListUnmanaged(Environment.SlotAssignment) = .empty;
+            if (shadow_scoped) try env.scopeSlotAssignments(source.scope, &assignments, allocator);
             for (nodes) |node| {
                 if (env.getNodeProperty(.category, node) != .element) continue;
                 // As in `applySourceImpl`: style attributes, then rules,
@@ -1939,16 +1956,45 @@ pub fn restyle(indexes: *const RestyleIndexes, env: *Environment, nodes: []const
                     };
                     if (style_attrs.get(node)) |block| try ctx.appendDeclBlock(node, block, importance);
                 }
-                try index.candidates(env, node, &candidates, allocator);
-                for (candidates.items) |entry| {
-                    if (!zss.selectors.matchElementInScope(data, entry.selector, env, node, allocator, source.scope)) continue;
-                    switch (entry.pseudo) {
-                        .none => try ctx.appendDeclBlock(node, entry.block, entry.importance),
-                        .before => try ctx.appendPseudoDeclBlock(node, .before, entry.block, entry.importance),
-                        .after => try ctx.appendPseudoDeclBlock(node, .after, entry.block, entry.importance),
-                        .unrecognized, .slotted => {},
+                // A scoped source's rules apply to the elements of its own tree scope only.
+                const in_scope = source.scope == Source.any_scope or env.nodeScope(node) == source.scope;
+                if (in_scope) {
+                    try index.candidates(env, node, &candidates, allocator);
+                    for (candidates.items) |entry| {
+                        if (!zss.selectors.matchElementInScope(data, entry.selector, env, node, allocator, source.scope)) continue;
+                        switch (entry.pseudo) {
+                            .none => try ctx.appendDeclBlock(node, entry.block, entry.importance),
+                            .before => try ctx.appendPseudoDeclBlock(node, .before, entry.block, entry.importance),
+                            .after => try ctx.appendPseudoDeclBlock(node, .after, entry.block, entry.importance),
+                            .unrecognized, .slotted => {},
+                        }
                     }
                 }
+                if (shadow_scoped) for (phase.importances) |importance| {
+                    const list = switch (importance) {
+                        .important => source.selectors_important,
+                        .normal => source.selectors_normal,
+                    };
+                    // :host rules (§3.1), on the shadow host.
+                    if (scope_host) |host| if (std.meta.eql(host, node)) {
+                        for (list.items(.selector), list.items(.block)) |sel, block| {
+                            if (!rightmostCompoundHasHost(data, sel)) continue;
+                            if (selectors.extractPseudoElement(data, sel) != null) continue;
+                            if (!zss.selectors.matchElementInScope(data, sel, env, host, allocator, source.scope)) continue;
+                            try ctx.appendDeclBlock(host, block, importance);
+                        }
+                    };
+                    // ::slotted() rules (§3.2), on an element assigned to a slot of this tree.
+                    for (assignments.items) |a| {
+                        if (!std.meta.eql(a.node, node)) continue;
+                        for (list.items(.selector), list.items(.block)) |sel, block| {
+                            if (selectors.extractPseudoElement(data, sel) != .slotted) continue;
+                            if (!zss.selectors.matchElementInScope(data, sel, env, a.slot, allocator, source.scope)) continue;
+                            if (!zss.selectors.matchSlottedArgument(data, sel, env, a.node, allocator)) continue;
+                            try ctx.appendDeclBlock(a.node, block, importance);
+                        }
+                    }
+                };
                 for (phase.importances) |importance| {
                     if (importance != .normal) continue;
                     if (source.presentational_attrs_normal.get(node)) |block| try ctx.appendDeclBlock(node, block, importance);

@@ -862,7 +862,9 @@ pub const EnvTree = struct {
 
     /// `:host`: the shadow host of this selector's tree scope.
     pub fn matchesHost(t: EnvTree, n: NodeId) bool {
-        return t.scope_id != any_scope and t.env.nodeHostScope(n) == t.scope_id;
+        // The document tree (scope 0) has no host: `nodeHostScope` is 0 for every
+        // element that hosts nothing.
+        return t.scope_id != any_scope and t.scope_id != 0 and t.env.nodeHostScope(n) == t.scope_id;
     }
 
     pub fn isElement(t: EnvTree, n: NodeId) bool {
