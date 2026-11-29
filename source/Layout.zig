@@ -204,6 +204,30 @@ pub fn run(layout: *Layout, allocator: Allocator) Error!BoxTree {
     return box_tree;
 }
 
+/// A layout's result brought up to date after changes that move no box
+/// (`reuse.Repaint`: colors, backgrounds, border colors of elements whose
+/// other values hold): the computed values kept in `box_tree` and the boxes'
+/// cosmetic fields are rewritten in place. No box is generated, measured or
+/// moved. The cascade for the changed elements has run; the node count is the
+/// one `box_tree` was laid out with.
+/// False, with nothing touched, when `box_tree` was laid out for another viewport.
+pub fn repaintInPlace(layout: *Layout, box_tree: *BoxTree, changes: []const reuse.Repaint) Error!bool {
+    const width_units = math.pixelsToUnits(layout.inputs.width) orelse return error.ViewportTooLarge;
+    const height_units = math.pixelsToUnits(layout.inputs.height) orelse return error.ViewportTooLarge;
+    if (box_tree.viewport.w != width_units or box_tree.viewport.h != height_units) return false;
+    layout.viewport = box_tree.viewport;
+    layout.box_tree = .{ .ptr = box_tree };
+    layout.computer.active_stage = .box_gen;
+    const count = layout.inputs.env.node_count;
+    const blocked = try layout.allocator.alloc(bool, count);
+    defer layout.allocator.free(blocked);
+    @memset(blocked, false);
+    try layout.computer.adoptTable(.box_gen, box_tree.allocator, &box_tree.computed_styles, count, blocked);
+    defer box_tree.computed_styles = layout.computer.takeStage(.box_gen);
+    try reuse.repaintList(layout, changes);
+    return true;
+}
+
 test "layout retains per-element computed styles" {
     const allocator = std.testing.allocator;
 

@@ -108,8 +108,14 @@ fn rangeHasCollapsedBorders(previous: *const BoxTree, view: Subtree.View, index:
 pub fn repaint(layout: *Layout) !void {
     const inc = layout.incremental orelse return;
     if (!layout.reuse_state.active) return;
+    try repaintList(layout, inc.repaint);
+}
+
+/// `repaint` for a list of changes; `Layout.repaintInPlace` runs it over a
+/// tree no box was generated for.
+pub fn repaintList(layout: *Layout, changes: []const Repaint) !void {
     const env = layout.inputs.env;
-    for (inc.repaint) |r| {
+    for (changes) |r| {
         if (!r.color) {
             try repaintNode(layout, r.node);
             continue;
@@ -126,6 +132,8 @@ fn repaintNode(layout: *Layout, node: NodeId) !void {
     // Generated again in this layout: already current.
     if (layout.computer.visitedNode(.box_gen, node)) return;
     layout.computer.refreshPaintValues(.box_gen, node);
+    // The element whose lengths (`rem` in a background position) are resolved.
+    layout.computer.current = .{ .node = node, .cascaded_values = env.cascade_db.getStorage(node) orelse &.{} };
     const tree = layout.box_tree.ptr;
     const gen = tree.node_to_generated_box.get(node) orelse return;
     switch (gen) {
@@ -150,6 +158,8 @@ fn repaintBlock(layout: *Layout, ref: BlockRef, node: NodeId) !void {
     }
     if (entry.background_color) |bg_color| {
         if (entry.background_clip) |bg_clip| if (entry.background) |bg| {
+            const old_images = view.items(.background)[ref.index].images;
+            defer keepImageList(tree, old_images, &view.items(.background)[ref.index].images);
             try BoxGen.resolveBlockBackgrounds(
                 layout,
                 &view.items(.box_offsets)[ref.index],
@@ -177,6 +187,25 @@ fn repaintBlock(layout: *Layout, ref: BlockRef, node: NodeId) !void {
     }
 }
 
+
+/// A repainted block got a new list of background images (`new.*`, the last
+/// one allocated): when its list from before has as many, the new images go
+/// there and the new list is given back — a tree repainted many times
+/// (`Layout.repaintInPlace`, an animated color) does not grow.
+fn keepImageList(tree: *BoxTree, old: BoxTree.BackgroundImages.Handle, new: *BoxTree.BackgroundImages.Handle) void {
+    if (old == .invalid or new.* == .invalid or old == new.*) return;
+    const bi = &tree.background_images;
+    const new_index = @intFromEnum(new.*) - 1;
+    const old_index = @intFromEnum(old) - 1;
+    if (new_index != bi.slices.items.len - 1 or old_index >= new_index) return;
+    const new_slice = bi.slices.items[new_index];
+    const old_slice = bi.slices.items[old_index];
+    if (new_slice.end != bi.images.items.len or new_slice.end - new_slice.begin != old_slice.end - old_slice.begin) return;
+    @memcpy(bi.images.items[old_slice.begin..old_slice.end], bi.images.items[new_slice.begin..new_slice.end]);
+    bi.images.shrinkRetainingCapacity(new_slice.begin);
+    bi.slices.shrinkRetainingCapacity(new_index);
+    new.* = old;
+}
 
 /// Per-layout bookkeeping of what was taken from the previous tree.
 pub const State = struct {
