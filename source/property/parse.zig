@@ -626,6 +626,74 @@ pub fn @"margin-block-end"(ctx: *Context, declaration_index: Ast.Index) ?ReturnT
     return .{ .vertical_edges = .{ .margin_bottom = .{ .declared = value } } };
 }
 
+/// The one or two values of a logical axis shorthand (CSS Logical 1 §4.4:
+/// start, then end; one value sets both).
+fn axisPair(ctx: *Context, declaration_index: Ast.Index, comptime Value: type, comptime parseValue: anytype) ?[2]values.groups.SingleValue(Value) {
+    ctx.initDecl(declaration_index);
+    const start = parseValue(ctx, Value) orelse return null;
+    const end = parseValue(ctx, Value) orelse start;
+    if (!ctx.empty()) return null;
+    return .{ .{ .declared = start }, .{ .declared = end } };
+}
+
+pub fn @"padding-inline"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"padding-inline") {
+    const pair = axisPair(ctx, declaration_index, types.LengthPercentage, values.parse.nonNegativeLengthPercentage) orelse return null;
+    return .{ .horizontal_edges = .{ .padding_left = pair[0], .padding_right = pair[1] } };
+}
+
+pub fn @"padding-block"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"padding-block") {
+    const pair = axisPair(ctx, declaration_index, types.LengthPercentage, values.parse.nonNegativeLengthPercentage) orelse return null;
+    return .{ .vertical_edges = .{ .padding_top = pair[0], .padding_bottom = pair[1] } };
+}
+
+pub fn @"margin-inline"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"margin-inline") {
+    const pair = axisPair(ctx, declaration_index, types.LengthPercentageAuto, values.parse.lengthPercentageAuto) orelse return null;
+    return .{ .horizontal_edges = .{ .margin_left = pair[0], .margin_right = pair[1] } };
+}
+
+pub fn @"margin-block"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"margin-block") {
+    const pair = axisPair(ctx, declaration_index, types.LengthPercentageAuto, values.parse.lengthPercentageAuto) orelse return null;
+    return .{ .vertical_edges = .{ .margin_top = pair[0], .margin_bottom = pair[1] } };
+}
+
+pub fn @"inset-inline"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"inset-inline") {
+    const pair = axisPair(ctx, declaration_index, types.LengthPercentageAuto, values.parse.lengthPercentageAuto) orelse return null;
+    return .{ .insets = .{ .left = pair[0], .right = pair[1] } };
+}
+
+pub fn @"inset-block"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"inset-block") {
+    const pair = axisPair(ctx, declaration_index, types.LengthPercentageAuto, values.parse.lengthPercentageAuto) orelse return null;
+    return .{ .insets = .{ .top = pair[0], .bottom = pair[1] } };
+}
+
+pub fn @"inset-inline-start"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"inset-inline-start") {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.lengthPercentageAuto(ctx, types.LengthPercentageAuto) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .insets = .{ .left = .{ .declared = value } } };
+}
+
+pub fn @"inset-inline-end"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"inset-inline-end") {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.lengthPercentageAuto(ctx, types.LengthPercentageAuto) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .insets = .{ .right = .{ .declared = value } } };
+}
+
+pub fn @"inset-block-start"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"inset-block-start") {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.lengthPercentageAuto(ctx, types.LengthPercentageAuto) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .insets = .{ .top = .{ .declared = value } } };
+}
+
+pub fn @"inset-block-end"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"inset-block-end") {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.lengthPercentageAuto(ctx, types.LengthPercentageAuto) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .insets = .{ .bottom = .{ .declared = value } } };
+}
+
 pub fn margin(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.margin) {
     ctx.initDecl(declaration_index);
     var sizes: [4]values.groups.SingleValue(types.LengthPercentageAuto) = undefined;

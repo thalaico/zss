@@ -938,6 +938,9 @@ pub const LineHeight = union(enum) {
     /// A `rem` length, as a multiple of the root element's font size.
     /// Specified only, like `em`.
     rem: f32,
+    /// A math function over px, the element's font size (`em`, percentages)
+    /// and the root's (`rem`). Specified only, like `em`.
+    mixed: struct { px: f32, em: f32, rem: f32 },
 };
 
 /// CSS content property for generated content (::before/::after).

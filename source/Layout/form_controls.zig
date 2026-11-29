@@ -128,7 +128,7 @@ fn usedLineHeightPx(layout: *Layout, node: NodeId, font: ControlFont) f32 {
         .number => |n| n * font.size_px,
         .length => |px| px,
         // Computed to lengths (StyleComputer.computeFont).
-        .em, .rem => unreachable,
+        .em, .rem, .mixed => unreachable,
     };
 }
 

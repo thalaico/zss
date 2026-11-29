@@ -178,6 +178,65 @@ pub fn parseAndCreate(allocator: Allocator, source_code: SourceCode, env: *Envir
 /// are byte offsets into `source_code`) and the index of its `rule_list` node. The Ast does
 /// not refer to the text: a host may keep one parsed sheet and use it with any copy of the
 /// same text.
+/// The cascade layers of a cascade source (CSS Cascade 5 §6.4): a tree of
+/// names, each layer made where it is first named. Layer 0 is the implicit
+/// outer layer: the rules in no layer.
+pub const Layers = struct {
+    nodes: std.ArrayListUnmanaged(Node) = .empty,
+
+    pub const Id = u32;
+    const Node = struct {
+        parent: Id,
+        /// Owned; empty for an anonymous layer.
+        name: []const u8,
+    };
+
+    pub fn deinit(layers: *Layers, allocator: Allocator) void {
+        for (layers.nodes.items) |node| allocator.free(node.name);
+        layers.nodes.deinit(allocator);
+    }
+
+    fn add(layers: *Layers, allocator: Allocator, parent: Id, name: []const u8) !Id {
+        if (layers.nodes.items.len == 0) try layers.nodes.append(allocator, .{ .parent = 0, .name = &.{} });
+        const owned = try allocator.dupe(u8, name);
+        errdefer allocator.free(owned);
+        try layers.nodes.append(allocator, .{ .parent = parent, .name = owned });
+        return @intCast(layers.nodes.items.len - 1);
+    }
+
+    /// The layer `name` of `parent`, made last among its siblings when new.
+    fn named(layers: *Layers, allocator: Allocator, parent: Id, name: []const u8) !Id {
+        for (layers.nodes.items, 0..) |node, i| {
+            if (i != 0 and node.parent == parent and std.mem.eql(u8, node.name, name)) return @intCast(i);
+        }
+        return layers.add(allocator, parent, name);
+    }
+
+    /// A new anonymous layer of `parent`.
+    fn anonymous(layers: *Layers, allocator: Allocator, parent: Id) !Id {
+        return layers.add(allocator, parent, &.{});
+    }
+
+    /// The place of each layer in the layer order (§6.4.3): higher wins for
+    /// normal declarations, lower for important ones. Sibling layers are
+    /// ordered as first named, a layer's own rules come after its sublayers',
+    /// the rules in no layer last. Free with `allocator`.
+    fn order(layers: *const Layers, allocator: Allocator) ![]u32 {
+        const ranks = try allocator.alloc(u32, @max(layers.nodes.items.len, 1));
+        var next: u32 = 0;
+        layers.rank(0, ranks, &next);
+        return ranks;
+    }
+
+    fn rank(layers: *const Layers, id: Id, ranks: []u32, next: *u32) void {
+        for (layers.nodes.items, 0..) |node, i| {
+            if (i != 0 and node.parent == id) layers.rank(@intCast(i), ranks, next);
+        }
+        ranks[id] = next.*;
+        next.* += 1;
+    }
+};
+
 pub const Sheet = struct {
     ast: Ast,
     rule_list_index: Ast.Index,
@@ -199,6 +258,9 @@ pub fn createFromSheets(allocator: Allocator, sheets: []const Sheet, env: *Envir
     errdefer stylesheet.deinit(allocator);
     var unsorted_selectors: @FieldType(RuleProcessor, "unsorted_selectors") = .{};
     defer unsorted_selectors.deinit(allocator);
+    // One layer order for the document's sheets (CSS Cascade 5 §6.4.3).
+    var layers: Layers = .{};
+    defer layers.deinit(allocator);
 
     for (sheets) |sheet| {
         stylesheet.namespaces.deinit(allocator);
@@ -211,8 +273,10 @@ pub fn createFromSheets(allocator: Allocator, sheets: []const Sheet, env: *Envir
             .stylesheet = &stylesheet,
             .selector_parser = selectors.Parser.init(env, allocator, sheet.source_code, sheet.ast, &stylesheet.namespaces),
             .unsorted_selectors = unsorted_selectors,
+            .layers = &layers,
         };
         defer ctx.selector_parser.deinit();
+        defer ctx.parents.deinit(allocator);
         ctx.processRuleList(sheet.rule_list_index) catch |err| {
             unsorted_selectors = ctx.unsorted_selectors;
             return err;
@@ -222,7 +286,7 @@ pub fn createFromSheets(allocator: Allocator, sheets: []const Sheet, env: *Envir
         stylesheet.decl_urls.commit(env);
         stylesheet.decl_urls.clear(env);
     }
-    sortSelectors(&stylesheet, unsorted_selectors.slice());
+    try sortSelectors(allocator, &stylesheet, unsorted_selectors.slice(), &layers);
     return stylesheet;
 }
 
@@ -242,6 +306,9 @@ pub fn create(
     };
     errdefer stylesheet.deinit(allocator);
 
+    var layers: Layers = .{};
+    defer layers.deinit(allocator);
+
     var ctx = RuleProcessor{
         .allocator = allocator,
         .ast = ast,
@@ -250,20 +317,27 @@ pub fn create(
         .stylesheet = &stylesheet,
         .selector_parser = selectors.Parser.init(env, allocator, source_code, ast, &stylesheet.namespaces),
         .unsorted_selectors = .{},
+        .layers = &layers,
     };
     defer ctx.selector_parser.deinit();
     defer ctx.unsorted_selectors.deinit(allocator);
+    defer ctx.parents.deinit(allocator);
 
     try ctx.processRuleList(rule_list_index);
 
     stylesheet.decl_urls.commit(env);
 
-    sortSelectors(&stylesheet, ctx.unsorted_selectors.slice());
+    try sortSelectors(allocator, &stylesheet, ctx.unsorted_selectors.slice(), &layers);
     return stylesheet;
 }
 
-fn sortSelectors(stylesheet: *Stylesheet, unsorted_selectors_slice: anytype) void {
-    // Sort the selectors such that items with a higher cascade order appear earlier in each list.
+fn sortSelectors(allocator: Allocator, stylesheet: *Stylesheet, unsorted_selectors_slice: anytype, layers: *const Layers) !void {
+    const layer_order = try layers.order(allocator);
+    defer allocator.free(layer_order);
+    // Sort the selectors such that items with a higher cascade order appear earlier in each list:
+    // by layer (CSS Cascade 5 §6.4.3: for normal declarations the layer declared last wins and
+    // the rules in no layer win over all; for important ones the order is reversed), then
+    // specificity, then order of appearance.
     for ([_]Importance{ .important, .normal }) |importance| {
         const list = switch (importance) {
             .important => &stylesheet.cascade_source.selectors_important,
@@ -273,8 +347,14 @@ fn sortSelectors(stylesheet: *Stylesheet, unsorted_selectors_slice: anytype) voi
             selector_number: []const selectors.Data.ListIndex,
             blocks: []const Declarations.Block,
             specificities: []const Specificity,
+            layers: []const Layers.Id,
+            layer_order: []const u32,
+            important: bool,
 
             pub fn lessThan(sort_ctx: @This(), a_index: usize, b_index: usize) bool {
+                const a_layer = sort_ctx.layer_order[sort_ctx.layers[sort_ctx.selector_number[a_index]]];
+                const b_layer = sort_ctx.layer_order[sort_ctx.layers[sort_ctx.selector_number[b_index]]];
+                if (a_layer != b_layer) return (a_layer > b_layer) != sort_ctx.important;
                 const a_spec = sort_ctx.specificities[sort_ctx.selector_number[a_index]];
                 const b_spec = sort_ctx.specificities[sort_ctx.selector_number[b_index]];
                 switch (a_spec.order(b_spec)) {
@@ -292,6 +372,9 @@ fn sortSelectors(stylesheet: *Stylesheet, unsorted_selectors_slice: anytype) voi
             .selector_number = list.items(.selector),
             .blocks = list.items(.block),
             .specificities = unsorted_selectors_slice.items(.specificity),
+            .layers = unsorted_selectors_slice.items(.layer),
+            .layer_order = layer_order,
+            .important = importance == .important,
         });
 
         for (list.items(.selector)) |*selector_index| {
@@ -310,12 +393,33 @@ const RuleProcessor = struct {
     env: *Environment,
     stylesheet: *Stylesheet,
     selector_parser: selectors.Parser,
-    unsorted_selectors: std.MultiArrayList(struct { index: selectors.Data.ListIndex, specificity: Specificity }),
+    unsorted_selectors: std.MultiArrayList(struct { index: selectors.Data.ListIndex, specificity: Specificity, layer: Layers.Id = 0 }),
+    /// The layers of the cascade source being built; null in the passes that
+    /// collect `@font-face` / `@keyframes` rules or evaluate a condition.
+    layers: ?*Layers = null,
+    /// The layer of the rules being processed (0: none).
+    layer: Layers.Id = 0,
+    /// The style rules the rules being processed are nested in (CSS Nesting 1),
+    /// outermost first.
+    parents: std.ArrayListUnmanaged(ParentRule) = .empty,
+    /// Their preludes, for the selector parser (`parents` in step).
+    parent_preludes: [max_nesting]Ast.Sequence = undefined,
+
     /// Set by `collectFontFaceRules`: the pass only gathers `@font-face`
     /// rules; style rules and `@namespace` are left to `create`.
     font_faces: ?*FontFaceCollector = null,
     /// Set (with `font_faces`, which makes the pass skip style rules) to collect `@keyframes` rules.
     keyframes: ?*KeyframesCollector = null,
+
+    /// A style rule deeper than this is dropped with its contents.
+    const max_nesting = 16;
+
+    const ParentRule = struct {
+        /// The rule's first complex selector, and how many it has.
+        first_selector: selectors.Data.ListIndex,
+        /// Their specificities; in `RuleProcessor.allocator`.
+        specificities: []const Specificity,
+    };
 
     /// Process all rules in a rule_list AST node.
     fn processRuleList(ctx: *RuleProcessor, rule_list_index: Ast.Index) anyerror!void {
@@ -323,23 +427,7 @@ const RuleProcessor = struct {
         var rule_sequence = rule_list_index.children(ctx.ast);
         while (rule_sequence.nextSkipSpaces(ctx.ast)) |index| {
             switch (index.tag(ctx.ast)) {
-                .at_rule => {
-                    const at_rule = index.extra(ctx.ast).at_rule orelse {
-                        zss.log.warn("Ignoring unknown at-rule: @{f}", .{ctx.source_code.formatAtKeywordToken(index.location(ctx.ast))});
-                        continue;
-                    };
-                    ctx.handleAtRule(at_rule, index) catch |err| switch (err) {
-                        error.InvalidAtRule => {
-                            zss.log.warn("Ignoring invalid @{s} at-rule", .{@tagName(at_rule)});
-                            continue;
-                        },
-                        error.UnrecognizedAtRule => {
-                            zss.log.warn("Ignoring unknown at-rule: @{s}", .{@tagName(at_rule)});
-                            continue;
-                        },
-                        else => |e| return e,
-                    };
-                },
+                .at_rule => try ctx.processAtRule(index),
                 .qualified_rule => {
                     if (ctx.font_faces == null) try ctx.processQualifiedRule(index);
                 },
@@ -349,35 +437,83 @@ const RuleProcessor = struct {
     }
 
     /// Process a single qualified rule (selector + declarations).
-    fn processQualifiedRule(ctx: *RuleProcessor, index: Ast.Index) !void {
+    /// A style rule: its selector list — in a nested rule relative to the
+    /// parent rule's (CSS Nesting 1 §2.1) — and the contents of its block.
+    fn processQualifiedRule(ctx: *RuleProcessor, index: Ast.Index) anyerror!void {
         const selector_sequence = ctx.ast.qualifiedRulePrelude(index);
+        const depth = ctx.parents.items.len;
+        if (depth == max_nesting) return;
         const first_complex_selector: selectors.Data.ListIndex = @intCast(ctx.stylesheet.cascade_source.selector_data.items.len);
+        ctx.selector_parser.nesting = ctx.parent_preludes[0..depth];
         ctx.selector_parser.parseComplexSelectorList(&ctx.stylesheet.cascade_source.selector_data, ctx.allocator, selector_sequence) catch |err| switch (err) {
             error.ParseError => return,
             else => |e| return e,
         };
+        const block = selector_sequence.end;
+        if (block.tag(ctx.ast) != .style_block) return;
 
-        // Parse the style block
-        const last_declaration = selector_sequence.end.extra(ctx.ast).index;
+        // The nested rules' selectors are parsed with the same parser.
+        const specificities = try ctx.allocator.dupe(Specificity, ctx.selector_parser.specificities.items);
+        defer ctx.allocator.free(specificities);
+        try ctx.parents.append(ctx.allocator, .{ .first_selector = first_complex_selector, .specificities = specificities });
+        defer _ = ctx.parents.pop();
+        ctx.parent_preludes[depth] = selector_sequence;
+        try ctx.processStyleBlock(block);
+    }
+
+    /// The contents of a style rule's block, or of a conditional group rule's or
+    /// `@layer`'s block inside one: each run of declarations between rules applies
+    /// to the elements the innermost style rule matches, with its selectors'
+    /// specificities, at its place in the order of appearance (CSS Nesting 1 §2.3
+    /// "nested declarations rule"); nested rules and at-rules are processed in turn.
+    fn processStyleBlock(ctx: *RuleProcessor, block: Ast.Index) anyerror!void {
+        assert(block.tag(ctx.ast) == .style_block);
+        var children = block.children(ctx.ast);
+        var last_declaration: Ast.Size = 0;
+        while (children.nextSkipSpaces(ctx.ast)) |child| {
+            switch (child.tag(ctx.ast)) {
+                .declaration_normal, .declaration_important => {
+                    // A declaration with no previous one starts a run (the parser
+                    // also starts one after a nested rule it then discarded).
+                    if (last_declaration != 0 and @intFromEnum(child.extra(ctx.ast).index) == 0) try ctx.addDeclarations(@enumFromInt(last_declaration));
+                    last_declaration = @intFromEnum(child);
+                },
+                .at_rule, .qualified_rule => {
+                    if (last_declaration != 0) try ctx.addDeclarations(@enumFromInt(last_declaration));
+                    last_declaration = 0;
+                    if (child.tag(ctx.ast) == .qualified_rule) {
+                        if (ctx.font_faces == null) try ctx.processQualifiedRule(child);
+                    } else {
+                        try ctx.processAtRule(child);
+                    }
+                },
+                else => {},
+            }
+        }
+        if (last_declaration != 0) try ctx.addDeclarations(@enumFromInt(last_declaration));
+    }
+
+    /// Add the run of declarations ending at `last_declaration` for the
+    /// selectors of the innermost style rule.
+    fn addDeclarations(ctx: *RuleProcessor, last_declaration: Ast.Index) !void {
+        if (ctx.font_faces != null) return;
+        const parent = ctx.parents.items[ctx.parents.items.len - 1];
         var buffer: [zss.property.recommended_buffer_size]u8 = undefined;
         const decl_block = try zss.property.parseDeclarationsFromAst(ctx.env, ctx.ast, ctx.source_code, &buffer, last_declaration, ctx.stylesheet.decl_urls.toManaged(ctx.allocator, ctx.env));
 
-        var index_of_complex_selector = first_complex_selector;
-        const selector_data_len = ctx.stylesheet.cascade_source.selector_data.items.len;
-        for (ctx.selector_parser.specificities.items) |specificity| {
-            // Defensive bounds check: in some cases `specificities.items.len`
+        var index_of_complex_selector = parent.first_selector;
+        const data = ctx.stylesheet.cascade_source.selector_data.items;
+        for (parent.specificities) |specificity| {
+            // Defensive bounds check: in some cases the specificities
             // can exceed the length of the `next_complex_selector` chain
-            // appended to `selector_data` for this rule. Observed on
-            // lobste.rs where `:focus-visible` and `:first-child` selectors
-            // emit parse warnings and leave specificities/selector_data out
-            // of sync, panicking at index 973 of 973 items. Break cleanly
-            // rather than reading past the end.
-            if (index_of_complex_selector >= selector_data_len) {
+            // appended to `selector_data` for this rule (observed on
+            // lobste.rs). Break cleanly rather than reading past the end.
+            if (index_of_complex_selector >= data.len) {
                 zss.log.warn("Selector specificity/data mismatch — skipping remaining selectors in rule", .{});
                 break;
             }
             const selector_number: selectors.Data.ListIndex = @intCast(ctx.unsorted_selectors.len);
-            try ctx.unsorted_selectors.append(ctx.allocator, .{ .index = index_of_complex_selector, .specificity = specificity });
+            try ctx.unsorted_selectors.append(ctx.allocator, .{ .index = index_of_complex_selector, .specificity = specificity, .layer = ctx.layer });
 
             for ([_]Importance{ .important, .normal }) |importance| {
                 const destination_list = switch (importance) {
@@ -393,12 +529,120 @@ const RuleProcessor = struct {
                 });
             }
 
-            index_of_complex_selector = ctx.stylesheet.cascade_source.selector_data.items[index_of_complex_selector].next_complex_selector;
+            index_of_complex_selector = data[index_of_complex_selector].next_complex_selector;
         }
-        // Note: if we broke early due to a selector/specificity length
-        // mismatch, index_of_complex_selector may be < items.len. That's
-        // non-fatal — we've processed what we could.
-        assert(index_of_complex_selector <= ctx.stylesheet.cascade_source.selector_data.items.len);
+    }
+
+    /// An at-rule of a rule list or of a style rule's block.
+    fn processAtRule(ctx: *RuleProcessor, index: Ast.Index) anyerror!void {
+        const at_rule = index.extra(ctx.ast).at_rule orelse {
+            zss.log.warn("Ignoring unknown at-rule: @{f}", .{ctx.source_code.formatAtKeywordToken(index.location(ctx.ast))});
+            return;
+        };
+        ctx.handleAtRule(at_rule, index) catch |err| switch (err) {
+            error.InvalidAtRule => zss.log.warn("Ignoring invalid @{s} at-rule", .{@tagName(at_rule)}),
+            error.UnrecognizedAtRule => zss.log.warn("Ignoring unknown at-rule: @{s}", .{@tagName(at_rule)}),
+            else => |e| return e,
+        };
+    }
+
+    /// The block of a conditional group rule or `@layer`: a rule list, or
+    /// inside a style rule a style block.
+    fn processBlock(ctx: *RuleProcessor, block: Ast.Index) anyerror!void {
+        switch (block.tag(ctx.ast)) {
+            .rule_list => try ctx.processRuleList(block),
+            .style_block => if (ctx.parents.items.len != 0) try ctx.processStyleBlock(block),
+            else => unreachable,
+        }
+    }
+
+    /// The prelude of an at-rule and its block, if it has one.
+    fn atRuleParts(ctx: *RuleProcessor, at_rule_index: Ast.Index) struct { Ast.Sequence, ?Ast.Index } {
+        var prelude = at_rule_index.children(ctx.ast);
+        var probe = prelude;
+        while (probe.nextKeepSpaces(ctx.ast)) |child| {
+            switch (child.tag(ctx.ast)) {
+                .rule_list, .style_block => {
+                    prelude.end = child;
+                    return .{ prelude, child };
+                },
+                else => {},
+            }
+        }
+        return .{ prelude, null };
+    }
+
+    /// `@layer` (CSS Cascade 5 §6.4.3): the statement `@layer <layer-name>#;`
+    /// names layers in order; the block `@layer <layer-name>? { <rule-list> }`
+    /// puts its rules in the named layer, or in a new anonymous one. A name
+    /// is relative to the layer the rule stands in.
+    fn handleLayerRule(ctx: *RuleProcessor, at_rule_index: Ast.Index) !void {
+        var prelude, const block = ctx.atRuleParts(at_rule_index);
+        const layers = ctx.layers orelse {
+            if (block) |b| try ctx.processBlock(b);
+            return;
+        };
+        // Check the whole prelude before naming any layer.
+        var check = prelude;
+        var names: usize = 0;
+        while (true) {
+            if (check.emptySkipSpaces(ctx.ast)) break;
+            if (names != 0) {
+                const comma = check.nextKeepSpaces(ctx.ast).?;
+                if (comma.tag(ctx.ast) != .token_comma) return error.InvalidAtRule;
+            }
+            if (!try ctx.layerName(&check, null)) return error.InvalidAtRule;
+            names += 1;
+        }
+        if (block) |b| {
+            if (names > 1) return error.InvalidAtRule;
+            const saved = ctx.layer;
+            defer ctx.layer = saved;
+            if (names == 0) {
+                ctx.layer = try layers.anonymous(ctx.allocator, saved);
+            } else {
+                _ = try ctx.layerName(&prelude, &ctx.layer);
+            }
+            try ctx.processBlock(b);
+        } else {
+            if (names == 0) return error.InvalidAtRule;
+            for (0..names) |i| {
+                if (i != 0) _ = prelude.nextSkipSpaces(ctx.ast);
+                var layer = ctx.layer;
+                _ = try ctx.layerName(&prelude, &layer);
+            }
+        }
+    }
+
+    /// <layer-name> = <ident> [ '.' <ident> ]* (no white space; no CSS-wide
+    /// keyword). Consumes it from `sequence`; false if there is none. With
+    /// `layer`, the layer it names below `layer.*` is found or made and
+    /// written back.
+    fn layerName(ctx: *RuleProcessor, sequence: *Ast.Sequence, layer: ?*Layers.Id) !bool {
+        _ = sequence.skipSpaces(ctx.ast);
+        while (true) {
+            const ident = sequence.nextKeepSpaces(ctx.ast) orelse return false;
+            if (ident.tag(ctx.ast) != .token_ident) return false;
+            const location = ident.location(ctx.ast);
+            inline for (.{ "initial", "inherit", "unset", "revert", "revert-layer", "default" }) |keyword| {
+                if (ctx.source_code.identifierEqlIgnoreCase(location, keyword)) return false;
+            }
+            if (layer) |l| {
+                var name: std.ArrayListUnmanaged(u8) = .empty;
+                defer name.deinit(ctx.allocator);
+                var it = ctx.source_code.identTokenIterator(location);
+                while (it.next()) |codepoint| {
+                    var utf8: [4]u8 = undefined;
+                    const n = std.unicode.utf8Encode(codepoint, &utf8) catch continue;
+                    try name.appendSlice(ctx.allocator, utf8[0..n]);
+                }
+                l.* = try ctx.layers.?.named(ctx.allocator, l.*, name.items);
+            }
+            var after = sequence.*;
+            const dot = after.nextKeepSpaces(ctx.ast) orelse return true;
+            if (dot.tag(ctx.ast) != .token_delim or dot.extra(ctx.ast).codepoint != '.') return true;
+            sequence.* = after;
+        }
     }
 
     /// Handle a recognized at-rule.
@@ -415,6 +659,7 @@ const RuleProcessor = struct {
             .supports => {
                 try ctx.handleSupportsRule(at_rule_index);
             },
+            .layer => try ctx.handleLayerRule(at_rule_index),
             .@"font-face" => {
                 if (ctx.keyframes != null) return;
                 if (ctx.font_faces) |collector| try ctx.collectFontFace(collector, at_rule_index);
@@ -634,16 +879,7 @@ const RuleProcessor = struct {
     /// @media (CSS Conditional 3 §5): process the contained rules if the media
     /// query list in the prelude matches the environment's device.
     fn handleMediaRule(ctx: *RuleProcessor, at_rule_index: Ast.Index) !void {
-        var prelude = at_rule_index.children(ctx.ast);
-        var rule_list: ?Ast.Index = null;
-        var probe = prelude;
-        while (probe.nextKeepSpaces(ctx.ast)) |child| {
-            if (child.tag(ctx.ast) == .rule_list) {
-                rule_list = child;
-                prelude.end = child;
-                break;
-            }
-        }
+        const prelude, const rule_list = ctx.atRuleParts(at_rule_index);
         // @media without a block.
         const nested_rule_list = rule_list orelse return;
         const device = ctx.env.mediaDevice();
@@ -652,26 +888,17 @@ const RuleProcessor = struct {
             defer queries.deinit();
             if (!queries.matches(ctx.allocator, device)) return;
         }
-        try ctx.processRuleList(nested_rule_list);
+        try ctx.processBlock(nested_rule_list);
     }
 
     /// @supports (CSS Conditional 3 §6): process the contained rules if the
     /// condition in the prelude holds. A prelude that is not a
     /// <supports-condition> makes the whole rule invalid.
     fn handleSupportsRule(ctx: *RuleProcessor, at_rule_index: Ast.Index) !void {
-        var prelude = at_rule_index.children(ctx.ast);
-        var rule_list: ?Ast.Index = null;
-        var probe = prelude;
-        while (probe.nextKeepSpaces(ctx.ast)) |child| {
-            if (child.tag(ctx.ast) == .rule_list) {
-                rule_list = child;
-                prelude.end = child;
-                break;
-            }
-        }
+        var prelude, const rule_list = ctx.atRuleParts(at_rule_index);
         const nested_rule_list = rule_list orelse return;
         const holds = (try ctx.supportsCondition(&prelude)) orelse return error.InvalidAtRule;
-        if (holds) try ctx.processRuleList(nested_rule_list);
+        if (holds) try ctx.processBlock(nested_rule_list);
     }
 
     /// <supports-condition> = not <supports-in-parens>

@@ -231,8 +231,36 @@ pub const Parser = struct {
         index: Ast.Size,
         index_of_block: ?Ast.Size = null,
         is_style_rule: bool,
-        index_of_last_declaration: ?Ast.Size = null,
+        /// A rule in a style rule's block (CSS Syntax 3 "consume a qualified
+        /// rule" with *nested*): a top-level `;` or `}` in its prelude ends it
+        /// as invalid.
+        nested: bool = false,
+        declarations: DeclarationGroups = .{},
         discarded: bool = false,
+    };
+
+    /// The declarations of a block that may hold rules too (CSS Nesting 1 §2):
+    /// each run of declarations between rules is a chain of its own (a
+    /// declaration's extra is the previous one of its run, 0 at the start).
+    /// The block's extra is the last declaration of its first run — the
+    /// declarations of the rule itself; the later runs are nested declarations
+    /// rules, found by walking the block's children.
+    const DeclarationGroups = struct {
+        last: ?Ast.Size = null,
+        first_run_last: ?Ast.Size = null,
+        in_first_run: bool = true,
+
+        fn ruleSeen(groups: *DeclarationGroups) void {
+            if (groups.in_first_run) {
+                groups.first_run_last = groups.last;
+                groups.in_first_run = false;
+            }
+            groups.last = null;
+        }
+
+        fn blockExtra(groups: DeclarationGroups) Ast.Size {
+            return (if (groups.in_first_run) groups.last else groups.first_run_last) orelse 0;
+        }
     };
 
     pub const Failure = struct {
@@ -443,7 +471,7 @@ fn consumeListOfRules(parser: *Parser, ast: *AstManaged, top_level: bool) !Ast.S
                     continue :sw .token_ident;
                 } // TODO: Handle else case
             },
-            .token_at_keyword => |at_rule| try consumeAtRule(parser, ast, location, at_rule),
+            .token_at_keyword => |at_rule| try consumeAtRule(parser, ast, location, at_rule, false),
             else => {
                 parser.setLocation(location);
                 const rule_index = try ast.addComplexComponent(.qualified_rule, location);
@@ -472,7 +500,10 @@ fn consumeListOfComponentValues(parser: *Parser, ast: *AstManaged) !Ast.Size {
     return index;
 }
 
-fn consumeAtRule(parser: *Parser, ast: *AstManaged, main_location: Location, at_rule: ?Token.AtRule) !void {
+/// `nested`: the at-rule stands in a style rule's block (CSS Nesting 1 §2.2): the
+/// block of a conditional group rule or `@layer` there holds declarations and
+/// nested rules (a `style_block`), not a rule list.
+fn consumeAtRule(parser: *Parser, ast: *AstManaged, main_location: Location, at_rule: ?Token.AtRule, nested: bool) Parser.Error!void {
     const index = try ast.addComplexComponent(.at_rule, main_location);
     while (true) {
         const token, const location = try parser.nextTokenAllowEof();
@@ -484,11 +515,11 @@ fn consumeAtRule(parser: *Parser, ast: *AstManaged, main_location: Location, at_
                 break;
             },
             .token_left_curly => {
-                // @media and @supports blocks contain nested rules — parse as
+                // @media, @supports and @layer blocks contain rules — parse as
                 // a rule list. Other at-rules get their block parsed as raw
                 // component values.
-                if (at_rule == .media or at_rule == .supports) {
-                    try consumeBlockRuleList(parser, ast, location);
+                if (at_rule == .media or at_rule == .supports or at_rule == .layer) {
+                    if (nested) try consumeNestedStyleBlock(parser, ast, location) else try consumeBlockRuleList(parser, ast, location);
                 } else {
                     _ = try consumeComponentValue(parser, ast, .token_left_curly, location, .css);
                 }
@@ -514,7 +545,7 @@ fn consumeBlockRuleList(parser: *Parser, ast: *AstManaged, brace_location: Locat
                 // Inside a block, CDO/CDC are not special — treat as qualified rule start.
                 continue :sw .token_ident;
             },
-            .token_at_keyword => |nested_at_rule| try consumeAtRule(parser, ast, location, nested_at_rule),
+            .token_at_keyword => |nested_at_rule| try consumeAtRule(parser, ast, location, nested_at_rule, false),
             else => {
                 parser.setLocation(location);
                 const rule_index = try ast.addComplexComponent(.qualified_rule, location);
@@ -528,6 +559,19 @@ fn consumeBlockRuleList(parser: *Parser, ast: *AstManaged, brace_location: Locat
     ast.finishComplexComponent(index);
 }
 
+/// The {}-block of a conditional group rule or `@layer` inside a style rule:
+/// declarations and nested rules, as a `style_block`. The opening '{' has
+/// been consumed.
+fn consumeNestedStyleBlock(parser: *Parser, ast: *AstManaged, brace_location: Location) Parser.Error!void {
+    const index = try ast.addComplexComponent(.style_block, brace_location);
+    var declarations: Parser.DeclarationGroups = .{};
+    while (try consumeStyleBlockItem(parser, ast, &declarations)) |nested_rule_index| {
+        try parser.increaseDepth(parser.getLocation());
+        try consumeQualifiedRuleAt(parser, ast, .{ .index = nested_rule_index, .is_style_rule = true, .nested = true });
+    }
+    ast.finishComplexComponentExtra(index, .{ .index = @enumFromInt(declarations.blockExtra()) });
+}
+
 /// The number of qualified rules being parsed (the enclosing rules of the
 /// current one included).
 fn ruleDepth(parser: *const Parser) usize {
@@ -537,7 +581,7 @@ fn ruleDepth(parser: *const Parser) usize {
 /// Parse the qualified rule `rule` (whose component was just added) to its
 /// end. It may be nested in rules still being parsed — a style rule inside
 /// `@media` inside a style rule (CSS Nesting) — which stay on the stack.
-fn consumeQualifiedRuleAt(parser: *Parser, ast: *AstManaged, rule: Parser.QualifiedRule) !void {
+fn consumeQualifiedRuleAt(parser: *Parser, ast: *AstManaged, rule: Parser.QualifiedRule) Parser.Error!void {
     const base = ruleDepth(parser);
     if (parser.rule_stack.top == null) parser.rule_stack.top = rule else try parser.rule_stack.push(parser.allocator, rule);
     try consumeQualifiedRule(parser, ast, base);
@@ -557,12 +601,12 @@ fn consumeQualifiedRule(parser: *Parser, ast: *AstManaged, base: usize) !void {
         }
 
         if (qualified_rule.index_of_block != null and qualified_rule.is_style_rule) {
-            if (try consumeStyleBlockContents(parser, ast, qualified_rule)) |nested_rule_index| {
+            if (try consumeStyleBlockItem(parser, ast, &qualified_rule.declarations)) |nested_rule_index| {
                 try parser.increaseDepth(parser.getLocation());
-                try parser.rule_stack.push(parser.allocator, .{ .index = nested_rule_index, .is_style_rule = false });
+                try parser.rule_stack.push(parser.allocator, .{ .index = nested_rule_index, .is_style_rule = true, .nested = true });
                 continue;
             }
-            ast.finishComplexComponentExtra(qualified_rule.index_of_block.?, .{ .index = @enumFromInt(qualified_rule.index_of_last_declaration orelse 0) });
+            ast.finishComplexComponentExtra(qualified_rule.index_of_block.?, .{ .index = @enumFromInt(qualified_rule.declarations.blockExtra()) });
         }
 
         ast.finishComplexComponentExtra(qualified_rule.index, .{ .index = @enumFromInt(qualified_rule.index_of_block.?) });
@@ -583,6 +627,18 @@ fn consumeQualifiedRulePrelude(parser: *Parser, ast: *AstManaged, qualified_rule
                 ast.shrink(qualified_rule.index); // TODO: Do not shrink the Ast
                 return;
             },
+            .token_semicolon, .token_right_curly => {
+                if (!qualified_rule.nested) {
+                    _ = try consumeComponentValue(parser, ast, token, location, .css);
+                    continue;
+                }
+                // A nested rule ends, invalid, at a top-level ';' (consumed) or
+                // at the '}' of the enclosing block (left for it).
+                if (token == .token_right_curly) parser.setLocation(location);
+                qualified_rule.discarded = true;
+                ast.shrink(qualified_rule.index);
+                return;
+            },
             .token_left_curly => {
                 qualified_rule.index_of_block = switch (qualified_rule.is_style_rule) {
                     false => try consumeComponentValue(parser, ast, .token_left_curly, location, .css),
@@ -595,9 +651,12 @@ fn consumeQualifiedRulePrelude(parser: *Parser, ast: *AstManaged, qualified_rule
     }
 }
 
-/// A `null` return value means the style block is finished parsing.
-/// A non-`null` return value is the index of a nested qualified rule.
-fn consumeStyleBlockContents(parser: *Parser, ast: *AstManaged, qualified_rule: *Parser.QualifiedRule) !?Ast.Size {
+/// Consume the contents of a style rule's block (CSS Syntax 3 "consume a
+/// block's contents") up to its end or to the start of a nested rule.
+/// A `null` return value means the block is finished parsing.
+/// A non-`null` return value is the index of a nested qualified rule, to be
+/// parsed by the caller (its component is added, its prelude not yet read).
+fn consumeStyleBlockItem(parser: *Parser, ast: *AstManaged, declarations: *Parser.DeclarationGroups) Parser.Error!?Ast.Size {
     while (true) {
         const token, const location = try parser.nextTokenAllowEof();
         switch (token) {
@@ -608,26 +667,52 @@ fn consumeStyleBlockContents(parser: *Parser, ast: *AstManaged, qualified_rule: 
                 return null;
             },
             .token_whitespace, .token_comments, .token_semicolon => {},
-            .token_at_keyword => |at_rule| try consumeAtRule(parser, ast, location, at_rule),
-            .token_ident => {
-                if (try consumeDeclaration(parser, ast, location, qualified_rule.index_of_last_declaration, .css)) |decl_index| {
-                    qualified_rule.index_of_last_declaration = decl_index;
-                } else {
-                    try seekToEndOfDeclaration(parser, .css);
-                }
+            .token_at_keyword => |at_rule| {
+                declarations.ruleSeen();
+                try consumeAtRule(parser, ast, location, at_rule, true);
             },
             else => {
-                if (token == .token_delim and token.token_delim == '&') {
-                    parser.setLocation(location);
-                    return try ast.addComplexComponent(.qualified_rule, location);
-                } else {
-                    // NOTE: Parse error
-                    parser.setLocation(location);
-                    try seekToEndOfDeclaration(parser, .css);
+                // An identifier starts a declaration; when what follows is no
+                // valid declaration (no colon, or a value with a {}-block and
+                // something else: `a:hover { ... }`), the text is read again as
+                // a nested rule.
+                if (token == .token_ident) {
+                    const ast_len = ast.len();
+                    if (try consumeDeclaration(parser, ast, location, declarations.last, .css)) |decl_index| {
+                        if (!declarationIsRule(parser, ast, decl_index, location)) {
+                            declarations.last = decl_index;
+                            continue;
+                        }
+                        ast.shrink(ast_len);
+                    }
                 }
+                parser.setLocation(location);
+                declarations.ruleSeen();
+                return try ast.addComplexComponent(.qualified_rule, location);
             },
         }
     }
+}
+
+/// CSS Syntax 3 "consume a declaration", step 8: a declaration that is no
+/// custom property and whose value has a top-level {}-block and any other
+/// non-whitespace value is invalid (it is a nested rule).
+fn declarationIsRule(parser: *Parser, ast: *AstManaged, decl_index: Ast.Size, name_location: Location) bool {
+    const source = parser.tokenizer.getSourceCode();
+    if (std.mem.startsWith(u8, source.text[@intFromEnum(name_location)..], "--")) return false;
+    const tags = ast.components.items(.tag);
+    const siblings = ast.components.items(.next_sibling);
+    var has_block = false;
+    var has_other = false;
+    var i = decl_index + 1;
+    while (i < ast.len()) : (i = siblings[i]) {
+        switch (tags[i]) {
+            .token_whitespace, .token_comments => {},
+            .simple_block_curly => has_block = true,
+            else => has_other = true,
+        }
+    }
+    return has_block and has_other;
 }
 
 fn seekToEndOfDeclaration(parser: *Parser, document_type: DocumentType) !void {

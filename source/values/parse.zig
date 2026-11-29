@@ -1553,6 +1553,33 @@ pub fn lineHeight(ctx: *Context) ?types.LineHeight {
     if (parseNumberFactor(ctx)) |factor| return .{ .number = factor };
     const item = ctx.next() orelse return null;
     switch (item.tag) {
+        // A math function (CSS Values 4 §10): a <number> or a
+        // <length-percentage> by the type of its calculation, clamped to the
+        // property's range [0,∞] where it folds to one quantity (§10.12). One
+        // that does not fold to a sum (min() / max() over different units) is
+        // not supported.
+        .function => {
+            if (!zss.values.calc.isMathFunction(ctx.source_code, ctx.ast, item.index)) return null;
+            const env = ctx.env orelse return null;
+            const value = (zss.values.calc.parseNumberOrLength(ctx.ast, ctx.source_code, &env.calc, env.allocator, item.index, .{
+                .percentages = true,
+                .viewport_width_px = ctx.viewport_width_px,
+                .viewport_height_px = ctx.viewport_height_px,
+            }) catch return null) orelse return null;
+            switch (value) {
+                .number => |n| return .{ .number = @max(n, 0) },
+                .length => |v| switch (v) {
+                    .node => return null,
+                    .linear => |l| {
+                        const em = l.em + l.percentage / 100.0;
+                        if (em == 0 and l.rem == 0) return .{ .length = @max(l.px, 0) };
+                        if (l.px == 0 and l.rem == 0) return .{ .em = @max(em, 0) };
+                        if (l.px == 0 and em == 0) return .{ .rem = @max(l.rem, 0) };
+                        return .{ .mixed = .{ .px = l.px, .em = em, .rem = l.rem } };
+                    },
+                },
+            }
+        },
         // Percentage tokens hold the number as written (150% = 150).
         .token_percentage => {
             const number = item.index.extra(ctx.ast).number orelse return null;

@@ -76,6 +76,8 @@ pub const Token = union(enum) {
         namespace,
         media,
         supports,
+        /// Cascade layers (CSS Cascade 5 §6.4.3).
+        layer,
         @"font-face",
         keyframes,
         /// The legacy name of `@keyframes` (Compatibility Standard §3.2).

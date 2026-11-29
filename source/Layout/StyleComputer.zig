@@ -643,6 +643,7 @@ fn computeFont(comptime stage: Stage, specified: SpecifiedValues(.font), sc: *co
     switch (specified.line_height) {
         .em => |m| result.line_height = .{ .length = m * size },
         .rem => |m| result.line_height = .{ .length = m * rootFontSizePx(stage, sc, node) },
+        .mixed => |m| result.line_height = .{ .length = @max(m.px + m.em * size + m.rem * rootFontSizePx(stage, sc, node), 0) },
         else => {},
     }
     return result;

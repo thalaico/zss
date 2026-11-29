@@ -662,11 +662,12 @@ fn setInlineBoxMetrics(layout: *Layout, ifc: *Ifc, index: Ifc.Size, font: anytyp
     const content: Unit = ascent +| descent;
     const line_height: Unit = switch (font.line_height) {
         .normal => content +| @as(Unit, zss.math.unitsFromFloat(m.line_gap * upp)),
-        .number => |n| zss.math.unitsFromFloat(@round(n * size * upp)),
-        .length => |px| zss.math.unitsFromFloat(@round(px * upp)),
+        // Blink: LayoutUnit(ComputedLineHeight()), a truncation.
+        .number => |n| zss.math.unitsFromFloat(n * size * upp),
+        .length => |px| zss.math.unitsFromFloat(px * upp),
         // Font-relative lengths are computed to lengths
         // (StyleComputer.computeFont); these are computed values.
-        .em, .rem => unreachable,
+        .em, .rem, .mixed => unreachable,
     };
     // Blink floors the half-leading above the ascent to whole pixels; the
     // descent side gets the rest.

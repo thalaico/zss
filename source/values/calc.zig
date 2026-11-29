@@ -552,6 +552,33 @@ pub fn parseLength(
     };
 }
 
+pub const NumberOrLength = union(enum) {
+    number: f32,
+    length: Value,
+};
+
+/// Parses the math function at `function_index` as a <number> or a
+/// <length-percentage> (CSS Values 4 §10.7: the type of the calculation
+/// decides), for a property that takes either. Null if it is not valid.
+pub fn parseNumberOrLength(
+    ast: Ast,
+    source_code: SourceCode,
+    table: *Table,
+    allocator: Allocator,
+    function_index: Ast.Index,
+    options: Options,
+) Allocator.Error!?NumberOrLength {
+    var p: Parser = .{ .ast = ast, .source_code = source_code, .table = table, .allocator = allocator, .options = options };
+    const typed = p.function(function_index) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Invalid => return null,
+    };
+    return switch (typed) {
+        .number => |n| .{ .number = n },
+        .length => |v| .{ .length = v },
+    };
+}
+
 /// Whether the function at `index` is one of the math functions.
 pub fn isMathFunction(source_code: SourceCode, ast: Ast, index: Ast.Index) bool {
     if (index.tag(ast) != .function) return false;

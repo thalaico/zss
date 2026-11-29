@@ -37,6 +37,11 @@ pub const Parser = struct {
     /// Set while parsing a :has() argument, where :has() may not nest
     /// (Selectors 4 §4.5).
     in_has: bool = false,
+    /// The preludes of the style rules the rule being parsed is nested in,
+    /// outermost first (CSS Nesting 1): empty for a top-level rule. With it
+    /// set, the selectors of the list are relative to `&` (§2.1) and `&` is
+    /// `:is()` of the last prelude, itself read with the preludes before it.
+    nesting: []const Ast.Sequence = &.{},
 
     pub fn init(
         env: *Environment,
@@ -76,7 +81,8 @@ pub const Parser = struct {
         const managed = DataListManaged{ .list = data_list, .allocator = data_list_allocator };
         const old_len = managed.len();
 
-        (try parseComplexSelector(parser, managed)) orelse {
+        errdefer managed.reset(old_len);
+        (try parseComplexOrRelativeSelector(parser, managed, nestedLeading(parser))) orelse {
             managed.reset(old_len);
             return parser.fail();
         };
@@ -87,7 +93,7 @@ pub const Parser = struct {
                 managed.reset(old_len);
                 return parser.fail();
             }
-            (try parseComplexSelector(parser, managed)) orelse {
+            (try parseComplexOrRelativeSelector(parser, managed, nestedLeading(parser))) orelse {
                 managed.reset(old_len);
                 return parser.fail();
             };
@@ -185,26 +191,89 @@ const DataListManaged = struct {
     }
 };
 
-fn parseComplexSelector(parser: *Parser, data_list: DataListManaged) !?void {
-    return parseComplexOrRelativeSelector(parser, data_list, null);
+/// What a relative selector is relative to, and the combinator that joins it.
+const Leading = struct {
+    combinator: selectors.Combinator,
+    anchor: enum { has, nesting },
+};
+
+/// In a nested style rule (CSS Nesting 1 §2.1), at the start of a complex
+/// selector: the selector is relative — to `&`, by its leading combinator
+/// (consumed here) or by a descendant combinator — when it starts with a
+/// combinator or names no `&` anywhere. Null outside a nested rule and for a
+/// selector that places its `&` itself.
+fn nestedLeading(parser: *Parser) ?Leading {
+    if (parser.nesting.len == 0) return null;
+    _ = parser.skipSpaces();
+    if (parser.accept(.token_delim)) |index| {
+        switch (index.extra(parser.ast).codepoint) {
+            '>' => return .{ .combinator = .child, .anchor = .nesting },
+            '+' => return .{ .combinator = .next_sibling, .anchor = .nesting },
+            '~' => return .{ .combinator = .subsequent_sibling, .anchor = .nesting },
+            else => parser.sequence.reset(index),
+        }
+    }
+    var rest = parser.sequence;
+    while (rest.nextKeepSpaces(parser.ast)) |index| {
+        if (index.tag(parser.ast) == .token_comma) break;
+        if (hasNestingSelector(parser.ast, index)) return null;
+    }
+    return .{ .combinator = .descendant, .anchor = .nesting };
+}
+
+fn hasNestingSelector(ast: Ast, index: Ast.Index) bool {
+    switch (index.tag(ast)) {
+        .token_delim => return index.extra(ast).codepoint == '&',
+        .function, .simple_block_paren, .simple_block_square, .simple_block_curly => {
+            var children = index.children(ast);
+            while (children.nextKeepSpaces(ast)) |child| {
+                if (hasNestingSelector(ast, child)) return true;
+            }
+            return false;
+        },
+        else => return false,
+    }
+}
+
+/// The nesting selector `&` (CSS Nesting 1 §3): `:is()` of the parent rule's
+/// selector list, read again here with the preludes of the rules around it.
+/// Outside a nested rule it is `:scope`.
+fn parseNestingSelector(parser: *Parser, data_list: DataListManaged) Error!void {
+    if (parser.nesting.len == 0) {
+        try data_list.appendSlice(&.{
+            .{ .simple_selector_tag = .pseudo_class },
+            .{ .pseudo_class_selector = .scope },
+        });
+        return;
+    }
+    const saved = parser.nesting;
+    defer parser.nesting = saved;
+    parser.nesting = saved[0 .. saved.len - 1];
+    try parseSelectorList(parser, data_list, saved[saved.len - 1], .is, true);
 }
 
 /// A <complex-selector>, or with `leading` a <relative-selector> (Selectors 4
 /// §3.5) whose leading combinator has already been consumed. A relative
-/// selector is stored as a complex selector whose first compound is a lone
-/// `has_anchor`, joined to the rest by the leading combinator.
-fn parseComplexOrRelativeSelector(parser: *Parser, data_list: DataListManaged, leading: ?selectors.Combinator) !?void {
+/// selector is stored as a complex selector whose first compound is its
+/// anchor — a lone `has_anchor`, or the nesting selector — joined to the rest
+/// by the leading combinator.
+fn parseComplexOrRelativeSelector(parser: *Parser, data_list: DataListManaged, leading: ?Leading) Error!?void {
     const complex_start = try data_list.beginComplexSelector();
     try parser.specificities.ensureUnusedCapacity(parser.allocator, 1);
     parser.specificity = .{};
     parser.valid = true;
 
     var compound_start = complex_start + 1;
-    if (leading) |combinator| {
-        try data_list.appendSlice(&.{
-            .{ .simple_selector_tag = .has_anchor },
-            .{ .trailing = .{ .combinator = combinator, .compound_selector_start = compound_start } },
-        });
+    if (leading) |l| {
+        switch (l.anchor) {
+            .has => try data_list.append(.{ .simple_selector_tag = .has_anchor }),
+            .nesting => {
+                const valid = parser.valid;
+                try parseNestingSelector(parser, data_list);
+                parser.valid = valid;
+            },
+        }
+        try data_list.append(.{ .trailing = .{ .combinator = l.combinator, .compound_selector_start = compound_start } });
         compound_start = data_list.len();
     }
     _ = parser.skipSpaces();
@@ -423,6 +492,10 @@ fn parseSubclassSelector(parser: *Parser, data_list: DataListManaged) !?void {
             return;
         },
         .token_delim => class_selector: {
+            if (first_component_index.extra(parser.ast).codepoint == '&') {
+                try parseNestingSelector(parser, data_list);
+                return;
+            }
             if (first_component_index.extra(parser.ast).codepoint != '.') break :class_selector;
             const class_name_index = parser.accept(.token_ident) orelse break :class_selector;
             const location = class_name_index.location(parser.ast);
@@ -602,6 +675,13 @@ const Error = error{ ParseError, OutOfMemory, MaxSizeExceeded, OutOfSegments };
 /// verdict is unknown — the whole :not() is then emitted as an unsupported
 /// pseudo-class, which matches nothing.
 fn parseSelectorListPseudoClass(parser: *Parser, data_list: DataListManaged, function_index: Ast.Index, kind: ListPseudoClass) Error!void {
+    return parseSelectorList(parser, data_list, function_index.children(parser.ast), kind, false);
+}
+
+/// `arguments`: the function's contents, or for `&` (`parent_prelude`) the
+/// parent rule's prelude, whose selectors are relative when that rule is nested
+/// too.
+fn parseSelectorList(parser: *Parser, data_list: DataListManaged, arguments: Ast.Sequence, kind: ListPseudoClass, parent_prelude: bool) Error!void {
     const saved_sequence = parser.sequence;
     defer parser.sequence = saved_sequence;
     const saved_pe = parser.last_pseudo_element;
@@ -628,7 +708,7 @@ fn parseSelectorListPseudoClass(parser: *Parser, data_list: DataListManaged, fun
         parser.in_has = true;
     }
 
-    parser.sequence = function_index.children(parser.ast);
+    parser.sequence = arguments;
     var count: u8 = 0;
     var invalid = false;
     while (true) {
@@ -640,7 +720,7 @@ fn parseSelectorListPseudoClass(parser: *Parser, data_list: DataListManaged, fun
         }
         const arg_start = data_list.len();
         const specificities_before = parser.specificities.items.len;
-        const ok = parseListArgument(parser, data_list, kind) catch |err| switch (err) {
+        const ok = parseListArgument(parser, data_list, kind, parent_prelude) catch |err| switch (err) {
             error.ParseError => false,
             else => |e| return e,
         };
@@ -715,19 +795,19 @@ fn parseSelectorListPseudoClass(parser: *Parser, data_list: DataListManaged, fun
 
 /// One argument of a selector-list pseudo-class, up to (not including) the
 /// next top-level comma. Returns false if it is invalid.
-fn parseListArgument(parser: *Parser, data_list: DataListManaged, kind: ListPseudoClass) Error!bool {
-    var leading: ?selectors.Combinator = null;
+fn parseListArgument(parser: *Parser, data_list: DataListManaged, kind: ListPseudoClass, parent_prelude: bool) Error!bool {
+    var leading: ?Leading = if (parent_prelude) nestedLeading(parser) else null;
     if (kind == .has) {
         // Selectors 4 §3.5: an optional leading combinator, descendant
         // when absent. Any other delimiter starts the selector itself
         // (`.class`, `*`).
-        leading = .descendant;
+        leading = .{ .combinator = .descendant, .anchor = .has };
         _ = parser.skipSpaces();
         if (parser.accept(.token_delim)) |index| {
             switch (index.extra(parser.ast).codepoint) {
-                '>' => leading = .child,
-                '+' => leading = .next_sibling,
-                '~' => leading = .subsequent_sibling,
+                '>' => leading.?.combinator = .child,
+                '+' => leading.?.combinator = .next_sibling,
+                '~' => leading.?.combinator = .subsequent_sibling,
                 else => parser.sequence.reset(index),
             }
         }
