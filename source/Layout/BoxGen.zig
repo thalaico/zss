@@ -75,9 +75,9 @@ pub const GridContainerInfo = struct {
     areas: zss.values.types.GridAreas,
     child_area_hashes: [128]u32,
     child_count: u8,
-    /// `align-items` (CSS Box Alignment 3 §6.1; `normal` behaves as
-    /// `stretch` for non-replaced grid items).
-    align_items: BlockInfo.FlexAlign = .stretch,
+    /// `align-items` / `justify-items` (CSS Box Alignment 3 §6.1, §6.2).
+    align_items: zss.values.types.AlignItems = .normal,
+    justify_items: zss.values.types.AlignItems = .normal,
 };
 
 pub const FlexContainerKey = struct {
@@ -565,6 +565,10 @@ pub const BlockInfo = struct {
     /// align-self override for this item (default .auto = defer to container's
     /// align-items). See BoxTree.Subtree.Block.align_self for full semantics.
     align_self: zss.values.types.AlignSelf = .auto,
+    justify_self: zss.values.types.AlignSelf = .auto,
+    /// A grid container's `align-items` / `justify-items`.
+    grid_align_items: zss.values.types.AlignItems = .normal,
+    grid_justify_items: zss.values.types.AlignItems = .normal,
     /// A float was generated in this BFC root's formatting context:
     /// `bfc.zig` lays the context out when the root is finished.
     bfc_has_floats: bool = false,
@@ -861,7 +865,8 @@ pub fn popFlowBlock(
             .areas = block_info.grid_areas,
             .child_area_hashes = block_info.grid_child_area_hashes,
             .child_count = block_info.grid_child_count,
-            .align_items = block_info.flex_align,
+            .align_items = block_info.grid_align_items,
+            .justify_items = block_info.grid_justify_items,
         }) catch {};
         if (block_info.fit_content_available) |available| fitContentWidth(layout, subtree, box_gen.currentSubtree(), block.index, block.skip, &block_info.sizes, available);
         const grid_width = block_info.sizes.get(.inline_size).?;
@@ -901,7 +906,7 @@ pub fn popFlowBlock(
         .normal => block_info.sizes.get(.inline_size).?,
         .stf => |aw| flow.solveUsedWidth(aw, block_info.sizes.min_inline_size, block_info.sizes.max_inline_size),
     };
-    const height = flow.solveUsedHeight(block_info.sizes, form_controls.lineIfEmpty(layout, block_info.node, auto_height));
+    const height = flow.solveUsedHeight(block_info.sizes, width, form_controls.lineIfEmpty(layout, block_info.node, auto_height));
     const inner_block: BoxTree.BoxStyle.InnerBlock =
         if (block_info.is_flex_container) .flex else if (block_info.is_grid_container) .grid else .flow;
     setDataBlock(subtree, block.index, block_info.sizes, block.skip, width, height, block_info.stacking_context_id, block_info.node, block_info.out_of_flow, inner_block);
@@ -922,6 +927,7 @@ pub fn popFlowBlock(
     subtree.items(.flex_shrink)[block.index] = block_info.flex_shrink;
     subtree.items(.flex_basis_px)[block.index] = block_info.flex_basis_px;
     subtree.items(.align_self)[block.index] = block_info.align_self;
+    subtree.items(.intrinsic)[block.index].justify_self = block_info.justify_self;
     subtree.items(.list_style_type)[block.index] = .none;
 
     // A shrink-to-fit inline-block's content was laid out against the
@@ -945,9 +951,9 @@ pub fn popFlowBlock(
 /// CSS 2.1 §10.7) as the first pass did.
 fn relayoutAtUsedWidth(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id, index: Subtree.Size, width: math.Unit, sizes: BlockUsedSizes, node: NodeId) void {
     relayout.relayoutContent(layout, subtree, subtree_id, index, width);
-    if (sizes.get(.block_size) != null) return;
+    if (sizes.get(.block_size) != null or sizes.intrinsic.ratio.value != 0) return;
     const content_h = subtree.items(.box_offsets)[index].content_size.h;
-    relayout.setContentHeight(subtree, index, flow.solveUsedHeight(sizes, form_controls.lineIfEmpty(layout, node, content_h)));
+    relayout.setContentHeight(subtree, index, flow.solveUsedHeight(sizes, width, form_controls.lineIfEmpty(layout, node, content_h)));
 }
 
 pub fn pushStfFlowBlock(
@@ -994,7 +1000,7 @@ pub fn popStfFlowBlock2(
     const parent_edge = sizes.border_block_start +| sizes.padding_block_start;
     const auto_height = flow.offsetChildBlocks(subtree, block.index, block.skip, container_width, parent_edge, box_tree.ptr).auto_height;
     const width = flow.solveUsedWidth(auto_width, sizes.min_inline_size, sizes.max_inline_size); // TODO This is probably redundant
-    const height = flow.solveUsedHeight(sizes, form_controls.lineIfEmpty(box_gen.getLayout(), node, auto_height));
+    const height = flow.solveUsedHeight(sizes, width, form_controls.lineIfEmpty(box_gen.getLayout(), node, auto_height));
     // STF flow block: always flow (this is the split-text-flow subtree path).
     setDataBlock(subtree, block.index, sizes, block.skip, width, height, stacking_context_id, node, false, .flow);
     // Its lines were split against the available width while its own width

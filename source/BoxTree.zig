@@ -272,7 +272,45 @@ pub const PercentWidth = union(enum) {
     }
 };
 
-pub const IntrinsicFlags = packed struct(u16) {
+/// A box's preferred aspect ratio where its block size depends on it (CSS Sizing 4
+/// §4.2: the block axis is the ratio-dependent axis). `value` 0: none.
+pub const Ratio = struct {
+    /// width / height.
+    value: f32 = 0,
+    /// The ratio is of the border box (`<ratio>` without `auto`, `box-sizing:
+    /// border-box`), else of the content box.
+    border_box: bool = false,
+    /// `min-height: auto` on a box that is no scroll container: the content's
+    /// height is the automatic minimum (§4.3).
+    content_min: bool = false,
+
+    /// The content height for the content width `w`; `edges_w` / `edges_h`:
+    /// the box's borders and padding in each axis.
+    pub fn blockSize(ratio: Ratio, w: math.Unit, edges_w: math.Unit, edges_h: math.Unit) math.Unit {
+        const wf: f32 = @floatFromInt(if (ratio.border_box) w +| edges_w else w);
+        const h = math.unitsFromFloat(wf / ratio.value);
+        return if (ratio.border_box) @max(0, h -| edges_h) else h;
+    }
+
+    /// The content width for the content height `h`.
+    pub fn inlineSize(ratio: Ratio, h: math.Unit, edges_w: math.Unit, edges_h: math.Unit) math.Unit {
+        const hf: f32 = @floatFromInt(if (ratio.border_box) h +| edges_h else h);
+        const w = math.unitsFromFloat(hf * ratio.value);
+        return if (ratio.border_box) @max(0, w -| edges_w) else w;
+    }
+
+    /// The used content height of a box whose block size is ratio-dependent:
+    /// the width through the ratio, within min/max, and no less than the
+    /// content (`auto_height`) when that is the automatic minimum.
+    pub fn usedBlockSize(ratio: Ratio, w: math.Unit, edges_w: math.Unit, edges_h: math.Unit, auto_height: math.Unit, min_h: math.Unit, max_h: math.Unit) math.Unit {
+        const upper = @max(min_h, max_h);
+        var h = std.math.clamp(ratio.blockSize(w, edges_w, edges_h), min_h, upper);
+        if (ratio.content_min) h = @max(h, @min(auto_height, upper));
+        return h;
+    }
+};
+
+pub const IntrinsicFlags = struct {
         width: enum(u2) { auto, fixed, percentage } = .auto,
         margin_start_auto: bool = false,
         margin_end_auto: bool = false,
@@ -285,7 +323,10 @@ pub const IntrinsicFlags = packed struct(u16) {
         /// CSS Flexbox §8.1; zero elsewhere).
         margin_top_auto: bool = false,
         margin_bottom_auto: bool = false,
-        _: u7 = 0,
+        /// Set when the block size is ratio-dependent (CSS Sizing 4 §4.2).
+        ratio: Ratio = .{},
+        /// `justify-self` (CSS Box Alignment 3 §6.1): read by grid layout.
+        justify_self: values.types.AlignSelf = .auto,
     };
 
     pub const Block = struct {

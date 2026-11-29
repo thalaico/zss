@@ -90,6 +90,7 @@ pub fn blockElement(box_gen: *BoxGen, node: NodeId, inner_block: BoxStyle.InnerB
                 info.flex_grow = box_style_specified.flex_grow;
                 info.flex_shrink = box_style_specified.flex_shrink;
                 info.align_self = box_style_specified.align_self;
+                info.justify_self = box_style_specified.justify_self;
                 // §9.2: Resolve flex-basis to layout units (4 per CSS px).
                 //   - Definite flex-basis → use directly.
                 //   - flex-basis: auto + definite width → use width (§9.2D).
@@ -157,25 +158,15 @@ pub fn setupContainer(box_gen: *BoxGen, inner_block: BoxStyle.InnerBlock, box_st
             .space_between => .space_between,
             else => .flex_start,
         };
-        info.flex_align = switch (box_style_specified.align_items) {
-            .center => .center,
-            .flex_start => .flex_start,
-            .flex_end => .flex_end,
-            .stretch => .stretch,
-            else => .stretch,
-        };
+        info.flex_align = flexAlign(box_style_specified.align_items, box_style_specified.flex_wrap == .wrap_reverse);
         info.flex_gap = solve.length(.px, box_style_specified.column_gap.resolvePx(computer.resolvedFontSizePx(.box_gen), computer.resolvedRootFontSizePx(.box_gen)));
         info.flex_wrap = box_style_specified.flex_wrap;
     }
     if (inner_block == .grid) {
         const info = &box_gen.stacks.block_info.top.?;
         info.is_grid_container = true;
-        info.flex_align = switch (box_style_specified.align_items) {
-            .center => .center,
-            .flex_start => .flex_start,
-            .flex_end => .flex_end,
-            else => .stretch,
-        };
+        info.grid_align_items = box_style_specified.align_items;
+        info.grid_justify_items = box_style_specified.justify_items;
         info.grid_column_gap = solve.length(.px, box_style_specified.column_gap.resolvePx(computer.resolvedFontSizePx(.box_gen), computer.resolvedRootFontSizePx(.box_gen)));
         info.grid_row_gap = solve.length(.px, box_style_specified.row_gap.resolvePx(computer.resolvedFontSizePx(.box_gen), computer.resolvedRootFontSizePx(.box_gen)));
         // Read grid template properties from cascade
@@ -253,6 +244,7 @@ pub fn resolveBlockEm(sizes: BlockComputedSizes, fs: f32, rfs: f32) BlockCompute
             .min_width = sizes.content_width.min_width.resolveEm(fs, rfs),
             .max_width = sizes.content_width.max_width.resolveEm(fs, rfs),
             .box_sizing = sizes.content_width.box_sizing,
+            .aspect_ratio = sizes.content_width.aspect_ratio,
         },
         .horizontal_edges = .{
             .margin_left = sizes.horizontal_edges.margin_left.resolveEm(fs, rfs),
@@ -372,6 +364,75 @@ fn cbwBase(containing_block_width: ContainingBlockWidth) ?Unit {
     };
 }
 
+/// CSS Sizing 4 §4.2: a non-replaced box with a preferred aspect ratio takes an
+/// automatic size from the other axis as a replaced element with a natural ratio and
+/// no natural size does (CSS 2.1 §10.3.2, §10.6.2). Runs in the size solvers after
+/// the specified sizes are resolved and before auto margins are.
+///
+/// A definite height with an `auto` width: the width is the height through the
+/// ratio. An `auto` height: the block axis is ratio-dependent (`intrinsic.ratio`;
+/// the height follows the used width — `settleRatioBlockSize`, `solveUsedHeight`,
+/// `relayout.relayoutContent`).
+///
+/// Not done: the automatic minimum *width* of §4.3 (the min-content width of a box
+/// whose width comes from its height).
+pub fn applyAspectRatio(computer: *StyleComputer, specified_sizes: BlockComputedSizes, sizes: *BlockUsedSizes) void {
+    const aspect = specified_sizes.content_width.aspect_ratio;
+    // A replaced element's ratio is `replaced.applyNaturalSize`'s; an image of no
+    // known size is sized like any other box.
+    if (computer.env.getNodeProperty(.replaced, computer.current.node) == .object) return;
+    sizes.intrinsic.ratio = .{};
+    const ratio_value = aspect.preferred(null) orelse return;
+    const edges_w = sizes.border_inline_start +| sizes.border_inline_end +| sizes.padding_inline_start +| sizes.padding_inline_end;
+    const edges_h = sizes.border_block_start +| sizes.border_block_end +| sizes.padding_block_start +| sizes.padding_block_end;
+    var ratio: BoxTree.Subtree.Ratio = .{
+        .value = ratio_value,
+        .border_box = aspect.usesBoxSizing() and specified_sizes.content_width.box_sizing == .border_box,
+    };
+    const width_auto = sizes.isAuto(.inline_size);
+    if (sizes.get(.block_size)) |h| {
+        if (!width_auto) return;
+        // The inline axis is ratio-dependent: the used height (within its own
+        // min/max) through the ratio.
+        const used_h = solve.clampSize(h, sizes.min_block_size, sizes.max_block_size);
+        sizes.setValue(.inline_size, ratio.inlineSize(used_h, edges_w, edges_h));
+        sizes.intrinsic.width = .fixed;
+        return;
+    }
+    // The block axis is ratio-dependent.
+    const min_h_auto = specified_sizes.content_height.min_height == .auto;
+    ratio.content_min = min_h_auto and !computer.getSpecifiedValue(.box_gen, .box_style).overflow.scrollContainer();
+    sizes.intrinsic.ratio = ratio;
+    if (!width_auto) return;
+    // §4.4: a definite minimum, then a definite maximum, of the block axis is
+    // transferred to an indefinite one of the inline axis, whose size is automatic.
+    const max_w_none = sizes.max_inline_size == std.math.maxInt(Unit);
+    const max_h_none = sizes.max_block_size == std.math.maxInt(Unit);
+    if (specified_sizes.content_width.min_width == .auto and !min_h_auto and sizes.min_block_size > 0) {
+        sizes.min_inline_size = @min(ratio.inlineSize(sizes.min_block_size, edges_w, edges_h), sizes.max_inline_size);
+    }
+    if (max_w_none and !max_h_none) {
+        sizes.max_inline_size = @max(ratio.inlineSize(sizes.max_block_size, edges_w, edges_h), sizes.min_inline_size);
+    }
+}
+
+/// The ratio-dependent height of a box whose width is known is definite (CSS Sizing
+/// 4 §4.2): percentages of its children resolve against it, and it is not `auto` for
+/// margin collapsing (§4.2.1). The content can still make the box taller
+/// (`solveUsedHeight`).
+pub fn settleRatioBlockSize(sizes: *BlockUsedSizes) void {
+    if (sizes.intrinsic.ratio.value == 0 or sizes.get(.block_size) != null) return;
+    const w = sizes.get(.inline_size) orelse return;
+    sizes.setValue(.block_size, sizes.intrinsic.ratio.usedBlockSize(
+        w,
+        sizes.border_inline_start +| sizes.border_inline_end +| sizes.padding_inline_start +| sizes.padding_inline_end,
+        sizes.border_block_start +| sizes.border_block_end +| sizes.padding_block_start +| sizes.padding_block_end,
+        0,
+        sizes.min_block_size,
+        sizes.max_block_size,
+    ));
+}
+
 pub fn solveAllSizes(
     computer: *StyleComputer,
     position: BoxTree.BoxStyle.Position,
@@ -426,7 +487,8 @@ pub fn solveAllSizes(
     replaced.applyNaturalSize(computer.env, computer.current.node, &sizes, sizes.isAuto(.inline_size), switch (containing_block_width) {
         .normal => |cbw| stretchWidth(sizes, cbw),
         .stf => null,
-    });
+    }, specified_sizes.content_width.aspect_ratio);
+    applyAspectRatio(computer, specified_sizes, &sizes);
     switch (containing_block_width) {
         .normal => {
             // Save auto flags before adjustWidthAndMargins clears them
@@ -477,7 +539,7 @@ pub fn solveAllSizes(
     }
     if (sizes.get(.block_size)) |block_size| {
         sizes.block_size_untagged = solve.clampSize(block_size, sizes.min_block_size, sizes.max_block_size);
-    }
+    } else settleRatioBlockSize(&sizes);
 
     computed_sizes.insets = solve.insets(specified_sizes.insets);
     solveInsets(computed_sizes.insets, position, &sizes);
@@ -485,6 +547,7 @@ pub fn solveAllSizes(
     // solveWidthAndHorizontalMargins fills width/min/max only; the computed
     // value of box-sizing is its specified value (it is not a length).
     computed_sizes.content_width.box_sizing = specified_sizes.content_width.box_sizing;
+    computed_sizes.content_width.aspect_ratio = specified_sizes.content_width.aspect_ratio;
     computer.setComputedValue(.box_gen, .content_width, computed_sizes.content_width);
     computer.setComputedValue(.box_gen, .horizontal_edges, computed_sizes.horizontal_edges);
     computer.setComputedValue(.box_gen, .content_height, computed_sizes.content_height);
@@ -512,6 +575,10 @@ fn solveWidthAndHorizontalMargins(
     }
 
     switch (specified.content_width.min_width) {
+        .auto => {
+            computed.content_width.min_width = .auto;
+            sizes.min_inline_size = 0;
+        },
         .px => |value| {
             computed.content_width.min_width = .{ .px = value };
             sizes.min_inline_size = solve.positiveLength(.px, value);
@@ -723,6 +790,10 @@ fn solveHeight(
     if (containing_block_height) |h| assert(h >= 0);
 
     switch (specified.min_height) {
+        .auto => {
+            computed.min_height = .auto;
+            sizes.min_block_size = 0;
+        },
         .px => |value| {
             computed.min_height = .{ .px = value };
             sizes.min_block_size = solve.positiveLength(.px, value);
@@ -1033,7 +1104,17 @@ pub fn solveUsedWidth(width: Unit, min_width: Unit, max_width: Unit) Unit {
     return solve.clampSize(width, min_width, max_width);
 }
 
-pub fn solveUsedHeight(sizes: BlockUsedSizes, auto_height: Unit) Unit {
+/// `width`: the used content width (a ratio-dependent height follows it, CSS
+/// Sizing 4 §4.2).
+pub fn solveUsedHeight(sizes: BlockUsedSizes, width: Unit, auto_height: Unit) Unit {
+    if (sizes.intrinsic.ratio.value != 0) return sizes.intrinsic.ratio.usedBlockSize(
+        width,
+        sizes.border_inline_start +| sizes.border_inline_end +| sizes.padding_inline_start +| sizes.padding_inline_end,
+        sizes.border_block_start +| sizes.border_block_end +| sizes.padding_block_start +| sizes.padding_block_end,
+        auto_height,
+        sizes.min_block_size,
+        sizes.max_block_size,
+    );
     return sizes.get(.block_size) orelse solve.clampSize(auto_height, sizes.min_block_size, sizes.max_block_size);
 }
 
@@ -1370,11 +1451,7 @@ pub fn offsetChildBlocksFlex(
         for (0..child_count) |ci| {
             const child_idx = children[ci];
             if (block_types[child_idx] != .block) continue;
-            const stretch = switch (subtree.items(.align_self)[child_idx]) {
-                .auto => align_items == .stretch,
-                .stretch => true,
-                else => false,
-            };
+            const stretch = itemFlexAlign(subtree.items(.align_self)[child_idx], align_items, false) == .stretch;
             // Flex item margins are used as specified (auto margins are
             // resolved by alignment, §8.1), never over-constrained.
             const flags = subtree.items(.intrinsic)[child_idx];
@@ -1410,6 +1487,8 @@ pub fn offsetChildBlocksFlex(
         if (basis_px >= 0) {
             // Definite flex-basis: use it directly
             flex_base_sizes[ci] = basis_px;
+        } else if (ratioFlexBase(subtree, child_idx, flex_is_column, wrapping, container_height, align_items)) |base| {
+            flex_base_sizes[ci] = base;
         } else {
             // flex-basis: auto — use the item's content/intrinsic size
             flex_base_sizes[ci] = measureContentMainSize(layout, subtree, subtree_id, child_idx, flex_is_column);
@@ -1511,7 +1590,7 @@ pub fn offsetChildBlocksFlex(
             for (0..child_count) |ci| {
                 const s = subtree.items(.align_self)[children[ci]];
                 const cross_auto = autoMargins(subtree, children[ci], !flex_is_column);
-                if ((s != .auto and s != .stretch) or cross_auto[0] or cross_auto[1]) {
+                if (itemFlexAlign(s, align_items, false) != .stretch or cross_auto[0] or cross_auto[1]) {
                     any_non_stretch = true;
                     break;
                 }
@@ -1622,14 +1701,7 @@ pub fn offsetChildBlocksFlex(
             }
             const outer_cross_sz = child_cross_sz +| cm[0] +| cm[1];
             const mm = childMainMargins(subtree, child_idx, flex_is_column);
-            const effective_align: BlockInfo.FlexAlign = switch (subtree.items(.align_self)[child_idx]) {
-                .auto => align_items,
-                .stretch => .stretch,
-                .flex_start => .flex_start,
-                .flex_end => .flex_end,
-                .center => .center,
-                .baseline => .flex_start, // baseline unsupported; fall back
-            };
+            const effective_align = itemFlexAlign(subtree.items(.align_self)[child_idx], align_items, reverse_cross);
             // §9.4 step 11: a stretched item with an auto cross size and
             // no auto cross margins takes the line's cross size minus its
             // margins. (Column items were stretched in Phase 1b.)
@@ -1675,6 +1747,54 @@ pub fn offsetChildBlocksFlex(
     // container is the sum of its items' outer main sizes plus inter-item gaps).
     if (flex_is_column) return max_main_extent;
     return if (reverse_cross) total_cross else cross_cursor;
+}
+
+/// A flex container's cross-axis alignment for an `align-items` / `align-self` value
+/// (Flexbox §8.3, Box Alignment 3 §6.2): `normal` behaves as `stretch`; `start` /
+/// `end` are the cross-start / cross-end edge unless `wrap-reverse` swapped them;
+/// baseline alignment is not built and aligns as `flex-start`.
+pub fn flexAlign(value: zss.values.types.AlignItems, reverse_cross: bool) BlockInfo.FlexAlign {
+    return switch (value) {
+        .normal, .stretch => .stretch,
+        .flex_start, .baseline => .flex_start,
+        .flex_end => .flex_end,
+        .start => if (reverse_cross) .flex_end else .flex_start,
+        .end => if (reverse_cross) .flex_start else .flex_end,
+        .center => .center,
+    };
+}
+
+/// The alignment of a flex item: its `align-self`, `auto` being the container's
+/// `align-items`.
+fn itemFlexAlign(self: zss.values.types.AlignSelf, align_items: BlockInfo.FlexAlign, reverse_cross: bool) BlockInfo.FlexAlign {
+    if (self == .auto) return align_items;
+    return flexAlign(self.resolve(.normal), reverse_cross);
+}
+
+/// CSS Flexbox §9.2 step 3B: a row item with a preferred aspect ratio, a flex basis
+/// of content and a definite cross size has the flex base size its cross size gives
+/// through the ratio. The cross size is definite for a stretched item of a
+/// single-line container with a definite cross size (§9.8 rule 1); an item with a
+/// definite height had its width set from it by the size solver already
+/// (`applyAspectRatio`). Column containers: not done (the item's width is its
+/// stretched width, its height follows by the ratio).
+fn ratioFlexBase(subtree: Subtree.View, child_idx: Subtree.Size, flex_is_column: bool, wrapping: bool, container_height: ?Unit, align_items: BlockInfo.FlexAlign) ?Unit {
+    if (flex_is_column or wrapping) return null;
+    const cross = container_height orelse return null;
+    if (subtree.items(.type)[child_idx] != .block) return null;
+    const flags = subtree.items(.intrinsic)[child_idx];
+    if (flags.ratio.value == 0 or flags.width != .auto or !flags.height_auto) return null;
+    const stretched = itemFlexAlign(subtree.items(.align_self)[child_idx], align_items, false) == .stretch;
+    const cross_auto = autoMargins(subtree, child_idx, true);
+    if (!stretched or cross_auto[0] or cross_auto[1]) return null;
+    const bo = subtree.items(.box_offsets)[child_idx];
+    const edges_w = bo.border_size.w -| bo.content_size.w;
+    const edges_h = bo.border_size.h -| bo.content_size.h;
+    const cm = childCrossMargins(subtree, child_idx, false);
+    const content_h = @max(0, cross -| cm[0] -| cm[1] -| edges_h);
+    const min_h = subtree.items(.min_block_size)[child_idx];
+    const max_h = subtree.items(.max_block_size)[child_idx];
+    return flags.ratio.inlineSize(solve.clampSize(content_h, min_h, max_h), edges_w, edges_h) +| edges_w;
 }
 
 /// CSS Flexbox §9.2 step 3: the main size of a flex item whose flex basis is

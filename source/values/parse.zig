@@ -958,6 +958,8 @@ pub fn alignItems(ctx: *Context) ?types.AlignItems {
         .{ "stretch", .stretch },
         .{ "flex-start", .flex_start },
         .{ "flex-end", .flex_end },
+        .{ "start", .start },
+        .{ "end", .end },
         .{ "center", .center },
         .{ "baseline", .baseline },
     });
@@ -970,9 +972,12 @@ pub fn alignItems(ctx: *Context) ?types.AlignItems {
 pub fn alignSelf(ctx: *Context) ?types.AlignSelf {
     return keyword(ctx, types.AlignSelf, &.{
         .{ "auto", .auto },
+        .{ "normal", .normal },
         .{ "stretch", .stretch },
         .{ "flex-start", .flex_start },
         .{ "flex-end", .flex_end },
+        .{ "start", .start },
+        .{ "end", .end },
         .{ "center", .center },
         .{ "baseline", .baseline },
     });
@@ -1062,6 +1067,32 @@ pub fn listStyleType(ctx: *Context) ?types.ListStyleType {
         .{ "decimal", .decimal },
         .{ "none", .none },
     });
+}
+
+/// CSS Sizing 4 §4.1: `auto || <ratio>`; `<ratio> = <number [0,∞]> [ / <number [0,∞]> ]?`
+/// (CSS Values 4 §5.7). A math function for a number is not parsed: the declaration
+/// is rejected.
+pub fn aspectRatio(ctx: *Context) ?types.AspectRatio {
+    var auto = false;
+    var ratio: ?[2]f32 = null;
+    while (!ctx.empty()) {
+        if (!auto) if (keyword(ctx, enum { auto }, &.{.{ "auto", .auto }})) |_| {
+            auto = true;
+            continue;
+        };
+        if (ratio != null) return null;
+        const w = parseNumberFactor(ctx) orelse return null;
+        var h: f32 = 1;
+        if (ctx.next()) |sep| {
+            const is_slash = sep.tag == .token_delim and ctx.source_code.text[@intFromEnum(sep.index.location(ctx.ast))] == '/';
+            if (is_slash) {
+                h = parseNumberFactor(ctx) orelse return null;
+            } else ctx.resetPoint(sep.index);
+        }
+        ratio = .{ w, h };
+    }
+    if (!auto and ratio == null) return null;
+    return .{ .auto = auto, .ratio = ratio };
 }
 
 pub fn boxSizing(ctx: *Context) ?types.BoxSizing {

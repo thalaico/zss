@@ -184,6 +184,23 @@ fn syncProxy(subtree: Subtree.View, index: Subtree.Size, child_subtree: Subtree.
 /// Relayout the content of block `index`, whose content box is now
 /// `content_w` wide, and recompute its auto height.
 pub fn relayoutContent(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id, index: Subtree.Size, content_w: Unit) void {
+    relayoutContentAuto(layout, subtree, subtree_id, index, content_w);
+    // A ratio-dependent height follows the new width (CSS Sizing 4 §4.2); the
+    // content's height, just computed, is its automatic minimum (§4.3).
+    const ratio = subtree.items(.intrinsic)[index].ratio;
+    if (ratio.value == 0 or subtree.items(.intrinsic)[index].replaced_auto_height) return;
+    const bo = subtree.items(.box_offsets)[index];
+    setContentHeight(subtree, index, ratio.usedBlockSize(
+        content_w,
+        bo.border_size.w -| bo.content_size.w,
+        bo.border_size.h -| bo.content_size.h,
+        bo.content_size.h,
+        subtree.items(.min_block_size)[index],
+        subtree.items(.max_block_size)[index],
+    ));
+}
+
+fn relayoutContentAuto(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id, index: Subtree.Size, content_w: Unit) void {
     const box_tree = layout.box_tree.ptr;
     const bo = &subtree.items(.box_offsets)[index];
     const skip = subtree.items(.skip)[index];
@@ -192,7 +209,7 @@ pub fn relayoutContent(layout: *Layout, subtree: Subtree.View, subtree_id: Subtr
     // the new width (CSS 2.1 §10.6.2).
     if (subtree.items(.intrinsic)[index].replaced_auto_height) {
         if (subtree.items(.node)[index]) |node| {
-            setContentHeight(subtree, index, replaced.heightForWidth(layout.inputs.env, node, content_w, subtree.items(.min_block_size)[index], subtree.items(.max_block_size)[index]));
+            setContentHeight(subtree, index, replaced.heightForWidth(layout.inputs.env, node, content_w, subtree.items(.min_block_size)[index], subtree.items(.max_block_size)[index], if (subtree.items(.intrinsic)[index].ratio.value != 0) subtree.items(.intrinsic)[index].ratio.value else null));
         }
         return;
     }
@@ -240,7 +257,7 @@ pub fn relayoutContent(layout: *Layout, subtree: Subtree.View, subtree_id: Subtr
     if (!subtree.items(.intrinsic)[index].height_auto) return;
     // The last child's bottom margin collapses with this block's (§8.3.1).
     const end_edges = bo.border_size.h -| bo.content_pos.y -| bo.content_size.h;
-    if (flow.collapsesBottomMargin(bfc_root, true, end_edges, result, subtree.items(.min_block_size)[index], subtree.items(.max_block_size)[index])) {
+    if (flow.collapsesBottomMargin(bfc_root, subtree.items(.intrinsic)[index].ratio.value == 0, end_edges, result, subtree.items(.min_block_size)[index], subtree.items(.max_block_size)[index])) {
         setContentHeight(subtree, index, result.content_end);
         subtree.items(.margins)[index].bottom = result.trailing.with(subtree.items(.block_margins)[index][1]).sum();
         return;

@@ -123,6 +123,37 @@ pub const ZIndex = union(enum) {
     auto,
 };
 
+/// `aspect-ratio` (CSS Sizing 4 §4.1): `auto || <ratio>`. The computed value is the
+/// specified keyword or pair of numbers.
+pub const AspectRatio = struct {
+    /// `auto` was given (alone, or with a ratio).
+    auto: bool = true,
+    /// The <ratio>: width and height as specified (`16 / 9`; one number is `n / 1`).
+    ratio: ?[2]f32 = null,
+
+    /// The <ratio> as width / height, unless it is degenerate (a zero or infinite
+    /// side: the property then behaves as `auto`).
+    fn given(self: AspectRatio) ?f32 {
+        const r = self.ratio orelse return null;
+        if (!(r[0] > 0) or !(r[1] > 0) or std.math.isInf(r[0]) or std.math.isInf(r[1])) return null;
+        return r[0] / r[1];
+    }
+
+    /// The box's preferred aspect ratio, width / height. `natural`: the natural
+    /// aspect ratio of a replaced element that has one, null for any other box.
+    pub fn preferred(self: AspectRatio, natural: ?f32) ?f32 {
+        const given_ratio = self.given();
+        if (self.auto or given_ratio == null) return natural orelse given_ratio;
+        return given_ratio;
+    }
+
+    /// Whether size calculations with the ratio work on the box `box-sizing` names:
+    /// only for a <ratio> without `auto`; the content box in every other case.
+    pub fn usesBoxSizing(self: AspectRatio) bool {
+        return !self.auto and self.given() != null;
+    }
+};
+
 pub const BoxSizing = enum {
     content_box,
     border_box,
@@ -177,6 +208,10 @@ pub const AlignItems = enum {
     stretch,
     flex_start,
     flex_end,
+    /// `start` / `end` (CSS-ALIGN-3 §4.1): the start / end edge of the alignment
+    /// container (`flex-start` / `flex-end` unless the flex cross axis is reversed).
+    start,
+    end,
     center,
     baseline,
 };
@@ -186,11 +221,30 @@ pub const AlignItems = enum {
 /// Any other value acts the same as the align-items value of the same name.
 pub const AlignSelf = enum {
     auto,
+    normal,
     stretch,
     flex_start,
     flex_end,
+    start,
+    end,
     center,
     baseline,
+
+    /// The value used for the item: `auto` is the container's `align-items` /
+    /// `justify-items` (CSS-ALIGN-3 §6.1, §6.2).
+    pub fn resolve(self: AlignSelf, items: AlignItems) AlignItems {
+        return switch (self) {
+            .auto => items,
+            .normal => .normal,
+            .stretch => .stretch,
+            .flex_start => .flex_start,
+            .flex_end => .flex_end,
+            .start => .start,
+            .end => .end,
+            .center => .center,
+            .baseline => .baseline,
+        };
+    }
 };
 
 /// flex-grow / flex-shrink: non-negative number (default grow=0, shrink=1)
@@ -458,7 +512,10 @@ pub const LengthPercentage = union(enum) {
     }
 };
 
-pub const MinSize = LengthPercentage;
+/// `min-width` / `min-height`: `auto` is the automatic minimum size (CSS Sizing 3
+/// §3.2.1): zero, except where a layout mode gives it a meaning (a box with a preferred
+/// aspect ratio, CSS Sizing 4 §4.3).
+pub const MinSize = LengthPercentageAuto;
 pub const Padding = LengthPercentage;
 
 pub const MaxSize = union(enum) {

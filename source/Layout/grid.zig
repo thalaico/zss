@@ -73,6 +73,11 @@ pub fn layoutGridChildrenInSubtree(
     child_count: u8,
 ) Unit {
     const skips = subtree.items(.skip);
+    const alignment: struct { align_items: types.AlignItems = .normal, justify_items: types.AlignItems = .normal } =
+        if (layout.box_gen.grid_containers.get(.{ .subtree_id = subtree_id, .block_idx = index })) |info|
+            .{ .align_items = info.align_items, .justify_items = info.justify_items }
+        else
+            .{};
     const box_offsets = subtree.items(.box_offsets);
     const offsets = subtree.items(.offset);
     const block_types = subtree.items(.type);
@@ -286,6 +291,9 @@ pub fn layoutGridChildrenInSubtree(
         // flow (auto width stretches, auto margins absorb the free space).
         // Its content is laid out again at the resolved width.
         if (cell_width > 0) relayout.relayoutChild(layout, subtree, subtree_id, child, cell_width);
+        // Any other `justify-self` (Box Alignment 3 §6.1): an auto width is the
+        // fit-content size in the area, and the margin box is aligned in it.
+        const justify_shift = justifyItem(layout, subtree, subtree_id, child, cell_width, alignment.justify_items);
 
         // Track actual child height for auto-sized rows.
         // Only use non-spanning items (span_rows == 1) for row sizing.
@@ -322,7 +330,7 @@ pub fn layoutGridChildrenInSubtree(
             x +|= col_sizes[c];
             x +|= column_gap;
         }
-        offsets[child].x = x;
+        offsets[child].x = x +| justify_shift;
 
         child += skips[child];
     }
@@ -349,15 +357,9 @@ pub fn layoutGridChildrenInSubtree(
     // items with an auto height; the area height minus the item's margins).
     // A spanning item keeps a taller content height: row sizing does not
     // distribute spanning contributions yet (§11.5).
-    const align_items = if (layout.box_gen.grid_containers.get(.{ .subtree_id = subtree_id, .block_idx = index })) |info| info.align_items else .stretch;
+    // Any other `align-self` (§6.2) aligns the item's margin box in its area.
     for (placements[0..placement_count]) |p| {
         const item = p.child_idx;
-        const stretch = switch (subtree.items(.align_self)[item]) {
-            .auto => align_items == .stretch,
-            .stretch => true,
-            else => false,
-        };
-        if (!stretch or subtree.items(.type)[item] != .block or !subtree.items(.intrinsic)[item].height_auto) continue;
         var area_h: Unit = 0;
         const first_row: usize = p.placed_row;
         for (first_row..@min(@as(usize, num_rows), first_row + p.span_rows)) |r| {
@@ -365,8 +367,34 @@ pub fn layoutGridChildrenInSubtree(
             if (r > first_row) area_h +|= row_gap;
         }
         const bo = box_offsets[item];
+        const self_align = selfAlignment(layout, subtree, item, subtree.items(.align_self)[item].resolve(alignment.align_items), .block);
+        if (self_align != .stretch) {
+            const flags = subtree.items(.intrinsic)[item];
+            if (flags.margin_top_auto or flags.margin_bottom_auto) continue;
+            const free = area_h -| bo.border_pos.y -| bo.border_size.h -| subtree.items(.margins)[item].bottom;
+            offsets[item].y +|= switch (self_align) {
+                .stretch, .start => 0,
+                .center => @divFloor(free, 2),
+                .end => free,
+            };
+            continue;
+        }
+        if (subtree.items(.type)[item] != .block or !subtree.items(.intrinsic)[item].height_auto) continue;
         const target = area_h - bo.border_pos.y - subtree.items(.margins)[item].bottom - (bo.border_size.h - bo.content_size.h);
         if (p.span_rows == 1 or target > bo.content_size.h) relayout.setContentHeight(subtree, item, @max(0, target));
+        // A box with a preferred aspect ratio that `align-self: stretch` stretches
+        // (not `normal`) and whose width is automatic with `justify-self: normal`
+        // takes its width from the stretched height (CSS Sizing 4 §4.2: the height
+        // is definite, the inline axis ratio-dependent), as Chromium does.
+        const item_flags = subtree.items(.intrinsic)[item];
+        if (item_flags.ratio.value != 0 and item_flags.width == .auto and
+            subtree.items(.align_self)[item].resolve(alignment.align_items) == .stretch and
+            item_flags.justify_self.resolve(alignment.justify_items) == .normal)
+        {
+            const edges_w = bo.border_size.w - bo.content_size.w;
+            const edges_h = bo.border_size.h - bo.content_size.h;
+            relayout.resizeItem(layout, subtree, subtree_id, item, item_flags.ratio.inlineSize(@max(0, target), edges_w, edges_h) +| edges_w);
+        }
     }
 
     // --- Phase 6: Compute total grid height ---
@@ -379,6 +407,58 @@ pub fn layoutGridChildrenInSubtree(
     // DIAGNOSTIC: dump grid container track sizes and item widths.
     // Enable with ZSS_DUMP_GRID=1
     return total_height;
+}
+
+const SelfAlignment = enum { stretch, start, center, end };
+
+/// How grid item `item` is aligned in one axis of its area for the resolved
+/// `justify-self` / `align-self` value `value` (CSS Box Alignment 3 §6.1, §6.2; CSS
+/// Grid 1 §6.2). `normal` is `stretch`, except in the block axis for a box whose
+/// height its preferred aspect ratio gives (CSS Sizing 4 §4.2) and for a replaced
+/// element, which behave as `start`. Baseline alignment is not built: `start`.
+fn selfAlignment(layout: *@import("../zss.zig").Layout, subtree: Subtree.View, item: Subtree.Size, value: types.AlignItems, axis: enum { inline_axis, block }) SelfAlignment {
+    return switch (value) {
+        .stretch => .stretch,
+        .normal => blk: {
+            // Only a block has a node of its own (an anonymous item's column is
+            // not set).
+            if (axis == .inline_axis or subtree.items(.type)[item] != .block) break :blk .stretch;
+            if (subtree.items(.intrinsic)[item].ratio.value != 0) break :blk .start;
+            if (subtree.items(.node)[item]) |node| {
+                if (layout.inputs.env.getNodeProperty(.replaced, node) == .object) break :blk .start;
+            }
+            break :blk .stretch;
+        },
+        .start, .flex_start, .baseline => .start,
+        .end, .flex_end => .end,
+        .center => .center,
+    };
+}
+
+/// `justify-self` of grid item `child` in an area `cell_width` wide, when it is not
+/// `stretch`: a block with an auto width takes its fit-content size (CSS Grid 1
+/// §6.2), and the result is the distance its margin box moves from the area's start
+/// edge. An item with an auto inline margin is left as laid out: its margins take
+/// the free space (§10.2), which the block layout of the item did.
+fn justifyItem(layout: *@import("../zss.zig").Layout, subtree: Subtree.View, subtree_id: Subtree.Id, child: Subtree.Size, cell_width: Unit, justify_items: types.AlignItems) Unit {
+    if (cell_width <= 0 or subtree.items(.type)[child] != .block) return 0;
+    const flags = subtree.items(.intrinsic)[child];
+    const self_align = selfAlignment(layout, subtree, child, flags.justify_self.resolve(justify_items), .inline_axis);
+    if (self_align == .stretch or flags.margin_start_auto or flags.margin_end_auto) return 0;
+    const specified = subtree.items(.specified_margins)[child];
+    const margin_left = subtree.items(.box_offsets)[child].border_pos.x;
+    const margin_right = specified[1];
+    if (flags.width == .auto) {
+        const available = @max(0, cell_width -| margin_left -| margin_right);
+        const sizes = @import("intrinsic.zig").blockBorderBoxSizes(layout, subtree, subtree_id, child);
+        relayout.resizeItem(layout, subtree, subtree_id, child, @min(@max(sizes.min, available), sizes.max));
+    }
+    const free = cell_width -| margin_left -| subtree.items(.box_offsets)[child].border_size.w -| margin_right;
+    return switch (self_align) {
+        .stretch, .start => 0,
+        .center => @divFloor(free, 2),
+        .end => free,
+    };
 }
 
 /// Whether in-flow child `child` of a grid container is a grid item (CSS
@@ -559,25 +639,33 @@ fn resolveTrackSizes(
         }
     }
 
-    // Third pass: auto tracks may grow if remaining space exists
-    // Don't shrink below intrinsic sizes already set in pass 1.
-    if (stretch_auto and auto_count > 0) {
+    // Third pass, CSS Grid 1 §12.8 "Stretch auto Tracks": the positive free space
+    // left is divided equally among the tracks with an `auto` max track sizing
+    // function, each growing by its share (`min-content` / `max-content` tracks
+    // keep their size).
+    if (stretch_auto) {
         var used: Unit = 0;
-        for (0..count) |i| used +|= sizes[i];
+        var stretchable: Unit = 0;
+        for (0..count) |i| {
+            const track = if (i < template.count) template.tracks[i] else types.GridTrackSize{};
+            if (track.kind == .minmax and track.max_kind == .auto and track.value > sizes[i]) sizes[i] = track.value;
+            used +|= sizes[i];
+            if (stretchesAsAuto(track)) stretchable += 1;
+        }
         const auto_space = remaining -| used;
-        if (auto_space > 0) {
-            const per_auto = @divFloor(auto_space, @as(Unit, auto_count));
+        if (auto_space > 0 and stretchable > 0) {
+            const per_auto = @divFloor(auto_space, stretchable);
             for (0..count) |i| {
                 const track = if (i < template.count) template.tracks[i] else types.GridTrackSize{};
-                const is_auto = track.kind == .auto or track.kind == .min_content or track.kind == .max_content;
-                const is_minmax_auto = track.kind == .minmax and (track.max_kind == .auto or track.max_kind == .min_content or track.max_kind == .max_content);
-                if (is_auto or is_minmax_auto) {
-                    const floor = if (is_minmax_auto) track.value else 0;
-                    sizes[i] = @max(per_auto, @max(sizes[i], floor));
-                }
+                if (stretchesAsAuto(track)) sizes[i] +|= per_auto;
             }
         }
     }
+}
+
+/// Whether a track has an `auto` max track sizing function (`auto`, `minmax(x, auto)`).
+fn stretchesAsAuto(track: types.GridTrackSize) bool {
+    return track.kind == .auto or (track.kind == .minmax and track.max_kind == .auto);
 }
 
 fn stretchAutoRows(sizes: *[MAX_TRACKS]Unit, count: u8, template: *const types.GridTrackList, available: Unit, gap: Unit) void {

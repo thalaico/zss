@@ -143,6 +143,41 @@ pub fn @"align-self"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@
     return .{ .box_style = .{ .align_self = .{ .declared = value } } };
 }
 
+// CSS Box Alignment 3 §6.1: justify-items / justify-self take the values align-items /
+// align-self do here (`left`, `right`, `legacy`, `self-start`, `self-end` and the
+// overflow-position keywords are not parsed: such a declaration is invalid).
+pub fn @"justify-items"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"justify-items") {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.alignItems(ctx) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .box_style = .{ .justify_items = .{ .declared = value } } };
+}
+
+pub fn @"justify-self"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"justify-self") {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.alignSelf(ctx) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .box_style = .{ .justify_self = .{ .declared = value } } };
+}
+
+// §6.3: place-items: <'align-items'> <'justify-items'>? (one value is both).
+pub fn @"place-items"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"place-items") {
+    ctx.initDecl(declaration_index);
+    const a = values.parse.alignItems(ctx) orelse return null;
+    const j = if (ctx.empty()) a else values.parse.alignItems(ctx) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .box_style = .{ .align_items = .{ .declared = a }, .justify_items = .{ .declared = j } } };
+}
+
+// §6.3: place-self: <'align-self'> <'justify-self'>?
+pub fn @"place-self"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"place-self") {
+    ctx.initDecl(declaration_index);
+    const a = values.parse.alignSelf(ctx) orelse return null;
+    const j = if (ctx.empty()) a else values.parse.alignSelf(ctx) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .box_style = .{ .align_self = .{ .declared = a }, .justify_self = .{ .declared = j } } };
+}
+
 pub fn gap(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.gap) {
     ctx.initDecl(declaration_index);
     const row_value = values.parse.gap(ctx) orelse return null;
@@ -341,9 +376,16 @@ pub fn width(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.width) {
     return .{ .content_width = .{ .width = .{ .declared = value } } };
 }
 
+pub fn @"aspect-ratio"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"aspect-ratio") {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.aspectRatio(ctx) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .content_width = .{ .aspect_ratio = .{ .declared = value } } };
+}
+
 pub fn @"min-width"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"min-width") {
     ctx.initDecl(declaration_index);
-    const value = values.parse.nonNegativeLengthPercentage(ctx, types.LengthPercentage) orelse return null;
+    const value = values.parse.nonNegativeLengthPercentageAuto(ctx, types.MinSize) orelse return null;
     if (!ctx.empty()) return null;
     return .{ .content_width = .{ .min_width = .{ .declared = value } } };
 }
@@ -364,7 +406,7 @@ pub fn height(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.height) 
 
 pub fn @"min-height"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"min-height") {
     ctx.initDecl(declaration_index);
-    const value = values.parse.nonNegativeLengthPercentage(ctx, types.LengthPercentage) orelse return null;
+    const value = values.parse.nonNegativeLengthPercentageAuto(ctx, types.MinSize) orelse return null;
     if (!ctx.empty()) return null;
     return .{ .content_height = .{ .min_height = .{ .declared = value } } };
 }

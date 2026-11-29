@@ -316,6 +316,8 @@ pub const BoxStyle = struct {
     justify_content: types.JustifyContent,
     align_items: types.AlignItems,
     align_self: types.AlignSelf,
+    justify_items: types.AlignItems,
+    justify_self: types.AlignSelf,
     column_gap: types.Length,
     row_gap: types.Length,
     flex_grow: types.FlexFactor,
@@ -337,6 +339,8 @@ pub const BoxStyle = struct {
         .justify_content = .normal,
         .align_items = .normal,
         .align_self = .auto,
+        .justify_items = .normal,
+        .justify_self = .auto,
         .column_gap = .{ .px = 0 },
         .row_gap = .{ .px = 0 },
         .flex_grow = 0.0,
@@ -356,12 +360,14 @@ pub const ContentWidth = struct {
     min_width: types.MinSize,
     max_width: types.MaxSize,
     box_sizing: types.BoxSizing,
+    aspect_ratio: types.AspectRatio,
 
     pub const initial_values = ContentWidth{
         .width = .auto,
-        .min_width = .{ .px = 0 },
+        .min_width = .auto,
         .max_width = .none,
         .box_sizing = .content_box,
+        .aspect_ratio = .{},
     };
 };
 
@@ -375,7 +381,7 @@ pub const ContentHeight = struct {
 
     pub const initial_values = ContentHeight{
         .height = .auto,
-        .min_height = .{ .px = 0 },
+        .min_height = .auto,
         .max_height = .none,
     };
 };

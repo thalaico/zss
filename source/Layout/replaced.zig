@@ -33,7 +33,10 @@ const default_height_px: f32 = 150;
 /// less the element's margins, borders and padding), when it is known: §10.3.2
 /// suggests it for an element with a natural ratio and no natural dimensions,
 /// and Chromium uses it.
-pub fn applyNaturalSize(env: *const zss.Environment, node: NodeId, sizes: *BlockUsedSizes, width_auto: bool, stretch_width: ?Unit) void {
+/// `aspect`: the computed `aspect-ratio`; the preferred ratio is the natural one
+/// unless a `<ratio>` without `auto` replaces it (CSS Sizing 4 §4.1; its sizes are
+/// taken as content-box sizes here, whatever `box-sizing` says).
+pub fn applyNaturalSize(env: *const zss.Environment, node: NodeId, sizes: *BlockUsedSizes, width_auto: bool, stretch_width: ?Unit, aspect: zss.values.types.AspectRatio) void {
     switch (env.getNodeProperty(.replaced, node)) {
         .no, .unsized_image => return,
         .object => {},
@@ -44,11 +47,14 @@ pub fn applyNaturalSize(env: *const zss.Environment, node: NodeId, sizes: *Block
     const upp: f32 = @floatFromInt(units_per_pixel);
     const natural_w: ?f32 = if (env.getNodeProperty(.natural_width, node)) |w| w * upp else null;
     const natural_h: ?f32 = if (env.getNodeProperty(.natural_height, node)) |h| h * upp else null;
-    const ratio: ?f32 = env.getNodeProperty(.natural_ratio, node) orelse blk: {
+    const natural_ratio: ?f32 = env.getNodeProperty(.natural_ratio, node) orelse blk: {
         const w = natural_w orelse break :blk null;
         const h = natural_h orelse break :blk null;
         break :blk if (w > 0 and h > 0) w / h else null;
     };
+    const ratio: ?f32 = aspect.preferred(natural_ratio);
+    // A ratio that is not the natural one: kept for a later width (`heightForWidth`).
+    const replaced_ratio: ?f32 = if (ratio != null and (natural_ratio == null or ratio.? != natural_ratio.?)) ratio else null;
 
     const min_w: f32 = @floatFromInt(sizes.min_inline_size);
     const max_w: f32 = @max(min_w, units(sizes.max_inline_size));
@@ -121,7 +127,8 @@ pub fn applyNaturalSize(env: *const zss.Environment, node: NodeId, sizes: *Block
         w = std.math.clamp(if (ratio) |r| h * r else natural_w orelse default_width_px * upp, min_w, max_w);
     } else {
         w = @floatFromInt(sizes.get(.inline_size).?);
-        h = @floatFromInt(heightForWidth(env, node, sizes.get(.inline_size).?, sizes.min_block_size, sizes.max_block_size));
+        h = @floatFromInt(heightForWidth(env, node, sizes.get(.inline_size).?, sizes.min_block_size, sizes.max_block_size, replaced_ratio));
+        if (replaced_ratio) |r| sizes.intrinsic.ratio = .{ .value = r };
         // Laid out again at another width (a grid area, a flex item's size), the
         // height follows (`relayout.relayoutContent`).
         sizes.intrinsic.replaced_auto_height = true;
@@ -143,11 +150,12 @@ pub fn applyNaturalSize(env: *const zss.Environment, node: NodeId, sizes: *Block
 /// CSS 2.1 §10.6.2: the `auto` height of replaced element `node` at the used width
 /// `width`: the width divided by the natural ratio; else the natural height; else
 /// 150px — within the min/max heights.
-pub fn heightForWidth(env: *const zss.Environment, node: NodeId, width: Unit, min_block_size: Unit, max_block_size: Unit) Unit {
+/// `preferred`: a preferred aspect ratio that replaces the natural one.
+pub fn heightForWidth(env: *const zss.Environment, node: NodeId, width: Unit, min_block_size: Unit, max_block_size: Unit, preferred: ?f32) Unit {
     const upp: f32 = @floatFromInt(units_per_pixel);
     const natural_w: ?f32 = if (env.getNodeProperty(.natural_width, node)) |nw| nw * upp else null;
     const natural_h: ?f32 = if (env.getNodeProperty(.natural_height, node)) |nh| nh * upp else null;
-    const ratio: ?f32 = env.getNodeProperty(.natural_ratio, node) orelse blk: {
+    const ratio: ?f32 = preferred orelse env.getNodeProperty(.natural_ratio, node) orelse blk: {
         const nw = natural_w orelse break :blk null;
         const nh = natural_h orelse break :blk null;
         break :blk if (nw > 0 and nh > 0) nw / nh else null;

@@ -1587,6 +1587,10 @@ fn inlineBlockSolveSizes(
         .rem => unreachable,
     }
     switch (specified.content_width.min_width) {
+        .auto => {
+            computed.content_width.min_width = .auto;
+            used.min_inline_size = 0;
+        },
         .px => |value| {
             computed.content_width.min_width = .{ .px = value };
             used.min_inline_size = solve.positiveLength(.px, value);
@@ -1751,6 +1755,10 @@ fn inlineBlockSolveSizes(
         .rem => unreachable,
     }
     switch (specified.content_height.min_height) {
+        .auto => {
+            computed.content_height.min_height = .auto;
+            used.min_block_size = 0;
+        },
         .px => |value| {
             computed.content_height.min_height = .{ .px = value };
             used.min_block_size = solve.positiveLength(.px, value);
@@ -1828,6 +1836,7 @@ fn inlineBlockSolveSizes(
     // so a `box-sizing: border-box` input/button was padding+border wider
     // than its specified width.
     computed.content_width.box_sizing = specified.content_width.box_sizing;
+    computed.content_width.aspect_ratio = specified.content_width.aspect_ratio;
     if (specified.content_width.box_sizing == .border_box) {
         if (used.get(.inline_size)) |w| {
             const h_adjustment = used.border_inline_start +| used.border_inline_end +|
@@ -1841,7 +1850,9 @@ fn inlineBlockSolveSizes(
         }
     }
     // An atomic inline replaced element (CSS 2.1 §10.3.2, §10.6.2).
-    replaced.applyNaturalSize(env, computer.current.node, &used, used.isAuto(.inline_size), flow.stretchWidth(used, containing_block_size.width));
+    replaced.applyNaturalSize(env, computer.current.node, &used, used.isAuto(.inline_size), flow.stretchWidth(used, containing_block_size.width), specified.content_width.aspect_ratio);
+    flow.applyAspectRatio(computer, specified, &used);
+    flow.settleRatioBlockSize(&used);
 
     computer.setComputedValue(.box_gen, .content_width, computed.content_width);
     computer.setComputedValue(.box_gen, .horizontal_edges, computed.horizontal_edges);

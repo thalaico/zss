@@ -130,6 +130,13 @@ fn place(
     const mt = margins.top;
     const mb = margins.bottom;
 
+    // CSS Sizing 4 §4.2: a box with a preferred aspect ratio and an automatic
+    // height takes its height from its width; when only the insets give a size
+    // in the block axis (top and bottom, no width and not both left and right),
+    // the width is that height through the ratio.
+    const width_from_ratio = flags.ratio.value != 0 and flags.height_auto and flags.width == .auto and
+        top != null and bottom != null and !(left != null and right != null);
+
     // Width.
     if (flags.width == .percentage) {
         // A percentage is of the containing block's padding box (CSS 2.1 §10.2,
@@ -138,6 +145,12 @@ fn place(
         const bo_w = view.items(.box_offsets)[index];
         const content_w = relayout.usedInlineSize(env, view, index, cb.size.w).content_w;
         relayout.resizeItem(layout, view, subtree_id, index, content_w +| (bo_w.border_size.w -| bo_w.content_size.w));
+    } else if (width_from_ratio) {
+        const bo_r = view.items(.box_offsets)[index];
+        const edges_w = bo_r.border_size.w -| bo_r.content_size.w;
+        const edges_h = bo_r.border_size.h -| bo_r.content_size.h;
+        const content_h = @max(0, cb.size.h -| top.? - bottom.? - mt -| mb -| edges_h);
+        relayout.resizeItem(layout, view, subtree_id, index, flags.ratio.inlineSize(content_h, edges_w, edges_h) +| edges_w);
     } else if (flags.width == .auto) {
         const border_w = if (left != null and right != null)
             @max(0, cb.size.w -| left.? - right.? - ml -| mr)
@@ -184,7 +197,7 @@ fn place(
                 bo.border_size.h = content_h +| edges;
             }
         }
-    } else if (top != null and bottom != null) {
+    } else if (top != null and bottom != null and (flags.ratio.value == 0 or width_from_ratio)) {
         const border_h = @max(0, cb.size.h -| top.? - bottom.? - mt -| mb);
         const edges = bo.border_size.h -| bo.content_size.h;
         bo.border_size.h = border_h;
