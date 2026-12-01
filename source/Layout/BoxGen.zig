@@ -844,7 +844,7 @@ pub fn popFlowBlock(
         if (block_info.fit_content_available) |available| fitContentWidth(layout, subtree, box_gen.currentSubtree(), block.index, block.skip, &block_info.sizes, available);
         const container_width = block_info.sizes.get(.inline_size).?;
         const container_height = block_info.sizes.get(.block_size);
-        const height = flow.offsetChildBlocksFlex(layout, subtree, box_gen.currentSubtree(), block.index, block.skip, container_width, container_height, block_info.flex_justify, block_info.flex_align, block_info.flex_gap, block_info.flex_is_column, block_info.flex_wrap);
+        const height = flow.offsetChildBlocksFlex(layout, subtree, box_gen.currentSubtree(), block.index, block.skip, container_width, container_height, block_info.sizes.min_block_size, block_info.sizes.max_block_size, block_info.flex_justify, block_info.flex_align, block_info.flex_gap, block_info.flex_is_column, block_info.flex_wrap);
         break :blk height;
     } else if (block_info.is_grid_container) blk: {
         const container_height = block_info.sizes.get(.block_size);

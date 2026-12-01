@@ -327,6 +327,18 @@ pub const IntrinsicFlags = struct {
         ratio: Ratio = .{},
         /// `justify-self` (CSS Box Alignment 3 §6.1): read by grid layout.
         justify_self: values.types.AlignSelf = .auto,
+        /// `min-width` / `min-height` are `auto`: a flex item's automatic
+        /// minimum size (CSS Flexbox §4.5) applies.
+        min_width_auto: bool = false,
+        min_height_auto: bool = false,
+        /// The specified content-box width / height when definite (-1 when
+        /// not): the "specified size suggestion" of §4.5. A flex layout
+        /// resizes the box, so its current size is not it.
+        specified_inline_size: math.Unit = -1,
+        specified_block_size: math.Unit = -1,
+        /// A column flex layout changed this auto-height item's height: its
+        /// content is laid out again for the natural height before the next.
+        flexed_block: bool = false,
     };
 
     pub const Block = struct {

@@ -54,6 +54,10 @@ pub fn blockElement(box_gen: *BoxGen, node: NodeId, inner_block: BoxStyle.InnerB
                 parent_info.is_flex_container and !parent_info.flex_is_column
             else
                 false;
+            const parent_is_flex_column = if (box_gen.stacks.block_info.top) |parent_info|
+                parent_info.is_flex_container and parent_info.flex_is_column
+            else
+                false;
             const parent_is_flex_or_grid = if (box_gen.stacks.block_info.top) |parent_info|
                 parent_info.is_flex_container or parent_info.is_grid_container
             else
@@ -91,12 +95,14 @@ pub fn blockElement(box_gen: *BoxGen, node: NodeId, inner_block: BoxStyle.InnerB
                 info.flex_shrink = box_style_specified.flex_shrink;
                 info.align_self = box_style_specified.align_self;
                 info.justify_self = box_style_specified.justify_self;
-                // §9.2: Resolve flex-basis to layout units (4 per CSS px).
+                // §9.2: Resolve flex-basis to layout units.
                 //   - Definite flex-basis → use directly.
-                //   - flex-basis: auto + definite width → use width (§9.2D).
+                //   - flex-basis: auto + definite width (row) → use width (§9.2D).
                 //   - flex-basis: auto + width: auto → -1 (content measurement).
                 info.flex_basis_px = switch (box_style_specified.flex_basis) {
-                    .auto => blk: {
+                    // In a column the main size property is `height`, which the
+                    // item's laid-out height already is: measure it.
+                    .auto => if (parent_is_flex_column) @as(i32, -1) else blk: {
                         const cw = computer.getSpecifiedValue(.box_gen, .content_width);
                         break :blk switch (cw.width) {
                             .px => |v| solve.length(.px, v),
@@ -117,7 +123,11 @@ pub fn blockElement(box_gen: *BoxGen, node: NodeId, inner_block: BoxStyle.InnerB
                     .px => |v| solve.length(.px, v),
                     .em => |v| solve.length(.px, v * computer.resolvedFontSizePx(.box_gen)),
                     .rem => |v| solve.length(.px, v * computer.resolvedRootFontSizePx(.box_gen)),
-                    .percentage => |pct| solve.percentage(pct, containing_block_size.width),
+                    // A percentage basis resolves against the container's main
+                    // size; an indefinite one makes it `content` (§7.2.1).
+                    .percentage => |pct| if (!parent_is_flex_column)
+                        solve.percentage(pct, containing_block_size.width)
+                    else if (containing_block_size.height) |h| solve.percentage(pct, h) else @as(i32, -1),
                 };
                 info.grid_area_hash = box_style_specified.grid_area;
                 // CSS spec: float and clear have no effect on flex/grid items.
@@ -320,6 +330,8 @@ pub fn intrinsicFlags(env: *const zss.Environment, specified: BlockComputedSizes
         .margin_bottom_auto = specified.vertical_edges.margin_bottom == .auto,
         .height_auto = specified.content_height.height == .auto,
         .border_box = specified.content_width.box_sizing == .border_box,
+        .min_width_auto = specified.content_width.min_width == .auto,
+        .min_height_auto = specified.content_height.min_height == .auto,
     };
 }
 
@@ -542,7 +554,9 @@ pub fn solveAllSizes(
     }
     if (sizes.get(.block_size)) |block_size| {
         sizes.block_size_untagged = solve.clampSize(block_size, sizes.min_block_size, sizes.max_block_size);
+        sizes.intrinsic.specified_block_size = sizes.block_size_untagged;
     } else settleRatioBlockSize(&sizes);
+    if (sizes.intrinsic.width != .auto and sizes.get(.inline_size) != null) sizes.intrinsic.specified_inline_size = sizes.inline_size_untagged;
 
     computed_sizes.insets = solve.insets(specified_sizes.insets);
     solveInsets(computed_sizes.insets, position, &sizes);
@@ -1379,6 +1393,8 @@ pub fn offsetChildBlocksFlex(
     skip: Subtree.Size,
     container_width: Unit,
     container_height: ?Unit,
+    container_min_height: Unit,
+    container_max_height: Unit,
     justify: BlockInfo.FlexJustify,
     align_items: BlockInfo.FlexAlign,
     flex_gap: Unit,
@@ -1476,16 +1492,29 @@ pub fn offsetChildBlocksFlex(
             const bo = subtree.items(.box_offsets)[child_idx];
             const available = @max(0, container_width -| margins[0] -| margins[1]);
             const border_w = switch (flags.width) {
-                .auto => if (stretch and !flags.margin_start_auto and !flags.margin_end_auto)
-                    available
-                else
-                    @min(available, intrinsic.blockBorderBoxSizes(layout, subtree, subtree_id, child_idx).max),
+                .auto => blk: {
+                    const w = if (stretch and !flags.margin_start_auto and !flags.margin_end_auto)
+                        available
+                    else
+                        @min(available, intrinsic.blockBorderBoxSizes(layout, subtree, subtree_id, child_idx).max);
+                    // §9.4 step 11: the cross size is clamped by min / max-width.
+                    const edges_w = bo.border_size.w -| bo.content_size.w;
+                    break :blk solve.clampSize(@max(0, w -| edges_w), subtree.items(.min_inline_size)[child_idx], subtree.items(.max_inline_size)[child_idx]) +| edges_w;
+                },
                 .fixed => bo.border_size.w,
                 .percentage => relayout.usedInlineSize(layout.inputs.env, subtree, child_idx, container_width).content_w + (bo.border_size.w - bo.content_size.w),
             };
             subtree.items(.margins)[child_idx].left = margins[0];
             subtree.items(.margins)[child_idx].right = margins[1];
             subtree.items(.box_offsets)[child_idx].border_pos.x = margins[0];
+            // An earlier flex layout may have changed the height; the item's
+            // own height is the natural one again before it is measured.
+            if (flags.flexed_block) {
+                relayout.relayoutContent(layout, subtree, subtree_id, child_idx, bo.content_size.w);
+                subtree.items(.intrinsic)[child_idx].flexed_block = false;
+            } else if (!flags.height_auto and flags.specified_block_size >= 0) {
+                relayout.setContentHeight(subtree, child_idx, flags.specified_block_size);
+            }
             relayout.resizeItem(layout, subtree, subtree_id, child_idx, border_w);
         }
     }
@@ -1496,6 +1525,8 @@ pub fn offsetChildBlocksFlex(
     const flex_shrinks = subtree.items(.flex_shrink);
     var flex_base_sizes: [MAX_CHILDREN]Unit = undefined;
     var hypothetical_main_sizes: [MAX_CHILDREN]Unit = undefined;
+    var min_main_sizes: [MAX_CHILDREN]Unit = undefined;
+    var max_main_sizes: [MAX_CHILDREN]Unit = undefined;
 
     for (0..child_count) |ci| {
         const child_idx = children[ci];
@@ -1511,8 +1542,12 @@ pub fn offsetChildBlocksFlex(
             flex_base_sizes[ci] = measureContentMainSize(layout, subtree, subtree_id, child_idx, flex_is_column);
         }
 
-        // Hypothetical main size = flex base size clamped at zero
-        hypothetical_main_sizes[ci] = @max(0, flex_base_sizes[ci]);
+        // §9.2 step 3E: the hypothetical main size is the flex base size
+        // clamped by the item's min and max main size (a min wins over a max).
+        const limits = flexMainLimits(layout, subtree, subtree_id, child_idx, flex_is_column, container_width);
+        min_main_sizes[ci] = limits.min;
+        max_main_sizes[ci] = limits.max;
+        hypothetical_main_sizes[ci] = solve.clampSize(@max(0, flex_base_sizes[ci]), limits.min, limits.max);
     }
 
     // §9: Flex item margins participate in sizing, line-breaking, and positioning.
@@ -1557,15 +1592,30 @@ pub fn offsetChildBlocksFlex(
         const ls = line_starts[line_idx];
         const le = line_starts[line_idx +| 1];
 
+        // §9.2 step 3: the main size of a column container of auto height is
+        // its items' hypothetical sizes, within the container's own min and
+        // max height; only a size that limit changes leaves free space.
+        var line_main = container_main;
+        if (flex_is_column and container_height == null) {
+            var sum: Unit = if (le - ls > 1) flex_gap *| @as(Unit, @intCast(le - ls - 1)) else 0;
+            for (ls..le) |ci| sum +|= hypothetical_main_sizes[ci] +| main_margin_sums[ci];
+            line_main = solve.clampSize(sum, container_min_height, container_max_height);
+            if (line_main == sum) {
+                @memcpy(used_main_sizes[ls..le], hypothetical_main_sizes[ls..le]);
+                continue;
+            }
+        }
         resolveFlexibleLengths(
             children[ls..le],
             flex_base_sizes[ls..le],
             hypothetical_main_sizes[ls..le],
+            min_main_sizes[ls..le],
+            max_main_sizes[ls..le],
             used_main_sizes[ls..le],
             main_margin_sums[ls..le],
             flex_grows,
             flex_shrinks,
-            container_main,
+            line_main,
             flex_gap,
         );
     }
@@ -1574,9 +1624,17 @@ pub fn offsetChildBlocksFlex(
     // Each item takes its resolved main size and its content is laid out
     // again at that size (§9.4 step 7: the hypothetical cross size comes
     // from laying the item out with its used main size).
-    if (!flex_is_column) {
-        for (0..child_count) |ci| {
-            relayout.resizeItem(layout, subtree, subtree_id, children[ci], used_main_sizes[ci]);
+    for (0..child_count) |ci| {
+        const child_idx = children[ci];
+        if (!flex_is_column) {
+            relayout.resizeItem(layout, subtree, subtree_id, child_idx, used_main_sizes[ci]);
+        } else if (block_types[child_idx] == .block) {
+            // The item's content keeps the width it has; only its height
+            // changes (the main size of a column item).
+            const bo = subtree.items(.box_offsets)[child_idx];
+            if (bo.border_size.h == used_main_sizes[ci]) continue;
+            relayout.setContentHeight(subtree, child_idx, @max(0, used_main_sizes[ci] -| (bo.border_size.h -| bo.content_size.h)));
+            if (subtree.items(.intrinsic)[child_idx].height_auto) subtree.items(.intrinsic)[child_idx].flexed_block = true;
         }
     }
 
@@ -1828,12 +1886,66 @@ fn measureContentMainSize(layout: *zss.Layout, subtree: Subtree.View, subtree_id
     };
 }
 
+/// The border-box min and max main size of a flex item (Flexbox §9.2 step 3E
+/// and §4.5): its `min-` / `max-` property, and for a `min` that is `auto` on
+/// a box that is no scroll container its content-based minimum size, the
+/// smaller of the specified size suggestion and the content size suggestion,
+/// itself limited by the max.
+fn flexMainLimits(layout: *zss.Layout, subtree: Subtree.View, subtree_id: Subtree.Id, child_idx: Subtree.Size, flex_is_column: bool, container_width: Unit) struct { min: Unit, max: Unit } {
+    const none = std.math.maxInt(Unit);
+    const box_tree = layout.box_tree.ptr;
+    const bo = subtree.items(.box_offsets)[child_idx];
+    switch (subtree.items(.type)[child_idx]) {
+        .block => {
+            const flags = subtree.items(.intrinsic)[child_idx];
+            const scroll = subtree.items(.overflow)[child_idx].scrollContainer();
+            if (flex_is_column) {
+                const edges = bo.border_size.h -| bo.content_size.h;
+                const max_h = subtree.items(.max_block_size)[child_idx];
+                const max = if (max_h == none) none else max_h +| edges;
+                if (!flags.min_height_auto) return .{ .min = subtree.items(.min_block_size)[child_idx] +| edges, .max = max };
+                if (scroll) return .{ .min = 0, .max = max };
+                // The content size suggestion of an auto-height item is its
+                // laid-out height; the content height of one with a definite
+                // height is not known, so its minimum is the content's, zero.
+                const replaced_box = if (subtree.items(.node)[child_idx]) |node| layout.inputs.env.getNodeProperty(.replaced, node) == .object else false;
+                const content: Unit = if (flags.height_auto or replaced_box) bo.border_size.h else 0;
+                return .{ .min = @min(content, max), .max = max };
+            }
+            const edges = bo.border_size.w -| bo.content_size.w;
+            const max_w = subtree.items(.max_inline_size)[child_idx];
+            const max = if (max_w == none) none else max_w +| edges;
+            if (!flags.min_width_auto) return .{ .min = subtree.items(.min_inline_size)[child_idx] +| edges, .max = max };
+            if (scroll) return .{ .min = 0, .max = max };
+            var min = intrinsic.contentBorderBoxSizes(layout, subtree, subtree_id, child_idx).min;
+            switch (flags.width) {
+                .auto => {},
+                .fixed => if (flags.specified_inline_size >= 0) {
+                    min = @min(min, flags.specified_inline_size +| edges);
+                },
+                .percentage => min = @min(min, relayout.usedInlineSize(layout.inputs.env, subtree, child_idx, container_width).content_w +| edges),
+            }
+            return .{ .min = @min(min, max), .max = max };
+        },
+        .ifc_container => |ifc_id| {
+            // An anonymous flex item cannot be shrunk below its longest word.
+            if (flex_is_column) return .{ .min = bo.border_size.h, .max = none };
+            return .{ .min = intrinsic.ifcSizes(layout, box_tree.getIfc(ifc_id), subtree, subtree_id).min, .max = none };
+        },
+        .subtree_proxy => return .{ .min = 0, .max = none },
+    }
+}
+
 /// CSS Flexbox §9.7: Resolve Flexible Lengths.
-/// Distributes free space via flex-grow or absorbs overflow via flex-shrink.
+/// Distributes free space via flex-grow or absorbs overflow via flex-shrink;
+/// an item whose target violates its min or max main size is frozen at the
+/// limit and the free space is distributed again among the others.
 fn resolveFlexibleLengths(
     line_children: []const Subtree.Size,
     flex_base: []const Unit,
     hypothetical: []const Unit,
+    min_main: []const Unit,
+    max_main: []const Unit,
     used: []Unit,
     margin_sums: []const Unit,
     flex_grows: anytype,
@@ -1882,9 +1994,9 @@ fn resolveFlexibleLengths(
         }
     }
 
-    // Step 4: Iterative resolution loop.
-    var iterations: u32 = 0;
-    while (iterations < 10) : (iterations +|= 1) {
+    // Step 4: Loop; every round freezes at least one item, so n rounds end it.
+    var rounds: usize = 0;
+    while (rounds <= n) : (rounds += 1) {
         var all_frozen = true;
         for (0..n) |i| {
             if (!frozen[i]) { all_frozen = false; break; }
@@ -1917,13 +2029,13 @@ fn resolveFlexibleLengths(
             }
         }
 
-        if (sum_factors <= 0.0) break;
-
-        // Distribute proportionally
+        // Distribute proportionally (a zero factor sum leaves the bases).
         for (0..n) |i| {
             if (frozen[i]) continue;
             const ci = line_children[i];
-            if (growing) {
+            if (sum_factors <= 0.0) {
+                targets[i] = flex_base[i];
+            } else if (growing) {
                 const ratio = flex_grows[ci] / sum_factors;
                 targets[i] = flex_base[i] +| @as(Unit, zss.math.unitsFromFloat(@round(@as(f32, @floatFromInt(remaining)) * ratio)));
             } else {
@@ -1934,17 +2046,23 @@ fn resolveFlexibleLengths(
             }
         }
 
-        // Freeze items that hit zero (min violation)
-        var any_frozen_this_round = false;
+        // §9.7 step 4e-4h: clamp each target by its limits and freeze the
+        // items that violate them, in the direction of the total violation.
+        var total_violation: Unit = 0;
+        var clamped: [MAX_CHILDREN]Unit = undefined;
         for (0..n) |i| {
             if (frozen[i]) continue;
-            if (targets[i] < 0) {
-                targets[i] = 0;
+            clamped[i] = solve.clampSize(@max(0, targets[i]), min_main[i], max_main[i]);
+            total_violation +|= clamped[i] -| targets[i];
+        }
+        for (0..n) |i| {
+            if (frozen[i]) continue;
+            const violation = clamped[i] -| targets[i];
+            if (total_violation == 0 or (total_violation > 0 and violation > 0) or (total_violation < 0 and violation < 0)) {
+                targets[i] = clamped[i];
                 frozen[i] = true;
-                any_frozen_this_round = true;
             }
         }
-        if (!any_frozen_this_round) break;
     }
 
     // Write results

@@ -221,7 +221,7 @@ fn relayoutContentAuto(layout: *Layout, subtree: Subtree.View, subtree_id: Subtr
 
     if (layout.box_gen.grid_containers.getPtr(.{ .subtree_id = subtree_id, .block_idx = index })) |info| {
         const height = grid.layoutGridChildrenInSubtree(layout, subtree, subtree_id, index, skip, content_w, null, info.column_gap, info.row_gap, info.columns, info.rows, info.areas, &info.child_area_hashes, info.child_count);
-        setContentHeight(subtree, index, height);
+        if (subtree.items(.intrinsic)[index].height_auto) setContentHeight(subtree, index, height);
         return;
     }
 
@@ -229,7 +229,7 @@ fn relayoutContentAuto(layout: *Layout, subtree: Subtree.View, subtree_id: Subtr
         // The flex algorithm sizes each item and lays out its content at
         // the size it was given (`resizeItem`).
         const container_height: ?Unit = if (subtree.items(.intrinsic)[index].height_auto) null else bo.content_size.h;
-        const height = flow.offsetChildBlocksFlex(layout, subtree, subtree_id, index, skip, content_w, container_height, info.justify, info.align_items, info.flex_gap, info.flex_is_column, info.flex_wrap);
+        const height = flow.offsetChildBlocksFlex(layout, subtree, subtree_id, index, skip, content_w, container_height, subtree.items(.min_block_size)[index], subtree.items(.max_block_size)[index], info.justify, info.align_items, info.flex_gap, info.flex_is_column, info.flex_wrap);
         if (subtree.items(.intrinsic)[index].height_auto) setContentHeight(subtree, index, height);
         return;
     }
