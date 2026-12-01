@@ -471,6 +471,9 @@ pub fn solveAllSizes(
     // box-sizing: border-box — specified width/height includes padding and border.
     // Subtract them to get content-box dimensions that the layout engine uses internally.
     if (specified_sizes.content_width.box_sizing == .border_box) {
+        // The sizes were clamped as border-box sizes when set; from here on the
+        // limits are the content box's.
+        borderBoxMinMax(&sizes);
         if (sizes.get(.inline_size)) |w| {
             const h_adjustment = sizes.border_inline_start +| sizes.border_inline_end +|
                 sizes.padding_inline_start +| sizes.padding_inline_end;
@@ -1098,6 +1101,20 @@ pub fn solveStackingContext(computer: *StyleComputer, position: BoxTree.BoxStyle
             .auto => return .{ .non_parentable = 0 },
         },
     }
+}
+
+/// `box-sizing: border-box` (CSS Sizing 3 §3.3): `min-width` / `max-width` /
+/// `min-height` / `max-height` size the border box too. The used values are
+/// kept for the content box: take the padding and borders off (floored at
+/// zero). Call once, after the edges are solved.
+pub fn borderBoxMinMax(sizes: *BlockUsedSizes) void {
+    const none = std.math.maxInt(Unit);
+    const h = sizes.border_inline_start +| sizes.border_inline_end +| sizes.padding_inline_start +| sizes.padding_inline_end;
+    const v = sizes.border_block_start +| sizes.border_block_end +| sizes.padding_block_start +| sizes.padding_block_end;
+    sizes.min_inline_size = @max(0, sizes.min_inline_size -| h);
+    if (sizes.max_inline_size != none) sizes.max_inline_size = @max(0, sizes.max_inline_size -| h);
+    sizes.min_block_size = @max(0, sizes.min_block_size -| v);
+    if (sizes.max_block_size != none) sizes.max_block_size = @max(0, sizes.max_block_size -| v);
 }
 
 pub fn solveUsedWidth(width: Unit, min_width: Unit, max_width: Unit) Unit {

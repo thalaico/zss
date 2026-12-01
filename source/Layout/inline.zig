@@ -1839,6 +1839,9 @@ fn inlineBlockSolveSizes(
     computed.content_width.box_sizing = specified.content_width.box_sizing;
     computed.content_width.aspect_ratio = specified.content_width.aspect_ratio;
     if (specified.content_width.box_sizing == .border_box) {
+        // The sizes were clamped as border-box sizes when set; from here on the
+        // limits are the content box's.
+        flow.borderBoxMinMax(&used);
         if (used.get(.inline_size)) |w| {
             const h_adjustment = used.border_inline_start +| used.border_inline_end +|
                 used.padding_inline_start +| used.padding_inline_end;
