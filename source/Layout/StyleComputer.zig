@@ -229,6 +229,7 @@ pub fn refreshPaintValues(sc: *StyleComputer, comptime stage: Stage, node: NodeI
     entry.background_color = sc.getSpecifiedValueForElement(stage, .background_color, node, cascaded);
     entry.background_clip = sc.getSpecifiedValueForElement(stage, .background_clip, node, cascaded);
     entry.background = sc.getSpecifiedValueForElement(stage, .background, node, cascaded);
+    entry.opacity = sc.getSpecifiedValueForElement(stage, .opacity, node, cascaded);
 }
 
 /// Whether this layout visited `node` (generated its boxes, or computed its

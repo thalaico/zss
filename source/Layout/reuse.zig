@@ -153,6 +153,7 @@ fn repaintBlock(layout: *Layout, ref: BlockRef, node: NodeId) !void {
     const color = entry.color orelse return;
     const solve = @import("solve.zig");
     _, const used_color = solve.colorProperty(color);
+    if (entry.opacity) |opacity| view.items(.opacity)[ref.index] = solve.opacity(opacity);
     if (!view.items(.collapsed_borders)[ref.index]) {
         if (entry.border_colors) |bc| view.items(.border_colors)[ref.index] = solve.borderColors(bc, used_color);
     }

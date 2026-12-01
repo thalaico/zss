@@ -1812,7 +1812,8 @@ pub const ChangeKind = union(enum) {
     /// Something that can change layout, or cannot be compared.
     layout,
     /// Only the groups that do not affect layout: `color`,
-    /// `background-color`, `background-clip`, `background`, `border-*-color`.
+    /// `background-color`, `background-clip`, `background`, `border-*-color`,
+    /// `opacity`.
     paint: struct { color: bool, border_colors: bool },
 };
 
@@ -1829,11 +1830,29 @@ pub fn classifyChange(env: *const Environment, change: *const Change) ChangeKind
             .border_colors => border_colors = true,
             // `animation-*` changes neither layout nor paint by itself: the host's
             // animations read the new values and change what they animate.
-            .background_color, .background_clip, .background, .animation => {},
+            // `opacity` is a field of the element's box, read by the painter
+            // only (no box, stacking context or geometry depends on it here).
+            .background_color, .background_clip, .background, .animation, .opacity => {},
             else => return .layout,
         };
     }
     return .{ .paint = .{ .color = color, .border_colors = border_colors } };
+}
+
+/// What makes `classifyChange` answer `.layout` for `change`, for a host's log:
+/// the first group whose cascaded values differ, or null if none does.
+pub fn layoutChangeName(env: *const Environment, change: *const Change) ?[]const u8 {
+    const previous = change.previous orelse return "no previous values";
+    const storage = env.cascade_db.getStorage(change.node) orelse return "no values";
+    if (!std.meta.eql(previous.all, storage.all)) return "all";
+    if (!eqlCustomProperties(&previous.custom_properties, &storage.custom_properties)) return "custom properties";
+    inline for (comptime std.enums.values(zss.values.groups.Tag)) |tag| {
+        if (!groupEql(tag, previous.group_map, storage.group_map)) switch (tag) {
+            .color, .border_colors, .background_color, .background_clip, .background, .animation, .opacity => {},
+            else => return @tagName(tag),
+        };
+    }
+    return null;
 }
 
 fn eqlCustomProperties(a: *const std.StringHashMapUnmanaged([]const u8), b: *const std.StringHashMapUnmanaged([]const u8)) bool {
@@ -2008,7 +2027,6 @@ pub fn restyle(indexes: *const RestyleIndexes, env: *Environment, nodes: []const
         if (env.getNodeProperty(.category, node) != .element) continue;
         const storage = try env.cascade_db.addStorage(env.allocator, node);
         const old_hash = storage.applied_hash;
-        var pseudo_values = env.cascade_db.getPseudoStorage(node, .before) != null or env.cascade_db.getPseudoStorage(node, .after) != null;
         var previous: ?Change.Previous = null;
         if (changed != null) previous = .{
             .group_map = storage.group_map,
@@ -2019,13 +2037,28 @@ pub fn restyle(indexes: *const RestyleIndexes, env: *Environment, nodes: []const
         storage.reset();
         storage.applied_hash = 0;
         if (ctx.element_to_decl_block_list.getPtr(node)) |blocks| try applyInCascadeOrder(env, storage, blocks.items);
+        // The element's ::before / ::after: whether what applies to them changed
+        // (the declarations applied, in order: `applied_hash`), or one came or
+        // went. Unchanged ones say nothing about the element's own change.
+        var pseudo_changed = false;
         inline for (.{ .before, .after }) |pseudo| {
             const key: Database.PseudoKey = .{ .node = node, .pseudo = pseudo };
-            if (ctx.pseudo_to_decl_block_list.contains(key)) pseudo_values = true;
+            const old_pseudo_hash: ?u64 = if (env.cascade_db.getPseudoStorage(node, pseudo)) |ps| ps.applied_hash else null;
+            if (ctx.pseudo_to_decl_block_list.getPtr(key)) |blocks| {
+                const pseudo_storage = try env.cascade_db.addPseudoStorage(env.allocator, node, pseudo);
+                pseudo_storage.reset();
+                pseudo_storage.applied_hash = 0;
+                try applyInCascadeOrder(env, pseudo_storage, blocks.items);
+                if (old_pseudo_hash == null or old_pseudo_hash.? != pseudo_storage.applied_hash) pseudo_changed = true;
+            } else if (env.cascade_db.pseudo_map.fetchRemove(key)) |removed| {
+                var storage_copy = removed.value;
+                storage_copy.custom_properties.deinit(env.allocator);
+                pseudo_changed = true;
+            }
         }
         if (changed) |list_out| {
-            if (pseudo_values or storage.applied_hash != old_hash) {
-                if (pseudo_values) {
+            if (pseudo_changed or storage.applied_hash != old_hash) {
+                if (pseudo_changed) {
                     previous.?.custom_properties.deinit(temp_allocator);
                     previous = null;
                 }
@@ -2034,17 +2067,6 @@ pub fn restyle(indexes: *const RestyleIndexes, env: *Environment, nodes: []const
             } else {
                 previous.?.custom_properties.deinit(temp_allocator);
                 previous = null;
-            }
-        }
-        inline for (.{ .before, .after }) |pseudo| {
-            const key: Database.PseudoKey = .{ .node = node, .pseudo = pseudo };
-            if (ctx.pseudo_to_decl_block_list.getPtr(key)) |blocks| {
-                const pseudo_storage = try env.cascade_db.addPseudoStorage(env.allocator, node, pseudo);
-                pseudo_storage.reset();
-                try applyInCascadeOrder(env, pseudo_storage, blocks.items);
-            } else if (env.cascade_db.pseudo_map.fetchRemove(key)) |removed| {
-                var storage_copy = removed.value;
-                storage_copy.custom_properties.deinit(env.allocator);
             }
         }
     }
