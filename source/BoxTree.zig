@@ -21,6 +21,10 @@ background_images: BackgroundImages = .{},
 /// Per-element computed values from the layout that produced this tree.
 /// See `Layout.StyleComputer.ComputedStyles` for lifetime and coverage.
 computed_styles: zss.Layout.StyleComputer.ComputedStyles = .empty,
+/// The used tracks of every grid container that has a node, as its layout left
+/// them: the resolved value of `grid-template-columns` / `-rows` (CSS Grid 2
+/// §7.2.6).
+grid_tracks: std.AutoHashMapUnmanaged(NodeId, GridTracks) = .empty,
 /// The viewport the tree was laid out for.
 viewport: math.Size = .{ .w = 0, .h = 0 },
 /// Empty block storage with capacity, handed down from the tree before
@@ -32,6 +36,28 @@ has_collapsed_borders: bool = false,
 allocator: Allocator,
 debug: Debug = .{},
 
+/// The used tracks of a grid container, in grid order (the implicit tracks before
+/// the explicit grid first). The slices are the box tree's.
+pub const GridTracks = struct {
+    columns: []math.Unit = &.{},
+    rows: []math.Unit = &.{},
+    /// The implicit tracks before the explicit grid.
+    columns_before: u32 = 0,
+    rows_before: u32 = 0,
+    /// The tracks of the explicit grid (track lists and named areas).
+    explicit_columns: u32 = 0,
+    explicit_rows: u32 = 0,
+    /// The repetitions of each track list's auto-repeat.
+    column_repetitions: u32 = 1,
+    row_repetitions: u32 = 1,
+
+    pub fn deinit(tracks: *GridTracks, allocator: Allocator) void {
+        allocator.free(tracks.columns);
+        allocator.free(tracks.rows);
+        tracks.* = .{};
+    }
+};
+
 pub fn deinit(box_tree: *BoxTree) void {
     box_tree.deinitExcept(&.{}, &.{});
 }
@@ -42,6 +68,11 @@ pub fn deinit(box_tree: *BoxTree) void {
 pub fn deinitExcept(box_tree: *BoxTree, kept_subtrees: []const bool, kept_ifcs: []const bool) void {
     box_tree.computed_styles.deinit(box_tree.allocator);
     box_tree.spare_blocks.deinit(box_tree.allocator);
+    {
+        var it = box_tree.grid_tracks.valueIterator();
+        while (it.next()) |tracks| tracks.deinit(box_tree.allocator);
+        box_tree.grid_tracks.deinit(box_tree.allocator);
+    }
     for (box_tree.subtrees.items, 0..) |subtree, i| {
         if (i < kept_subtrees.len and kept_subtrees[i]) continue;
         subtree.deinit(box_tree.allocator);

@@ -1,423 +1,1540 @@
+//! CSS Grid Layout (CSS Grid 2, https://drafts.csswg.org/css-grid-2/) for the items of
+//! one grid container. The items are boxes already: block layout made them at the
+//! container's width, and this lays them out again in their grid areas.
+//!
+//!   §7.1 … §7.3   the explicit grid: track lists with `repeat()` (integer and
+//!                 auto-fill / auto-fit), line names, `grid-template-areas`
+//!   §7.5 … §7.7   the implicit grid: `grid-auto-rows` / `-columns`, `grid-auto-flow`
+//!   §8.3 … §8.5   line-based placement and the auto-placement algorithm
+//!   §10           alignment of the items in their areas (`justify-self`,
+//!                 `align-self`), `justify-content` for the columns
+//!   §12           the track sizing algorithm, with items that span tracks
+//!
+//! Not done (a declaration that needs it is not parsed, or it is said here):
+//! `subgrid`; `align-content` (the rows are packed at the start, auto rows
+//! stretch); baseline alignment (as `start`); `order`; an absolutely positioned
+//! child's grid area as its containing block (§9: it takes the container's padding
+//! box); `masonry`.
+
 const std = @import("std");
-const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
 const zss = @import("../zss.zig");
 const BoxTree = zss.BoxTree;
+const Layout = zss.Layout;
 const Unit = zss.math.Unit;
 const types = zss.values.types;
 
 const Subtree = BoxTree.Subtree;
-const flow = @import("./flow.zig");
+const BoxGen = @import("./BoxGen.zig");
+const GridContainerInfo = BoxGen.GridContainerInfo;
+const intrinsic = @import("./intrinsic.zig");
 const relayout = @import("./relayout.zig");
 const solve = @import("./solve.zig");
 
-/// Resolved track sizes in pixels (layout units).
-const MAX_TRACKS = types.MAX_GRID_TRACKS;
+const infinity: Unit = std.math.maxInt(Unit);
 
-/// Lay out children of a grid container using CSS Grid Level 1 (subset).
-///
-/// Supports:
-/// - Explicit track sizing: fixed, fr, min-content, auto, minmax()
-/// - Named grid areas (grid-template-areas + grid-area)
-/// - Auto-placement for children without explicit grid-area
-///
-/// Returns the total height of the grid in layout units.
-pub fn layoutGridChildren(
-    layout: *@import("../zss.zig").Layout,
+const Axis = enum { column, row };
+
+/// The space the tracks of one axis are sized for (§12.1): a definite available
+/// size, or one of the intrinsic sizing constraints (an `auto` height is the
+/// max-content one).
+const Space = union(enum) {
+    definite: Unit,
+    min_content,
+    max_content,
+};
+
+/// A track sizing function with its lengths resolved.
+const Breadth = union(enum) {
+    auto,
+    min_content,
+    max_content,
+    fr: f32,
+    fixed: Unit,
+
+    fn isIntrinsic(self: Breadth) bool {
+        return self == .auto or self == .min_content or self == .max_content;
+    }
+};
+
+const Track = struct {
+    min: Breadth = .auto,
+    max: Breadth = .auto,
+    /// The resolved argument of `fit-content()`.
+    fit_content: ?Unit = null,
+    base: Unit = 0,
+    limit: Unit = infinity,
+    planned: Unit = 0,
+    incurred: Unit = 0,
+    /// How far the track may grow in the distribution under way.
+    room: Unit = 0,
+    /// An item of the phase under way has this track as an affected track.
+    touched: bool = false,
+    infinitely_growable: bool = false,
+    /// An empty track of `repeat(auto-fit, …)` (§7.2.3.2): zero wide, and its
+    /// gutters collapse.
+    collapsed: bool = false,
+
+    fn flex(self: Track) f32 {
+        return switch (self.max) {
+            .fr => |factor| factor,
+            else => 0,
+        };
+    }
+
+    fn isFlexible(self: Track) bool {
+        return self.max == .fr;
+    }
+};
+
+/// An item's place in one axis: the first track (null until it is placed) and the
+/// number of tracks.
+const AxisPlacement = struct {
+    start: ?i32 = null,
+    span: u32 = 1,
+
+    fn end(self: AxisPlacement) i32 {
+        return self.start.? + @as(i32, @intCast(self.span));
+    }
+};
+
+const Item = struct {
+    box: Subtree.Size,
+    column: AxisPlacement = .{},
+    row: AxisPlacement = .{},
+    placed: bool = false,
+
+    fn place(item: *Item, axis: Axis) *AxisPlacement {
+        return switch (axis) {
+            .column => &item.column,
+            .row => &item.row,
+        };
+    }
+};
+
+const Contribution = struct {
+    min_content: Unit = 0,
+    max_content: Unit = 0,
+    minimum: Unit = 0,
+};
+
+const Grid = struct {
+    layout: *Layout,
+    arena: Allocator,
     subtree: Subtree.View,
+    subtree_id: Subtree.Id,
     index: Subtree.Size,
-    skip: Subtree.Size,
-    container_width: Unit,
-    container_height: ?Unit,
-    column_gap: Unit,
-    row_gap: Unit,
-    template_columns: types.GridTrackList,
-    template_rows: types.GridTrackList,
-    template_areas: types.GridAreas,
-    child_area_hashes: []const u32,
-    child_count: u8,
-) Unit {
-    const subtree_id = layout.box_gen.currentSubtree();
-    return layoutGridChildrenInSubtree(
-        layout,
-        subtree,
-        subtree_id,
-        index,
-        skip,
-        container_width,
-        container_height,
-        column_gap,
-        row_gap,
-        template_columns,
-        template_rows,
-        template_areas,
-        child_area_hashes,
-        child_count,
-    );
-}
+    info: *const GridContainerInfo,
+    items: []Item = &.{},
+    /// The number of repetitions of each axis's auto-repeat.
+    column_repetitions: usize = 1,
+    row_repetitions: usize = 1,
+    /// The number of tracks of the explicit grid.
+    explicit_columns: usize = 0,
+    explicit_rows: usize = 0,
+    /// The implicit tracks before the explicit grid: an item's track index is in the
+    /// implicit grid once placement is done.
+    columns_before: usize = 0,
+    rows_before: usize = 0,
+    column_count: usize = 0,
+    row_count: usize = 0,
 
-/// Internal entry that takes the explicit subtree id (so it can be invoked
-/// from relayout.zig for a grid container in another subtree).
-pub fn layoutGridChildrenInSubtree(
-    layout: *@import("../zss.zig").Layout,
+    fn list(g: *const Grid, axis: Axis) ?*const types.GridTrackList {
+        return switch (axis) {
+            .column => g.info.columns,
+            .row => g.info.rows,
+        };
+    }
+
+    fn autoList(g: *const Grid, axis: Axis) ?*const types.GridTrackList {
+        return switch (axis) {
+            .column => g.info.auto_columns,
+            .row => g.info.auto_rows,
+        };
+    }
+
+    fn repetitions(g: *const Grid, axis: Axis) usize {
+        return switch (axis) {
+            .column => g.column_repetitions,
+            .row => g.row_repetitions,
+        };
+    }
+
+    fn explicitCount(g: *const Grid, axis: Axis) usize {
+        return switch (axis) {
+            .column => g.explicit_columns,
+            .row => g.explicit_rows,
+        };
+    }
+
+    fn before(g: *const Grid, axis: Axis) usize {
+        return switch (axis) {
+            .column => g.columns_before,
+            .row => g.rows_before,
+        };
+    }
+
+    fn gap(g: *const Grid, axis: Axis) Unit {
+        return switch (axis) {
+            .column => g.info.column_gap,
+            .row => g.info.row_gap,
+        };
+    }
+
+    fn env(g: *const Grid) *const zss.Environment {
+        return g.layout.inputs.env;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Entry points
+// ---------------------------------------------------------------------------
+
+/// Lay out the items of grid container `index` (a block of `subtree`), whose content
+/// box is `container_width` wide and `container_height` high (null: `auto`). Returns
+/// the height of the grid: the container's `auto` content height.
+pub fn layoutGrid(
+    layout: *Layout,
     subtree: Subtree.View,
     subtree_id: Subtree.Id,
     index: Subtree.Size,
     skip: Subtree.Size,
     container_width: Unit,
     container_height: ?Unit,
-    column_gap: Unit,
-    row_gap: Unit,
-    template_columns: types.GridTrackList,
-    template_rows: types.GridTrackList,
-    template_areas: types.GridAreas,
-    child_area_hashes: []const u32,
-    child_count: u8,
+    info: *const GridContainerInfo,
 ) Unit {
-    const skips = subtree.items(.skip);
-    const alignment: struct { align_items: types.AlignItems = .normal, justify_items: types.AlignItems = .normal } =
-        if (layout.box_gen.grid_containers.get(.{ .subtree_id = subtree_id, .block_idx = index })) |info|
-            .{ .align_items = info.align_items, .justify_items = info.justify_items }
-        else
-            .{};
-    const box_offsets = subtree.items(.box_offsets);
+    var arena_state = std.heap.ArenaAllocator.init(layout.allocator);
+    defer arena_state.deinit();
+    return layoutGridInner(layout, arena_state.allocator(), subtree, subtree_id, index, skip, container_width, container_height, info) catch 0;
+}
+
+fn layoutGridInner(
+    layout: *Layout,
+    arena: Allocator,
+    subtree: Subtree.View,
+    subtree_id: Subtree.Id,
+    index: Subtree.Size,
+    skip: Subtree.Size,
+    container_width: Unit,
+    container_height: ?Unit,
+    info: *const GridContainerInfo,
+) !Unit {
+    var g: Grid = .{ .layout = layout, .arena = arena, .subtree = subtree, .subtree_id = subtree_id, .index = index, .info = info };
     const offsets = subtree.items(.offset);
-    const block_types = subtree.items(.type);
-    const end = index + skip;
+    const box_offsets = subtree.items(.box_offsets);
 
-    // --- Phase 1: Determine grid dimensions ---
-    var num_cols: u8 = template_columns.count;
-    var num_rows: u8 = template_rows.count;
-
-    // If no explicit template, count children for auto-grid
-    if (num_cols == 0) {
-        // Count the grid items
-        var inflow_count: u32 = 0;
+    // An out-of-flow child or a white-space-only text run is no grid item (§6.1).
+    {
         var child = index + 1;
-        while (child < end) {
-            if (isGridItem(layout.box_tree.ptr, subtree, child)) inflow_count += 1;
-            child += skips[child];
-        }
-        if (inflow_count == 0) return 0;
-        // Default: single column if no template
-        num_cols = 1;
-        num_rows = @intCast(@min(inflow_count, MAX_TRACKS));
-    }
-
-    // Derive grid dimensions from named areas when explicit tracks are missing.
-    // E.g., grid-template-columns: 1fr; grid-template-areas: 'a' 'b' 'c';
-    // gives 1 column and 3 rows even though grid-template-rows isn't set.
-    if (template_areas.count > 0) {
-        var max_area_row: u8 = 0;
-        var max_area_col: u8 = 0;
-        for (template_areas.entries[0..template_areas.count]) |area| {
-            if (area.row_end > max_area_row) max_area_row = area.row_end;
-            if (area.col_end > max_area_col) max_area_col = area.col_end;
-        }
-        if (max_area_row > num_rows) num_rows = max_area_row;
-        if (max_area_col > num_cols) num_cols = max_area_col;
-    }
-
-    if (num_cols == 0) num_cols = 1;
-    if (num_rows == 0) num_rows = 1;
-
-    // --- Phase 1b: Pre-place items and measure intrinsic column widths ---
-    // CSS Grid §12.4: Intrinsic track sizes must be resolved before fr distribution.
-    // We need to know which items go in which columns to measure min-content widths.
-    var intrinsic_col_sizes: [MAX_TRACKS]Unit = [_]Unit{0} ** MAX_TRACKS;
-    var has_intrinsic_tracks = false;
-    for (0..num_cols) |i| {
-        const track = if (i < template_columns.count) template_columns.tracks[i] else types.GridTrackSize{};
-        if (track.kind == .min_content or track.kind == .max_content or track.kind == .auto or
-            (track.kind == .minmax and (track.max_kind == .auto or track.max_kind == .min_content or track.max_kind == .max_content)))
-        {
-            has_intrinsic_tracks = true;
-            break;
+        while (child < index + skip) : (child += subtree.items(.skip)[child]) {
+            if (!isGridItem(layout.box_tree.ptr, subtree, child)) offsets[child] = .{ .x = 0, .y = 0 };
         }
     }
 
-    if (has_intrinsic_tracks) {
-        // Pre-scan: determine column placement for each grid item
-        var pre_idx: u8 = 0;
-        var pre_child = index + 1;
-        while (pre_child < end) {
-            if (!isGridItem(layout.box_tree.ptr, subtree, pre_child)) {
-                pre_child += skips[pre_child];
-                continue;
-            }
-            var col: u8 = 0;
-            // An anonymous item (a text run) has no `grid-area`; only
-            // element children consume an area hash.
-            if (block_types[pre_child] != .ifc_container) {
-                if (pre_idx < child_count and pre_idx < child_area_hashes.len) {
-                    const area_hash = child_area_hashes[pre_idx];
-                    if (area_hash != 0) {
-                        if (template_areas.findArea(area_hash)) |area| {
-                            col = area.col_start;
-                        }
-                    }
-                }
-                pre_idx +|= 1;
-            }
+    const min_height = subtree.items(.min_block_size)[index];
+    const max_height = subtree.items(.max_block_size)[index];
+    try collectItems(&g, skip);
+    neutralizePercentInlineLimits(&g);
+    g.column_repetitions = autoRepetitions(&g, .column, container_width, null, 0);
+    g.row_repetitions = autoRepetitions(&g, .row, container_height, if (max_height == infinity) null else max_height, min_height);
+    try placeItems(&g);
 
-            // Check if this column needs intrinsic measurement
-            if (col < num_cols) {
-                const track = if (col < template_columns.count) template_columns.tracks[col] else types.GridTrackSize{};
-                const needs_measure = track.kind == .min_content or track.kind == .max_content or track.kind == .auto or
-                    (track.kind == .minmax and (track.max_kind == .auto or track.max_kind == .min_content or track.max_kind == .max_content));
-                if (needs_measure) {
-                    // Measure intrinsic width of this item
-                    const item_w = measureGridItemWidth(layout.box_tree.ptr, subtree, pre_child);
-                    if (item_w > intrinsic_col_sizes[col]) {
-                        intrinsic_col_sizes[col] = item_w;
-                    }
-                }
-            }
-            pre_child += skips[pre_child];
-        }
-    }
+    // §12.1 step 1: the columns.
+    const columns = try makeTracks(&g, .column, container_width);
+    try sizeTracks(&g, .column, columns, .{ .definite = container_width });
+    if (stretchesTracks(info.justify_content)) stretchAutoTracks(&g, .column, columns, container_width);
+    const column_positions = try trackPositions(&g, .column, columns, container_width, info.justify_content);
 
-    // --- Phase 2: Resolve column track sizes ---
-    var col_sizes: [MAX_TRACKS]Unit = [_]Unit{0} ** MAX_TRACKS;
-    resolveTrackSizes(&col_sizes, num_cols, &template_columns, container_width, column_gap, &intrinsic_col_sizes, true);
-
-    // --- Phase 3: Resolve row track sizes ---
-    // For rows, we need content heights. First pass: use specified sizes.
-    // min-content and auto rows will be sized after children are laid out.
-    const available_height = container_height orelse 0;
-    var row_sizes: [MAX_TRACKS]Unit = [_]Unit{0} ** MAX_TRACKS;
-    // Auto rows are stretched only after their content sized them (below).
-    resolveTrackSizes(&row_sizes, num_rows, &template_rows, available_height, row_gap, null, false);
-
-    // --- Phase 4: Place children and size rows ---
-    // Record placement info so we can reposition after row sizes are finalized.
-    // Row sizes start at 0 for auto/min-content/fr tracks and are updated as
-    // children are placed, but children placed in DOM order may reference rows
-    // whose occupants haven't been processed yet. A second positioning pass
-    // using final row sizes is required.
-    const PlacementInfo = struct {
-        child_idx: Subtree.Size, // index into subtree
-        placed_row: u8,
-        placed_col: u8,
-        span_rows: u8,
-        span_cols: u8,
-    };
-    var placements: [128]PlacementInfo = undefined;
-    var placement_count: u8 = 0;
-
-    var auto_row: u8 = 0;
-    var auto_col: u8 = 0;
-    var child_index: u8 = 0; // index into child_area_hashes
-
-    var child = index + 1;
-    while (child < end) {
-        // Out-of-flow boxes and white-space-only anonymous inline
-        // formatting contexts (inter-element white space) are not grid
-        // items (CSS Grid 1 §6.1); they take no cell and no space.
-        if (!isGridItem(layout.box_tree.ptr, subtree, child)) {
-            offsets[child] = .{ .x = 0, .y = 0 };
-            child += skips[child];
-            continue;
-        }
-
-        var placed_row: u8 = auto_row;
-        var placed_col: u8 = auto_col;
-        var span_rows: u8 = 1;
-        var span_cols: u8 = 1;
-
-        // Try named area placement. An anonymous item (a text run wrapped
-        // in an anonymous block container, §6.1) has no `grid-area` and is
-        // auto-placed; only element children consume an area hash.
-        var named_placement = false;
-        if (block_types[child] != .ifc_container) {
-            if (child_index < child_count and child_index < child_area_hashes.len) {
-                const area_hash = child_area_hashes[child_index];
-                if (area_hash != 0) {
-                    if (template_areas.findArea(area_hash)) |area| {
-                        placed_row = area.row_start;
-                        placed_col = area.col_start;
-                        span_rows = area.row_end -| area.row_start;
-                        span_cols = area.col_end -| area.col_start;
-                        named_placement = true;
-
-                        // Extend grid if named area exceeds explicit dimensions
-                        if (area.row_end > num_rows and area.row_end <= MAX_TRACKS) {
-                            for (num_rows..area.row_end) |r| {
-                                row_sizes[r] = 0;
-                            }
-                            num_rows = area.row_end;
-                        }
-                        if (area.col_end > num_cols and area.col_end <= MAX_TRACKS) {
-                            num_cols = area.col_end;
-                        }
-                    }
-                }
-            }
-            child_index +|= 1;
-        }
-
-        if (!named_placement) {
-            // Auto-placement: advance to next empty cell
-            if (auto_row >= num_rows) {
-                if (num_rows < MAX_TRACKS) {
-                    num_rows += 1;
-                    row_sizes[num_rows - 1] = 0;
-                } else {
-                    child += skips[child];
-                    continue;
-                }
-            }
-
-            placed_row = auto_row;
-            placed_col = auto_col;
-
-            // Advance auto-placement cursor
-            auto_col +|= 1;
-            if (auto_col >= num_cols) {
-                auto_col = 0;
-                auto_row +|= 1;
-            }
-        }
-
-        // Set child width from column track sizes
-        var cell_width: Unit = 0;
-        for (0..span_cols) |sc| {
-            const col_idx = placed_col + @as(u8, @intCast(sc));
-            if (col_idx < num_cols) {
-                cell_width +|= col_sizes[col_idx];
-                if (sc > 0) cell_width +|= column_gap;
-            }
-        }
-        // CSS Grid 1 §6.2: the grid area is the item's containing block;
-        // `justify-self: normal` sizes a non-replaced item like a block in
-        // flow (auto width stretches, auto margins absorb the free space).
-        // Its content is laid out again at the resolved width.
-        if (cell_width > 0) relayout.relayoutChild(layout, subtree, subtree_id, child, cell_width);
+    // The items in their columns (§10.3): the grid area is the containing block.
+    for (g.items) |*item| {
+        const area = areaExtent(&g, .column, columns, column_positions, item.column);
+        // `justify-self: normal` / `stretch` sizes a non-replaced item like a block
+        // in flow (auto width stretches, auto margins absorb the free space); its
+        // content is laid out again at the resolved width.
+        resolvePercentInlineLimits(&g, item.box, area.size);
+        relayout.relayoutChild(layout, subtree, subtree_id, item.box, area.size);
         // Any other `justify-self` (Box Alignment 3 §6.1): an auto width is the
         // fit-content size in the area, and the margin box is aligned in it.
-        const justify_shift = justifyItem(layout, subtree, subtree_id, child, cell_width, alignment.justify_items);
+        offsets[item.box].x = area.start +| justifyItem(layout, subtree, subtree_id, item.box, area.size, info.justify_items);
+        // A percentage height is `auto` until the rows are sized (the area is the
+        // containing block, §11.1; CSS 2.1 §10.5).
+        if (heightDependsOnArea(&g, item.box)) relayout.heightAsAuto(layout, subtree, subtree_id, item.box);
+    }
 
-        // Track actual child height for auto-sized rows.
-        // Only use non-spanning items (span_rows == 1) for row sizing.
-        // Spanning items' contributions are complex (CSS Grid §11.5) and
-        // would require distributing their height across spanned tracks.
-        // Skipping them is safe when non-spanning items exist in those rows.
-        // The item's outer (margin-box) height (CSS Grid 1 §11.5): its
-        // top margin is `border_pos.y`.
-        const child_border_h = box_offsets[child].border_pos.y + box_offsets[child].border_size.h + subtree.items(.margins)[child].bottom;
-        if (span_rows == 1) {
-            if (row_sizes[placed_row] == 0 or (template_rows.count > placed_row and template_rows.tracks[placed_row].kind == .auto) or (template_rows.count > placed_row and template_rows.tracks[placed_row].kind == .min_content)) {
-                // Auto or min-content row: grow to fit content
-                if (child_border_h > row_sizes[placed_row]) {
-                    row_sizes[placed_row] = child_border_h;
+    // §12.1 step 2: the rows, from the heights the items have at those widths.
+    const rows = try makeTracks(&g, .row, container_height);
+    try sizeTracks(&g, .row, rows, if (container_height) |h| .{ .definite = h } else .max_content);
+    var grid_height = tracksExtent(&g, .row, rows);
+    if (container_height) |h| {
+        stretchAutoTracks(&g, .row, rows, h);
+    } else {
+        // An `auto` height that `min-height` / `max-height` limits, or percentage
+        // rows (§7.2.1: `auto` while the height depends on them, then resolved
+        // against it): the rows are sized again for that height.
+        const used = solve.clampSize(grid_height, min_height, max_height);
+        if (used != grid_height or listHasPercentage(g.list(.row)) or listHasPercentage(g.autoList(.row))) {
+            const again = try makeTracks(&g, .row, used);
+            try sizeTracks(&g, .row, again, .{ .definite = used });
+            stretchAutoTracks(&g, .row, again, used);
+            @memcpy(rows, again);
+            // The container keeps that height (§7.2.1: the percentages resolve
+            // against the size they were `auto` for); the rows may overflow it.
+            grid_height = used;
+        }
+    }
+    const row_positions = try trackPositions(&g, .row, rows, container_height orelse grid_height, .normal);
+
+    // The items in their rows (§10.4, Box Alignment 3 §6.2).
+    for (g.items) |*item| {
+        const box = item.box;
+        const area = areaExtent(&g, .row, rows, row_positions, item.row);
+        offsets[box].y = area.start;
+        // §11.1: the grid area is the item's containing block, and its height is
+        // definite now: a percentage height resolves against it (CSS 2.1 §10.5).
+        if (subtree.items(.type)[box] == .block) resolve: {
+            const node = subtree.items(.node)[box] orelse break :resolve;
+            const heights = layout.computer.committedValue(.box_gen, .content_height, node) orelse break :resolve;
+            const before = box_offsets[box];
+            const item_flags = subtree.items(.intrinsic)[box];
+            const edges_h = before.border_size.h -| before.content_size.h;
+            const box_edges: Unit = if (item_flags.border_box) edges_h else 0;
+            // `min-height` / `max-height` (stored for the content box).
+            var limits_changed = false;
+            if (areaDependentSize(&g, node, heights.min_height, area.size)) |resolved| {
+                subtree.items(.min_block_size)[box] = @max(0, resolved -| box_edges);
+                limits_changed = true;
+            }
+            if (areaDependentSize(&g, node, heights.max_height, area.size)) |resolved| {
+                subtree.items(.max_block_size)[box] = @max(0, resolved -| box_edges);
+                limits_changed = true;
+            }
+            const min_h = subtree.items(.min_block_size)[box];
+            const max_h = subtree.items(.max_block_size)[box];
+            if (areaDependentSize(&g, node, heights.height, area.size)) |resolved| {
+                relayout.setContentHeight(subtree, box, solve.clampSize(@max(0, resolved -| box_edges), min_h, max_h));
+                // A box with a preferred aspect ratio and an automatic width that is
+                // not stretched takes its width from the height, now definite (CSS
+                // Sizing 4 §4), and is aligned in its columns again.
+                const inline_align = selfAlignment(layout, subtree, box, item_flags.justify_self.resolve(info.justify_items), .inline_axis);
+                const auto_margins = item_flags.margin_start_auto or item_flags.margin_end_auto;
+                if (item_flags.ratio.value != 0 and item_flags.width == .auto and (inline_align != .stretch or auto_margins)) {
+                    const height = box_offsets[box].content_size.h;
+                    const edges_w = before.border_size.w -| before.content_size.w;
+                    relayout.resizeItem(layout, subtree, subtree_id, box, relayout.clampBorderInlineSize(subtree, box, item_flags.ratio.inlineSize(height, edges_w, edges_h) +| edges_w));
+                    relayout.setContentHeight(subtree, box, height);
+                    const column_area = areaExtent(&g, .column, columns, column_positions, item.column);
+                    offsets[box].x = column_area.start +| alignInColumns(subtree, box, column_area.size, inline_align);
                 }
+                relayout.contentHeightBecameDefinite(layout, subtree, subtree_id, box);
+            } else if (limits_changed) {
+                // (A limit does not make an `auto` height definite.)
+                const clamped = solve.clampSize(before.content_size.h, min_h, max_h);
+                if (clamped != before.content_size.h) relayout.setContentHeight(subtree, box, clamped);
             }
         }
-
-        // Record placement for repositioning pass
-        if (placement_count < 128) {
-            placements[placement_count] = .{
-                .child_idx = child,
-                .placed_row = placed_row,
-                .placed_col = placed_col,
-                .span_rows = span_rows,
-                .span_cols = span_cols,
-            };
-            placement_count += 1;
+        const bo = box_offsets[box];
+        const align_value = subtree.items(.align_self)[box].resolve(info.align_items);
+        var self_align = selfAlignment(layout, subtree, box, align_value, .block);
+        // A box with a preferred aspect ratio is stretched in one axis: when the
+        // inline axis is not (`justify-self` other than `normal` / `stretch`, or an
+        // auto margin), `align-self: normal` stretches it as `stretch` does and its
+        // automatic width follows from that height (CSS Sizing 4 §4; measured
+        // against Chromium, WPT grid-item-aspect-ratio-justify-self-001).
+        const ratio_from_height = subtree.items(.type)[box] == .block and blk: {
+            const f = subtree.items(.intrinsic)[box];
+            if (f.ratio.value == 0 or f.width != .auto or !f.height_auto) break :blk false;
+            break :blk f.margin_start_auto or f.margin_end_auto or
+                selfAlignment(layout, subtree, box, f.justify_self.resolve(info.justify_items), .inline_axis) != .stretch;
+        };
+        if (ratio_from_height and align_value == .normal) self_align = .stretch;
+        const free = area.size -| bo.border_pos.y -| bo.border_size.h -| subtree.items(.margins)[box].bottom;
+        if (subtree.items(.type)[box] == .block) {
+            // §10.2: an auto margin takes the positive free space, and the item is
+            // not stretched (Box Alignment 3 §6.1 "stretch").
+            const flags = subtree.items(.intrinsic)[box];
+            if (flags.margin_top_auto or flags.margin_bottom_auto) {
+                const positive = @max(0, free);
+                if (flags.margin_top_auto) offsets[box].y +|= if (flags.margin_bottom_auto) @divFloor(positive, 2) else positive;
+                continue;
+            }
         }
-
-        // Set X position (column positions don't change)
-        var x: Unit = 0;
-        for (0..placed_col) |c| {
-            x +|= col_sizes[c];
-            x +|= column_gap;
-        }
-        offsets[child].x = x +| justify_shift;
-
-        child += skips[child];
-    }
-
-    // CSS Grid 1 §12.8 "Stretch auto Tracks" (`align-content: normal`, the
-    // only value — it is not parsed — behaves as stretch): with a definite
-    // container height, divide the positive free space left after content
-    // sizing equally among the rows with an auto max sizing function.
-    if (container_height != null) stretchAutoRows(&row_sizes, num_rows, &template_rows, available_height, row_gap);
-
-    // --- Phase 5: Reposition children using finalized row sizes ---
-    // Row sizes are now correct (auto-sized from content). Recompute Y positions.
-    for (placements[0..placement_count]) |p| {
-        var y: Unit = 0;
-        for (0..p.placed_row) |r| {
-            y +|= row_sizes[r];
-            y +|= row_gap;
-        }
-        offsets[p.child_idx].y = y;
-    }
-
-    // --- Phase 5b: Stretch items to their grid area (CSS Grid 1 §6.2, Box
-    // Alignment 3 §6.1: `normal` behaves as `stretch` for non-replaced
-    // items with an auto height; the area height minus the item's margins).
-    // A spanning item keeps a taller content height: row sizing does not
-    // distribute spanning contributions yet (§11.5).
-    // Any other `align-self` (§6.2) aligns the item's margin box in its area.
-    for (placements[0..placement_count]) |p| {
-        const item = p.child_idx;
-        var area_h: Unit = 0;
-        const first_row: usize = p.placed_row;
-        for (first_row..@min(@as(usize, num_rows), first_row + p.span_rows)) |r| {
-            area_h +|= row_sizes[r];
-            if (r > first_row) area_h +|= row_gap;
-        }
-        const bo = box_offsets[item];
-        const self_align = selfAlignment(layout, subtree, item, subtree.items(.align_self)[item].resolve(alignment.align_items), .block);
         if (self_align != .stretch) {
-            const flags = subtree.items(.intrinsic)[item];
-            if (flags.margin_top_auto or flags.margin_bottom_auto) continue;
-            const free = area_h -| bo.border_pos.y -| bo.border_size.h -| subtree.items(.margins)[item].bottom;
-            offsets[item].y +|= switch (self_align) {
+            offsets[box].y +|= switch (self_align) {
                 .stretch, .start => 0,
                 .center => @divFloor(free, 2),
                 .end => free,
             };
             continue;
         }
-        if (subtree.items(.type)[item] != .block or !subtree.items(.intrinsic)[item].height_auto) continue;
-        const target = area_h - bo.border_pos.y - subtree.items(.margins)[item].bottom - (bo.border_size.h - bo.content_size.h);
-        if (p.span_rows == 1 or target > bo.content_size.h) relayout.setContentHeight(subtree, item, solve.clampSize(@max(0, target), subtree.items(.min_block_size)[item], subtree.items(.max_block_size)[item]));
+        // `normal` behaves as `stretch` for a non-replaced item with an auto height:
+        // the area's height minus the item's margins.
+        if (subtree.items(.type)[box] != .block or !subtree.items(.intrinsic)[box].height_auto) continue;
+        const target = area.size -| bo.border_pos.y -| subtree.items(.margins)[box].bottom -| (bo.border_size.h -| bo.content_size.h);
+        relayout.setContentHeight(subtree, box, solve.clampSize(@max(0, target), subtree.items(.min_block_size)[box], subtree.items(.max_block_size)[box]));
+        // The stretched height is definite (§6.2): percentage heights in the item
+        // resolve against it, and an item that is a flex or grid container lays its
+        // own items out in it.
+        relayout.contentHeightBecameDefinite(layout, subtree, subtree_id, box);
+        if (ratio_from_height) {
+            const f = subtree.items(.intrinsic)[box];
+            const height = box_offsets[box].content_size.h;
+            const edges_w = bo.border_size.w -| bo.content_size.w;
+            relayout.resizeItem(layout, subtree, subtree_id, box, relayout.clampBorderInlineSize(subtree, box, f.ratio.inlineSize(height, edges_w, bo.border_size.h -| bo.content_size.h) +| edges_w));
+            relayout.setContentHeight(subtree, box, height);
+            const column_area = areaExtent(&g, .column, columns, column_positions, item.column);
+            offsets[box].x = column_area.start +| alignInColumns(subtree, box, column_area.size, selfAlignment(layout, subtree, box, f.justify_self.resolve(info.justify_items), .inline_axis));
+            continue;
+        }
         // A box with a preferred aspect ratio that `align-self: stretch` stretches
         // (not `normal`) and whose width is automatic with `justify-self: normal`
         // takes its width from the stretched height (CSS Sizing 4 §4.2: the height
         // is definite, the inline axis ratio-dependent), as Chromium does.
-        const item_flags = subtree.items(.intrinsic)[item];
+        const item_flags = subtree.items(.intrinsic)[box];
         if (item_flags.ratio.value != 0 and item_flags.width == .auto and
-            subtree.items(.align_self)[item].resolve(alignment.align_items) == .stretch and
-            item_flags.justify_self.resolve(alignment.justify_items) == .normal)
+            subtree.items(.align_self)[box].resolve(info.align_items) == .stretch and
+            item_flags.justify_self.resolve(info.justify_items) == .normal)
         {
-            const edges_w = bo.border_size.w - bo.content_size.w;
-            const edges_h = bo.border_size.h - bo.content_size.h;
-            relayout.resizeItem(layout, subtree, subtree_id, item, item_flags.ratio.inlineSize(@max(0, target), edges_w, edges_h) +| edges_w);
+            const edges_w = bo.border_size.w -| bo.content_size.w;
+            const edges_h = bo.border_size.h -| bo.content_size.h;
+            relayout.resizeItem(layout, subtree, subtree_id, box, item_flags.ratio.inlineSize(@max(0, target), edges_w, edges_h) +| edges_w);
         }
     }
 
-    // --- Phase 6: Compute total grid height ---
-    var total_height: Unit = 0;
-    for (0..num_rows) |r| {
-        total_height +|= row_sizes[r];
-        if (r > 0) total_height +|= row_gap;
+    // The used tracks: the resolved value of `grid-template-columns` / `-rows`.
+    if (subtree.items(.node)[index]) |node| {
+        const box_tree = layout.box_tree.ptr;
+        const entry = try box_tree.grid_tracks.getOrPut(box_tree.allocator, node);
+        if (entry.found_existing) entry.value_ptr.deinit(box_tree.allocator) else entry.value_ptr.* = .{};
+        entry.value_ptr.columns = try usedSizes(box_tree.allocator, columns);
+        entry.value_ptr.rows = try usedSizes(box_tree.allocator, rows);
+        entry.value_ptr.columns_before = @intCast(g.columns_before);
+        entry.value_ptr.rows_before = @intCast(g.rows_before);
+        entry.value_ptr.explicit_columns = @intCast(g.explicit_columns);
+        entry.value_ptr.explicit_rows = @intCast(g.explicit_rows);
+        entry.value_ptr.column_repetitions = @intCast(g.column_repetitions);
+        entry.value_ptr.row_repetitions = @intCast(g.row_repetitions);
     }
 
-    // DIAGNOSTIC: dump grid container track sizes and item widths.
-    // Enable with ZSS_DUMP_GRID=1
-    return total_height;
+    return grid_height;
 }
+
+fn usedSizes(allocator: Allocator, tracks: []const Track) ![]Unit {
+    const sizes = try allocator.alloc(Unit, tracks.len);
+    for (sizes, tracks) |*size, track| size.* = track.base;
+    return sizes;
+}
+
+/// The min-content and max-content inline sizes of the content box of grid container
+/// `index` (§5.2): its columns sized under each constraint.
+pub fn intrinsicInlineSizes(
+    layout: *Layout,
+    subtree: Subtree.View,
+    subtree_id: Subtree.Id,
+    index: Subtree.Size,
+    skip: Subtree.Size,
+    info: *const GridContainerInfo,
+) intrinsic.Sizes {
+    var arena_state = std.heap.ArenaAllocator.init(layout.allocator);
+    defer arena_state.deinit();
+    var g: Grid = .{ .layout = layout, .arena = arena_state.allocator(), .subtree = subtree, .subtree_id = subtree_id, .index = index, .info = info };
+    return intrinsicInner(&g, skip) catch .{ .min = 0, .max = 0 };
+}
+
+fn intrinsicInner(g: *Grid, skip: Subtree.Size) !intrinsic.Sizes {
+    try collectItems(g, skip);
+    neutralizePercentInlineLimits(g);
+    // §7.2.3.2: the width is indefinite here; a definite `max-width` or `min-width`
+    // gives the number of repetitions.
+    const max_width = g.subtree.items(.max_inline_size)[g.index];
+    g.column_repetitions = autoRepetitions(g, .column, null, if (max_width == infinity) null else max_width, g.subtree.items(.min_inline_size)[g.index]);
+    try placeItems(g);
+    var result: [2]Unit = undefined;
+    for ([_]Space{ .min_content, .max_content }, &result) |space, *size| {
+        const columns = try makeTracks(g, .column, null);
+        try sizeTracks(g, .column, columns, space);
+        size.* = tracksExtent(g, .column, columns);
+    }
+    return .{ .min = result[0], .max = result[1] };
+}
+
+// ---------------------------------------------------------------------------
+// Items
+// ---------------------------------------------------------------------------
+
+/// Whether in-flow child `child` of a grid container is a grid item (§6.1): element
+/// children are; a contiguous run of child text is wrapped in an anonymous block
+/// container item — the anonymous inline formatting context generated for it —
+/// unless it holds only white space, in which case it is not rendered. Out-of-flow
+/// children are not items.
+fn isGridItem(box_tree: *BoxTree, subtree: Subtree.View, child: Subtree.Size) bool {
+    if (subtree.items(.out_of_flow)[child]) return false;
+    return switch (subtree.items(.type)[child]) {
+        .ifc_container => |ifc_id| box_tree.getIfc(ifc_id).has_visible_content,
+        else => true,
+    };
+}
+
+fn collectItems(g: *Grid, skip: Subtree.Size) !void {
+    var items: std.ArrayListUnmanaged(Item) = .empty;
+    const skips = g.subtree.items(.skip);
+    var child = g.index + 1;
+    while (child < g.index + skip) : (child += skips[child]) {
+        if (!isGridItem(g.layout.box_tree.ptr, g.subtree, child)) continue;
+        try items.append(g.arena, .{ .box = child });
+    }
+    g.items = items.items;
+}
+
+// ---------------------------------------------------------------------------
+// The explicit grid (§7)
+// ---------------------------------------------------------------------------
+
+fn listHasPercentage(list: ?*const types.GridTrackList) bool {
+    const l = list orelse return false;
+    for ([_][]const types.GridTrackSize{ l.leading, l.repeated, l.trailing }) |section| {
+        for (section) |track| {
+            if (breadthHasPercentage(track.min) or breadthHasPercentage(track.max)) return true;
+            if (track.fit_content) |limit| if (limit == .percentage or limit == .calc) return true;
+        }
+    }
+    return false;
+}
+
+fn breadthHasPercentage(breadth: types.GridBreadth) bool {
+    return switch (breadth) {
+        .size => |size| size == .percentage or size == .calc,
+        else => false,
+    };
+}
+
+/// A <length-percentage> of a track in layout units; null when it is a percentage
+/// of an indefinite size.
+fn resolveSize(g: *const Grid, size: types.LengthPercentage, base: ?Unit) ?Unit {
+    return switch (size.resolveEm(g.info.font_size_px, g.info.root_font_size_px)) {
+        .px => |px| solve.positiveLength(.px, px),
+        .em, .rem => unreachable,
+        .percentage => |percentage| if (base) |b| solve.positivePercentage(percentage, b) else null,
+        .calc => |calc| if (base == null and solve.calcHasPercentage(g.env(), calc)) null else solve.positiveCalc(g.env(), calc, base),
+    };
+}
+
+/// A track sizing function with its lengths resolved against `base`, the size of the
+/// container's content box in the axis (null: indefinite, a percentage is `auto`,
+/// §7.2.1).
+fn resolveBreadth(g: *const Grid, breadth: types.GridBreadth, base: ?Unit) Breadth {
+    return switch (breadth) {
+        .auto => .auto,
+        .min_content => .min_content,
+        .max_content => .max_content,
+        .fr => |factor| .{ .fr = factor },
+        .size => |size| if (resolveSize(g, size, base)) |units| .{ .fixed = units } else .auto,
+    };
+}
+
+fn resolveTrack(g: *const Grid, size: types.GridTrackSize, base: ?Unit) Track {
+    var track: Track = .{ .min = resolveBreadth(g, size.min, base), .max = resolveBreadth(g, size.max, base) };
+    if (size.fit_content) |limit| track.fit_content = resolveSize(g, limit, base);
+    // §7.2.1: a max below the min is ignored.
+    if (track.min == .fixed and track.max == .fixed and track.max.fixed < track.min.fixed) track.max = track.min;
+    // A percentage that is `auto` as the min of a flexible track stays a min; as the
+    // max beside a flexible min it cannot be (a <flex> is never a min).
+    return track;
+}
+
+/// The number of repetitions of the auto-repeat of `axis` (§7.2.3.2): with a definite
+/// size (or max size) the most that do not overflow the content box, else with a
+/// definite min size the fewest that fill it, else one. A track counts with its max
+/// track sizing function if that is definite, else with its min.
+fn autoRepetitions(g: *const Grid, axis: Axis, size: ?Unit, max_size: ?Unit, min_size: Unit) usize {
+    const l = g.list(axis) orelse return 1;
+    if (l.auto_repeat == .none) return 1;
+    const available = size orelse max_size;
+    const base = size;
+    var fixed: Unit = 0;
+    for (l.leading) |track| fixed +|= definiteTrackSize(g, track, base);
+    for (l.trailing) |track| fixed +|= definiteTrackSize(g, track, base);
+    var repeated: Unit = 0;
+    for (l.repeated) |track| repeated +|= definiteTrackSize(g, track, base);
+    const gutter = g.gap(axis);
+    const others: Unit = @intCast(l.leading.len + l.trailing.len);
+    const per: Unit = @intCast(l.repeated.len);
+    // total(n) = fixed + n * repeated + gutter * (others + n * per - 1)
+    const step = @max(1, repeated +| gutter *| per);
+    const constant = fixed +| gutter *| (others - 1);
+    const max_repetitions = @max(1, (types.grid_max_tracks -| (l.leading.len + l.trailing.len)) / @max(1, l.repeated.len));
+    var count: usize = 1;
+    if (available) |a| {
+        const room = a -| constant;
+        if (room > 0) count = @intCast(@max(1, @divFloor(room, step)));
+    } else if (min_size > 0) {
+        const need = min_size -| constant;
+        if (need > 0) count = @intCast(@max(1, @divFloor(need +| (step - 1), step)));
+    }
+    return @min(count, max_repetitions);
+}
+
+fn definiteTrackSize(g: *const Grid, size: types.GridTrackSize, base: ?Unit) Unit {
+    const track = resolveTrack(g, size, base);
+    if (track.max == .fixed) {
+        return if (track.min == .fixed) @max(track.max.fixed, track.min.fixed) else track.max.fixed;
+    }
+    if (track.min == .fixed) return track.min.fixed;
+    return 0;
+}
+
+/// The lines of `axis` that have the name `text`, as zero-based line indexes of the
+/// explicit grid in ascending order (§8.3): the lines named so in the track list,
+/// and for `<area>-start` / `<area>-end` the edges of that named area (§7.3.2).
+fn namedLines(g: *const Grid, axis: Axis, text: []const u8, out: *std.ArrayListUnmanaged(i32)) !void {
+    out.clearRetainingCapacity();
+    if (text.len == 0) return;
+    if (g.list(axis)) |l| {
+        if (g.env().findGridIdent(text)) |id| {
+            const reps = g.repetitions(axis);
+            for (l.names) |name| {
+                if (name.name != id) continue;
+                switch (name.section) {
+                    .leading => try out.append(g.arena, name.line),
+                    .repeated => for (0..reps) |r| try out.append(g.arena, @intCast(l.leading.len + r * l.repeated.len + name.line)),
+                    .trailing => try out.append(g.arena, @intCast(l.leading.len + reps * l.repeated.len + name.line)),
+                }
+            }
+        }
+    }
+    if (g.info.areas) |areas| {
+        const Edge = enum { start, end };
+        for ([_]struct { []const u8, Edge }{ .{ "-start", .start }, .{ "-end", .end } }) |suffix| {
+            if (!std.mem.endsWith(u8, text, suffix[0])) continue;
+            const area_name = g.env().findGridIdent(text[0 .. text.len - suffix[0].len]) orelse continue;
+            const area = areas.find(area_name) orelse continue;
+            try out.append(g.arena, switch (axis) {
+                .column => if (suffix[1] == .start) area.column_start else area.column_end,
+                .row => if (suffix[1] == .start) area.row_start else area.row_end,
+            });
+        }
+    }
+    std.mem.sort(i32, out.items, {}, std.sort.asc(i32));
+    // A line named twice is one line.
+    var kept: usize = 0;
+    for (out.items) |line| {
+        if (kept != 0 and out.items[kept - 1] == line) continue;
+        out.items[kept] = line;
+        kept += 1;
+    }
+    out.shrinkRetainingCapacity(kept);
+}
+
+/// The line a `<grid-line>` that is no span names, as a zero-based line index of the
+/// explicit grid (negative: an implicit line before it), §8.3.
+fn resolveLine(g: *const Grid, axis: Axis, line: types.GridLine, edge: enum { start, end }, scratch: *std.ArrayListUnmanaged(i32)) !i32 {
+    const count: i32 = @intCast(g.explicitCount(axis));
+    const text = g.env().gridIdentText(line.name);
+    var number: i32 = line.number;
+    if (number == 0) {
+        // <custom-ident>: the edge of the named area (the first line named
+        // `<ident>-start` / `-end`), else as `1 <ident>`.
+        const suffixed = try std.fmt.allocPrint(g.arena, "{s}{s}", .{ text, if (edge == .start) "-start" else "-end" });
+        try namedLines(g, axis, suffixed, scratch);
+        if (scratch.items.len != 0) return scratch.items[0];
+        number = 1;
+    }
+    if (line.name == 0) return if (number > 0) number - 1 else count + 1 + number;
+    // The Nth line with the name; when there are fewer, the implicit lines on that
+    // side all have it.
+    try namedLines(g, axis, text, scratch);
+    const named: i32 = @intCast(scratch.items.len);
+    if (number > 0) {
+        if (number <= named) return scratch.items[@intCast(number - 1)];
+        return count + (number - named);
+    }
+    const from_end = -number;
+    if (from_end <= named) return scratch.items[@intCast(named - from_end)];
+    return -(from_end - named);
+}
+
+/// The line a span reaches from the definite line `from` (§8.3): `forward` for an end
+/// line, backward for a start line.
+fn resolveSpan(g: *const Grid, axis: Axis, span: types.GridLine, from: i32, forward: bool, scratch: *std.ArrayListUnmanaged(i32)) !i32 {
+    const n: i32 = @max(1, span.number);
+    if (span.name == 0) return if (forward) from + n else from - n;
+    const count: i32 = @intCast(g.explicitCount(axis));
+    try namedLines(g, axis, g.env().gridIdentText(span.name), scratch);
+    var left = n;
+    if (forward) {
+        for (scratch.items) |line| {
+            if (line <= from) continue;
+            left -= 1;
+            if (left == 0) return line;
+        }
+        return @max(count, from) + left;
+    }
+    var i = scratch.items.len;
+    while (i > 0) {
+        i -= 1;
+        const line = scratch.items[i];
+        if (line >= from) continue;
+        left -= 1;
+        if (left == 0) return line;
+    }
+    return @min(0, from) - left;
+}
+
+/// An item's place in one axis from its two <grid-line>s (§8.3, with the conflict
+/// handling of §8.3.1).
+fn resolveAxis(g: *const Grid, axis: Axis, start: types.GridLine, end: types.GridLine, scratch: *std.ArrayListUnmanaged(i32)) !AxisPlacement {
+    const s: ?i32 = if (start.kind == .line) try resolveLine(g, axis, start, .start, scratch) else null;
+    const e: ?i32 = if (end.kind == .line) try resolveLine(g, axis, end, .end, scratch) else null;
+    if (s != null and e != null) {
+        // Lines the wrong way round are swapped; equal lines keep the start.
+        const first = @min(s.?, e.?);
+        const last = @max(s.?, e.?);
+        return .{ .start = first, .span = @intCast(@max(1, last - first)) };
+    }
+    if (s) |first| {
+        const last = if (end.kind == .span) try resolveSpan(g, axis, end, first, true, scratch) else first + 1;
+        return .{ .start = first, .span = @intCast(@max(1, last - first)) };
+    }
+    if (e) |last| {
+        const first = if (start.kind == .span) try resolveSpan(g, axis, start, last, false, scratch) else last - 1;
+        return .{ .start = first, .span = @intCast(@max(1, last - first)) };
+    }
+    // Automatic position: a span of the start line, else of the end line; a span
+    // to a named line is a span of 1.
+    const span = if (start.kind == .span) start else if (end.kind == .span) end else return .{};
+    return .{ .span = if (span.name != 0) 1 else @intCast(@max(1, span.number)) };
+}
+
+// ---------------------------------------------------------------------------
+// Placement (§8.5)
+// ---------------------------------------------------------------------------
+
+/// The occupied cells of the implicit grid, by major track (the axis the auto flow
+/// adds tracks to) and minor track.
+const Occupancy = struct {
+    allocator: Allocator,
+    majors: std.ArrayListUnmanaged(std.DynamicBitSetUnmanaged) = .empty,
+
+    fn isFree(o: *const Occupancy, major: usize, major_span: usize, minor: usize, minor_span: usize) bool {
+        var m = major;
+        while (m < major + major_span and m < o.majors.items.len) : (m += 1) {
+            const bits = &o.majors.items[m];
+            var i = minor;
+            while (i < minor + minor_span and i < bits.bit_length) : (i += 1) {
+                if (bits.isSet(i)) return false;
+            }
+        }
+        return true;
+    }
+
+    fn occupy(o: *Occupancy, major: usize, major_span: usize, minor: usize, minor_span: usize) !void {
+        while (o.majors.items.len < major + major_span) try o.majors.append(o.allocator, .{});
+        for (o.majors.items[major .. major + major_span]) |*bits| {
+            if (bits.bit_length < minor + minor_span) try bits.resize(o.allocator, minor + minor_span, false);
+            bits.setRangeValue(.{ .start = minor, .end = minor + minor_span }, true);
+        }
+    }
+};
+
+fn placeItems(g: *Grid) !void {
+    // The explicit grid: the tracks of the track lists and of the named areas.
+    const areas: types.GridAreas = if (g.info.areas) |a| a.* else .{};
+    g.explicit_columns = @max(if (g.list(.column)) |l| l.trackCount(g.column_repetitions) else 0, areas.columns);
+    g.explicit_rows = @max(if (g.list(.row)) |l| l.trackCount(g.row_repetitions) else 0, areas.rows);
+
+    var scratch: std.ArrayListUnmanaged(i32) = .empty;
+    for (g.items) |*item| {
+        const placement: BoxGen.GridItemPlacement = if (g.subtree.items(.type)[item.box] == .ifc_container)
+            .{}
+        else
+            g.layout.box_gen.grid_items.get(.{ .subtree_id = g.subtree_id, .block_idx = item.box }) orelse .{};
+        item.column = try resolveAxis(g, .column, placement.column_start, placement.column_end, &scratch);
+        item.row = try resolveAxis(g, .row, placement.row_start, placement.row_end, &scratch);
+        item.placed = false;
+    }
+
+    // Implicit tracks before the explicit grid come only from definite positions:
+    // every index becomes one of the implicit grid.
+    var first_column: i32 = 0;
+    var first_row: i32 = 0;
+    for (g.items) |item| {
+        if (item.column.start) |start| first_column = @min(first_column, start);
+        if (item.row.start) |start| first_row = @min(first_row, start);
+    }
+    g.columns_before = @intCast(-first_column);
+    g.rows_before = @intCast(-first_row);
+    for (g.items) |*item| {
+        if (item.column.start) |*start| start.* -= first_column;
+        if (item.row.start) |*start| start.* -= first_row;
+    }
+
+    const major: Axis = if (g.info.auto_flow.column) .column else .row;
+    const minor: Axis = if (g.info.auto_flow.column) .row else .column;
+    const dense = g.info.auto_flow.dense;
+    var occupancy: Occupancy = .{ .allocator = g.arena };
+
+    // 1. The items with a definite position in both axes.
+    for (g.items) |*item| {
+        const a = item.place(major);
+        const b = item.place(minor);
+        if (a.start == null or b.start == null) continue;
+        try occupancy.occupy(@intCast(a.start.?), a.span, @intCast(b.start.?), b.span);
+        item.placed = true;
+    }
+
+    // 2. The items locked to a major track: the first free minor position in it,
+    //    past the items this step placed in that track before (not with `dense`).
+    var cursors: std.AutoHashMapUnmanaged(i32, usize) = .empty;
+    for (g.items) |*item| {
+        const a = item.place(major);
+        const b = item.place(minor);
+        if (item.placed or a.start == null) continue;
+        var position: usize = if (dense) 0 else cursors.get(a.start.?) orelse 0;
+        while (!occupancy.isFree(@intCast(a.start.?), a.span, position, b.span)) position += 1;
+        b.start = @intCast(position);
+        try occupancy.occupy(@intCast(a.start.?), a.span, position, b.span);
+        try cursors.put(g.arena, a.start.?, position + b.span);
+        item.placed = true;
+    }
+
+    // 3. The minor tracks of the implicit grid: the explicit ones, those the items
+    //    with a definite minor position need, and the widest span among the others.
+    var minor_count: usize = g.explicitCount(minor) + g.before(minor);
+    for (g.items) |*item| {
+        const b = item.place(minor);
+        minor_count = @max(minor_count, if (b.start) |start| @as(usize, @intCast(start)) + b.span else b.span);
+    }
+
+    // 4. The remaining items, at the auto-placement cursor.
+    var cursor_major: usize = 0;
+    var cursor_minor: usize = 0;
+    for (g.items) |*item| {
+        if (item.placed) continue;
+        const a = item.place(major);
+        const b = item.place(minor);
+        if (b.start) |start| {
+            const position: usize = @intCast(start);
+            if (dense) {
+                cursor_major = 0;
+            } else if (position < cursor_minor) cursor_major += 1;
+            cursor_minor = position;
+            while (!occupancy.isFree(cursor_major, a.span, cursor_minor, b.span)) cursor_major += 1;
+        } else {
+            if (dense) {
+                cursor_major = 0;
+                cursor_minor = 0;
+            }
+            search: while (true) {
+                while (cursor_minor + b.span <= minor_count) : (cursor_minor += 1) {
+                    if (occupancy.isFree(cursor_major, a.span, cursor_minor, b.span)) break :search;
+                }
+                cursor_major += 1;
+                cursor_minor = 0;
+            }
+            b.start = @intCast(cursor_minor);
+        }
+        a.start = @intCast(cursor_major);
+        try occupancy.occupy(cursor_major, a.span, cursor_minor, b.span);
+        item.placed = true;
+    }
+
+    var major_count: usize = g.explicitCount(major) + g.before(major);
+    for (g.items) |*item| major_count = @max(major_count, @as(usize, @intCast(item.place(major).end())));
+    switch (major) {
+        .row => {
+            g.row_count = major_count;
+            g.column_count = minor_count;
+        },
+        .column => {
+            g.column_count = major_count;
+            g.row_count = minor_count;
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tracks
+// ---------------------------------------------------------------------------
+
+/// The tracks of `axis` with their sizing functions (§7.2, §7.6): explicit tracks
+/// from the track list, the others from `grid-auto-rows` / `-columns` (its pattern
+/// repeats, and ends at the track before the explicit grid). `base` is the size of
+/// the container's content box in the axis, for percentages.
+fn makeTracks(g: *Grid, axis: Axis, base: ?Unit) ![]Track {
+    const count = switch (axis) {
+        .column => g.column_count,
+        .row => g.row_count,
+    };
+    const tracks = try g.arena.alloc(Track, count);
+    const l = g.list(axis);
+    const reps = g.repetitions(axis);
+    const listed: usize = if (l) |list| list.trackCount(reps) else 0;
+    const pattern: []const types.GridTrackSize = if (g.autoList(axis)) |auto| auto.leading else &.{types.GridTrackSize.auto};
+    const first: usize = g.before(axis);
+    for (tracks, 0..) |*track, i| {
+        if (i >= first and i - first < listed) {
+            track.* = resolveTrack(g, l.?.track(i - first, reps), base);
+        } else if (i < first) {
+            const from_end = first - i;
+            track.* = resolveTrack(g, pattern[(pattern.len - (from_end % pattern.len)) % pattern.len], base);
+        } else {
+            track.* = resolveTrack(g, pattern[(i - first - listed) % pattern.len], base);
+        }
+    }
+    // §7.2.3.2: an empty track of `repeat(auto-fit, …)` collapses.
+    if (l) |list| if (list.auto_repeat == .auto_fit) {
+        for (tracks, 0..) |*track, i| {
+            if (i < first or !list.isAutoRepeated(i - first, reps)) continue;
+            const occupied = for (g.items) |*item| {
+                const place = item.place(axis);
+                if (place.start.? <= i and i < place.end()) break true;
+            } else false;
+            if (!occupied) track.* = .{ .min = .{ .fixed = 0 }, .max = .{ .fixed = 0 }, .collapsed = true };
+        }
+    };
+    return tracks;
+}
+
+/// The gutter before track `i`: none before the first track that is not collapsed
+/// and none before a collapsed one (§7.2.3.2: its gutters collapse).
+fn gutterBefore(g: *const Grid, axis: Axis, tracks: []const Track, i: usize) Unit {
+    if (tracks[i].collapsed) return 0;
+    for (tracks[0..i]) |track| {
+        if (!track.collapsed) return g.gap(axis);
+    }
+    return 0;
+}
+
+/// The gutters inside the span `start .. end`.
+fn guttersIn(g: *const Grid, axis: Axis, tracks: []const Track, start: usize, end: usize) Unit {
+    var visible: Unit = 0;
+    for (tracks[start..end]) |track| {
+        if (!track.collapsed) visible += 1;
+    }
+    return if (visible > 1) g.gap(axis) *| (visible - 1) else 0;
+}
+
+/// The size of the grid in `axis`: the tracks and the gutters between them.
+fn tracksExtent(g: *const Grid, axis: Axis, tracks: []const Track) Unit {
+    var total: Unit = guttersIn(g, axis, tracks, 0, tracks.len);
+    for (tracks) |track| total +|= track.base;
+    return total;
+}
+
+fn stretchesTracks(content: types.JustifyContent) bool {
+    return content == .normal or content == .stretch;
+}
+
+/// The start edge of every track in the container's content box, with the tracks
+/// distributed along the axis by `content` (Box Alignment 3 §5.1, CSS Grid 2 §10.5).
+fn trackPositions(g: *const Grid, axis: Axis, tracks: []const Track, container: Unit, content: types.JustifyContent) ![]Unit {
+    const positions = try g.arena.alloc(Unit, tracks.len);
+    var visible: Unit = 0;
+    for (tracks) |track| {
+        if (!track.collapsed) visible += 1;
+    }
+    const free = container -| tracksExtent(g, axis, tracks);
+    var start: Unit = 0;
+    var between: Unit = 0;
+    if (visible > 0) switch (content) {
+        .normal, .stretch, .start, .flex_start => {},
+        // Overflowing tracks do not move before the start edge with a distribution
+        // (its fallback is `start`), they do with `center` and `end`.
+        .end, .flex_end => start = free,
+        .center => start = @divFloor(free, 2),
+        .space_between => if (free > 0 and visible > 1) {
+            between = @divFloor(free, visible - 1);
+        },
+        .space_around => if (free > 0) {
+            between = @divFloor(free, visible);
+            start = @divFloor(between, 2);
+        },
+        .space_evenly => if (free > 0) {
+            between = @divFloor(free, visible + 1);
+            start = between;
+        },
+    };
+    var position = start;
+    var seen = false;
+    for (tracks, positions) |track, *out| {
+        if (!track.collapsed) {
+            if (seen) position +|= g.gap(axis) +| between;
+            seen = true;
+        }
+        out.* = position;
+        position +|= track.base;
+    }
+    return positions;
+}
+
+/// The start and size of the grid area `place` in `axis`.
+fn areaExtent(g: *const Grid, axis: Axis, tracks: []const Track, positions: []const Unit, place: AxisPlacement) struct { start: Unit, size: Unit } {
+    _ = g;
+    _ = axis;
+    const first: usize = @intCast(place.start.?);
+    const last: usize = @min(tracks.len, first + place.span) - 1;
+    const start = positions[first];
+    return .{ .start = start, .size = @max(0, positions[last] +| tracks[last].base -| start) };
+}
+
+// ---------------------------------------------------------------------------
+// Item contributions (§12.5 "min-content contribution", "minimum contribution")
+// ---------------------------------------------------------------------------
+
+/// What grid item `item` asks of the tracks it spans in `axis`: the outer
+/// min-content and max-content sizes, and the minimum contribution — the outer size
+/// its minimum size gives, where `min-width` / `min-height: auto` is the automatic
+/// minimum of §6.6.
+fn contribution(g: *const Grid, item: *const Item, axis: Axis, tracks: []const Track) Contribution {
+    const subtree = g.subtree;
+    const box = item.box;
+    const bo = subtree.items(.box_offsets)[box];
+    const place = switch (axis) {
+        .column => item.column,
+        .row => item.row,
+    };
+    const first: usize = @intCast(place.start.?);
+    const spanned = tracks[first..@min(tracks.len, first + place.span)];
+
+    // §6.6: the automatic minimum size is content-based only for an item that is no
+    // scroll container, spans a track with an `auto` min track sizing function and,
+    // if it spans several tracks, no flexible one.
+    var spans_auto_min = false;
+    var spans_flexible = false;
+    var fixed_max: ?Unit = 0;
+    for (spanned) |track| {
+        if (track.min == .auto) spans_auto_min = true;
+        if (track.isFlexible()) spans_flexible = true;
+        if (fixed_max) |*sum| switch (track.max) {
+            .fixed => |size| sum.* +|= size,
+            else => fixed_max = null,
+        };
+    }
+    const content_based = spans_auto_min and !(spanned.len > 1 and spans_flexible);
+
+    switch (axis) {
+        .column => switch (subtree.items(.type)[box]) {
+            .block => {
+                const flags = subtree.items(.intrinsic)[box];
+                const margins = subtree.items(.specified_margins)[box];
+                const margin_sum: Unit = margins[0] +| margins[1];
+                const edges = bo.border_size.w -| bo.content_size.w;
+                var sizes = intrinsic.blockBorderBoxSizes(g.layout, subtree, g.subtree_id, box);
+                if (flags.width != .fixed) {
+                    sizes.min = relayout.clampBorderInlineSize(subtree, box, sizes.min);
+                    sizes.max = relayout.clampBorderInlineSize(subtree, box, sizes.max);
+                }
+                var result: Contribution = .{ .min_content = sizes.min +| margin_sum, .max_content = sizes.max +| margin_sum };
+                result.minimum = if (flags.width == .fixed)
+                    // A definite preferred size: the min-content contribution.
+                    result.min_content
+                else if (!flags.min_width_auto)
+                    subtree.items(.min_inline_size)[box] +| edges +| margin_sum
+                else if (!content_based or subtree.items(.overflow)[box].scrollContainer())
+                    edges +| margin_sum
+                else blk: {
+                    // The content size suggestion, clamped by `max-width` and, where
+                    // every spanned track has a fixed max, by what fits the area.
+                    var content = relayout.clampBorderInlineSize(subtree, box, intrinsic.contentBorderBoxSizes(g.layout, subtree, g.subtree_id, box).min);
+                    if (fixed_max) |sum| {
+                        const area = sum +| guttersIn(g, axis, tracks, first, first + spanned.len);
+                        content = @min(content, @max(edges, area -| margin_sum));
+                    }
+                    break :blk content +| margin_sum;
+                };
+                return result;
+            },
+            else => {
+                const sizes = intrinsic.childSizes(g.layout, subtree, g.subtree_id, box);
+                return .{ .min_content = sizes.min, .max_content = sizes.max, .minimum = if (content_based) sizes.min else 0 };
+            },
+        },
+        .row => {
+            // The item is laid out at its width: its outer height is both content
+            // sizes (the top margin is `border_pos.y`).
+            const margin_sum = bo.border_pos.y +| subtree.items(.margins)[box].bottom;
+            const outer = margin_sum +| bo.border_size.h;
+            var result: Contribution = .{ .min_content = outer, .max_content = outer, .minimum = outer };
+            if (subtree.items(.type)[box] == .block) {
+                const flags = subtree.items(.intrinsic)[box];
+                const edges = bo.border_size.h -| bo.content_size.h;
+                if (flags.height_auto) {
+                    if (!flags.min_height_auto) {
+                        result.minimum = @min(outer, subtree.items(.min_block_size)[box] +| edges +| margin_sum);
+                    } else if (!content_based or subtree.items(.overflow)[box].scrollContainer()) {
+                        result.minimum = edges +| margin_sum;
+                    }
+                }
+            } else if (!content_based) result.minimum = 0;
+            return result;
+        },
+    }
+}
+
+/// A contribution limited by the fixed max track sizing functions of the tracks the
+/// item spans, and no less than its minimum contribution (§12.5).
+fn limited(g: *const Grid, axis: Axis, tracks: []const Track, first: usize, span: usize, size: Unit, minimum: Unit) Unit {
+    var sum: Unit = guttersIn(g, axis, tracks, first, first + span);
+    for (tracks[first .. first + span]) |track| switch (track.max) {
+        .fixed => |max| sum +|= max,
+        // The argument of `fit-content()` is such a limit.
+        else => sum +|= track.fit_content orelse return @max(size, minimum),
+    };
+    return @max(@min(size, sum), minimum);
+}
+
+// ---------------------------------------------------------------------------
+// The track sizing algorithm (§12.3)
+// ---------------------------------------------------------------------------
+
+const Phase = enum {
+    /// Base sizes of tracks with an intrinsic min track sizing function, for the
+    /// items' minimum contributions.
+    intrinsic_minimums,
+    /// Base sizes of tracks with a `min-content` or `max-content` min, for the
+    /// min-content contributions.
+    content_minimums,
+    /// Base sizes of tracks with a `max-content` min (and `auto` under a max-content
+    /// constraint), for the max-content contributions.
+    max_content_minimums,
+    /// Growth limits of tracks with an intrinsic max, for the min-content contributions.
+    intrinsic_maximums,
+    /// Growth limits of tracks with a `max-content` or `auto` max, for the
+    /// max-content contributions.
+    max_content_maximums,
+
+    fn affectsBase(phase: Phase) bool {
+        return switch (phase) {
+            .intrinsic_minimums, .content_minimums, .max_content_minimums => true,
+            .intrinsic_maximums, .max_content_maximums => false,
+        };
+    }
+};
+
+fn sizeTracks(g: *Grid, axis: Axis, tracks: []Track, space: Space) !void {
+    if (tracks.len == 0) return;
+
+    // §12.4 Initialize track sizes.
+    for (tracks) |*track| {
+        track.base = switch (track.min) {
+            .fixed => |size| size,
+            else => 0,
+        };
+        track.limit = switch (track.max) {
+            .fixed => |size| size,
+            else => infinity,
+        };
+        if (track.limit < track.base) track.limit = track.base;
+        track.infinitely_growable = false;
+    }
+
+    // §12.5 Resolve intrinsic track sizes.
+    const contributions = try g.arena.alloc(Contribution, g.items.len);
+    for (g.items, contributions) |*item, *out| out.* = contribution(g, item, axis, tracks);
+
+    // 2. The items that span one track.
+    for (g.items, contributions) |*item, c| {
+        const place = item.place(axis).*;
+        if (place.span != 1) continue;
+        const first: usize = @intCast(place.start.?);
+        const track = &tracks[first];
+        // The items of a flexible track are taken with those that span one (step 4).
+        if (track.isFlexible()) continue;
+        switch (track.min) {
+            .min_content => track.base = @max(track.base, c.min_content),
+            .max_content => track.base = @max(track.base, c.max_content),
+            .auto => track.base = @max(track.base, switch (space) {
+                .definite => c.minimum,
+                // Under a min-content / max-content constraint: the limited
+                // min-content contribution.
+                .min_content, .max_content => limited(g, axis, tracks, first, 1, c.min_content, c.minimum),
+            }),
+            .fixed, .fr => {},
+        }
+        switch (track.max) {
+            .min_content => track.limit = maxLimit(track.limit, c.min_content),
+            .max_content, .auto => {
+                track.limit = maxLimit(track.limit, c.max_content);
+                // `fit-content()`: the growth limit is clamped by its argument.
+                if (track.fit_content) |limit| track.limit = @min(track.limit, limit);
+            },
+            .fixed, .fr => {},
+        }
+        if (track.limit < track.base) track.limit = track.base;
+    }
+
+    // 3. The items that span several tracks, none of them flexible, by span.
+    var span: u32 = 2;
+    while (true) {
+        var next_span: ?u32 = null;
+        var any = false;
+        for (g.items) |*item| {
+            const place = item.place(axis).*;
+            if (place.span < span or spansFlexible(tracks, place)) continue;
+            if (place.span == span) any = true else next_span = if (next_span) |n| @min(n, place.span) else place.span;
+        }
+        if (any) try accommodate(g, axis, tracks, contributions, space, span, false);
+        span = next_span orelse break;
+    }
+    // 4. The items that span a flexible track, together: only the flexible tracks grow.
+    try accommodate(g, axis, tracks, contributions, space, 0, true);
+
+    // 5. A growth limit that is still infinite is the base size.
+    for (tracks) |*track| {
+        if (track.limit == infinity) track.limit = track.base;
+    }
+
+    // §12.6 Maximize tracks.
+    try maximize(g, axis, tracks, space);
+
+    // §12.7 Expand flexible tracks.
+    expandFlexible(g, axis, tracks, contributions, space);
+}
+
+fn maxLimit(limit: Unit, size: Unit) Unit {
+    return if (limit == infinity) size else @max(limit, size);
+}
+
+fn spansFlexible(tracks: []const Track, place: AxisPlacement) bool {
+    const first: usize = @intCast(place.start.?);
+    for (tracks[first..@min(tracks.len, first + place.span)]) |track| {
+        if (track.isFlexible()) return true;
+    }
+    return false;
+}
+
+/// §12.5 steps 3 and 4: grow the tracks for the items of span `span` that cross no
+/// flexible track, or (`flexible`) for all items that cross one.
+fn accommodate(g: *Grid, axis: Axis, tracks: []Track, contributions: []const Contribution, space: Space, span: u32, flexible: bool) !void {
+    const phases = [_]Phase{ .intrinsic_minimums, .content_minimums, .max_content_minimums, .intrinsic_maximums, .max_content_maximums };
+    for (phases) |phase| {
+        // An item that crosses a flexible track distributes to base sizes only.
+        if (flexible and !phase.affectsBase()) continue;
+        for (tracks) |*track| {
+            track.planned = 0;
+            track.touched = false;
+        }
+        var any = false;
+        for (g.items, contributions) |*item, c| {
+            const place = item.place(axis).*;
+            if (flexible) {
+                if (!spansFlexible(tracks, place)) continue;
+            } else if (place.span != span or spansFlexible(tracks, place)) continue;
+            const first: usize = @intCast(place.start.?);
+            const spanned = tracks[first..@min(tracks.len, first + place.span)];
+            const size = switch (phase) {
+                .intrinsic_minimums => switch (space) {
+                    .definite => c.minimum,
+                    .min_content, .max_content => limited(g, axis, tracks, first, spanned.len, c.min_content, c.minimum),
+                },
+                .content_minimums, .intrinsic_maximums => c.min_content,
+                .max_content_minimums => if (space == .max_content) limited(g, axis, tracks, first, spanned.len, c.max_content, c.minimum) else c.max_content,
+                .max_content_maximums => c.max_content,
+            };
+            if (try distribute(g, axis, tracks, first, spanned.len, size, phase, space, flexible)) any = true;
+        }
+        if (!any) continue;
+        for (tracks) |*track| {
+            if (!track.touched) continue;
+            if (phase.affectsBase()) {
+                track.base +|= track.planned;
+                continue;
+            }
+            // An infinite growth limit becomes the base size plus the planned
+            // increase; such a track is infinitely growable in the next phase.
+            const was_infinite = track.limit == infinity;
+            track.limit = (if (was_infinite) track.base else track.limit) +| track.planned;
+            if (phase == .intrinsic_maximums) track.infinitely_growable = was_infinite;
+        }
+        if (phase == .max_content_minimums) {
+            for (tracks) |*track| {
+                if (track.limit < track.base) track.limit = track.base;
+            }
+        }
+    }
+    for (tracks) |*track| track.infinitely_growable = false;
+}
+
+fn isAffected(track: Track, phase: Phase, space: Space, flexible: bool) bool {
+    if (flexible and !track.isFlexible()) return false;
+    return switch (phase) {
+        .intrinsic_minimums => track.min.isIntrinsic(),
+        .content_minimums => track.min == .min_content or track.min == .max_content,
+        .max_content_minimums => track.min == .max_content or (space == .max_content and track.min == .auto),
+        .intrinsic_maximums => track.max.isIntrinsic(),
+        .max_content_maximums => track.max == .max_content or track.max == .auto,
+    };
+}
+
+/// §12.5.1 Distribute extra space across spanned tracks: the planned increase of
+/// each affected track takes the largest increase an item asks of it. Returns
+/// whether a track is affected.
+fn distribute(g: *Grid, axis: Axis, tracks: []Track, first: usize, count: usize, size: Unit, phase: Phase, space: Space, flexible: bool) !bool {
+    const spanned = tracks[first .. first + count];
+    const affected = try g.arena.alloc(*Track, count);
+    const others = try g.arena.alloc(*Track, count);
+    var n: usize = 0;
+    var m: usize = 0;
+    // 1. The space to distribute: the contribution less the sizes of all spanned
+    //    tracks (an infinite growth limit counts with the base size) and gutters.
+    var extra: Unit = size -| guttersIn(g, axis, tracks, first, first + count);
+    for (spanned) |*track| {
+        track.incurred = 0;
+        const affected_size = if (phase.affectsBase() or track.limit == infinity) track.base else track.limit;
+        extra -|= affected_size;
+        const limit = distributionLimit(track.*, phase);
+        track.room = if (limit == infinity) infinity else @max(0, limit -| affected_size);
+        if (isAffected(track.*, phase, space, flexible)) {
+            track.touched = true;
+            affected[n] = track;
+            n += 1;
+        } else {
+            others[m] = track;
+            m += 1;
+        }
+    }
+    if (n == 0) return false;
+    if (extra <= 0) return true;
+
+    // 2. Up to the limits, equally among the affected tracks — by flex factor among
+    //    flexible tracks whose factors sum to at least one (§12.5 step 4).
+    var flex_sum: f64 = 0;
+    if (flexible) {
+        for (affected[0..n]) |track| flex_sum += track.flex();
+    }
+    extra = shareOut(affected[0..n], extra, if (flex_sum >= 1) flex_sum else null);
+
+    // 3. What is left goes into the spanned tracks that are not affected, up to
+    //    their limits: it is taken, and no size of theirs changes.
+    if (extra > 0 and m != 0 and !flexible) {
+        extra = shareOut(others[0..m], extra, null);
+        for (others[0..m]) |track| track.incurred = 0;
+    }
+
+    // 4. Beyond the limits: for base sizes the affected tracks with an intrinsic max
+    //    track sizing function (a `max-content` one when it is max-content
+    //    contributions) if there are any, else all of them; for growth limits all
+    //    of them. A `fit-content()` track counts as such a track until it reaches
+    //    its argument.
+    if (extra > 0) {
+        const targets = try g.arena.alloc(*Track, n);
+        var preferred: usize = 0;
+        for (affected[0..n]) |track| {
+            if (growsBeyondLimit(track.*, phase)) preferred += 1;
+        }
+        var t: usize = 0;
+        var capped = false;
+        for (affected[0..n]) |track| {
+            if (preferred != 0 and !growsBeyondLimit(track.*, phase)) continue;
+            const grown = (if (phase.affectsBase() or track.limit == infinity) track.base else track.limit) +| track.incurred;
+            track.room = if (track.fit_content) |fit| @max(0, fit -| grown) else infinity;
+            if (track.fit_content != null) capped = true;
+            targets[t] = track;
+            t += 1;
+        }
+        extra = shareOut(targets[0..t], extra, null);
+        // Every track of them is a `fit-content()` track at its argument, which has
+        // a fixed max from there: for base sizes the space then goes to all
+        // affected tracks; a growth limit does not pass the argument.
+        if (extra > 0 and capped and phase.affectsBase()) {
+            for (affected[0..n]) |track| track.room = infinity;
+            extra = shareOut(affected[0..n], extra, null);
+        }
+    }
+
+    // 5. The planned increase is the largest increase asked.
+    for (affected[0..n]) |track| track.planned = @max(track.planned, track.incurred);
+    return true;
+}
+
+fn growsBeyondLimit(track: Track, phase: Phase) bool {
+    return switch (phase) {
+        .intrinsic_minimums, .content_minimums => track.max.isIntrinsic(),
+        .max_content_minimums => track.max == .max_content or (track.max == .auto and track.fit_content != null),
+        .intrinsic_maximums, .max_content_maximums => true,
+    };
+}
+
+/// The limit of a track's affected size in step 2 of §12.5.1.
+fn distributionLimit(track: Track, phase: Phase) Unit {
+    if (phase.affectsBase()) {
+        const limit = track.limit;
+        return if (track.fit_content) |fit| @min(limit, @max(fit, track.base)) else limit;
+    }
+    if (track.limit != infinity and !track.infinitely_growable) return track.limit;
+    return if (track.fit_content) |fit| @max(fit, track.base) else infinity;
+}
+
+fn lessRoom(_: void, a: *Track, b: *Track) bool {
+    return a.room < b.room;
+}
+
+/// Give `extra` to `targets` in equal shares — by flex factor when `flex_sum` is
+/// given — with no track growing by more than its `room`: "distributing equally,
+/// freezing a track as it reaches its limit". The tracks are taken by increasing
+/// room, each getting its share of what is left then, so one pass does it; a
+/// layout unit that does not divide goes to the later tracks, as in Blink
+/// (`DistributeExtraSpaceToSets`). Adds to each track's `incurred` and takes from
+/// its `room`; returns what could not be given.
+fn shareOut(targets: []*Track, extra_in: Unit, flex_sum: ?f64) Unit {
+    std.mem.sort(*Track, targets, {}, lessRoom);
+    var extra = extra_in;
+    var flex_left: f64 = flex_sum orelse 0;
+    for (targets, 0..) |track, i| {
+        if (extra <= 0) break;
+        var share: Unit = if (flex_sum != null) blk: {
+            const factor: f64 = track.flex();
+            const part = if (flex_left > 0) @as(f64, @floatFromInt(extra)) * factor / flex_left else 0;
+            flex_left -= factor;
+            break :blk @min(extra, zss.math.unitsFromFloat(@as(f32, @floatCast(part))));
+        } else @divFloor(extra, @as(Unit, @intCast(targets.len - i)));
+        share = @min(share, track.room);
+        track.incurred +|= share;
+        if (track.room != infinity) track.room -= share;
+        extra -= share;
+    }
+    return extra;
+}
+
+/// §12.6 Maximize tracks: the free space goes to the base sizes equally, up to the
+/// growth limits. Under a max-content constraint the free space is infinite, under a
+/// min-content constraint zero.
+fn maximize(g: *const Grid, axis: Axis, tracks: []Track, space: Space) !void {
+    switch (space) {
+        .min_content => return,
+        .max_content => {
+            for (tracks) |*track| {
+                if (track.limit != infinity) track.base = @max(track.base, track.limit);
+            }
+            return;
+        },
+        .definite => |available| {
+            const free = available -| tracksExtent(g, axis, tracks);
+            if (free <= 0) return;
+            const targets = try g.arena.alloc(*Track, tracks.len);
+            for (tracks, targets) |*track, *target| {
+                track.incurred = 0;
+                track.room = if (track.limit == infinity) 0 else @max(0, track.limit -| track.base);
+                target.* = track;
+            }
+            _ = shareOut(targets, free, null);
+            for (tracks) |*track| track.base +|= track.incurred;
+        },
+    }
+}
+
+/// §12.7.1 Find the size of an `fr` for `tracks` in `space_to_fill`.
+fn findFrSize(g: *const Grid, axis: Axis, all: []const Track, first: usize, count: usize, space_to_fill: Unit) f64 {
+    const tracks = all[first .. first + count];
+    // The flexible tracks a restart treats as inflexible (step 4); the loop restarts
+    // at most `count` times.
+    var treat_inflexible = std.bit_set.DynamicBitSetUnmanaged.initEmpty(g.arena, count) catch return 0;
+    while (true) {
+        var leftover: f64 = @floatFromInt(space_to_fill -| guttersIn(g, axis, all, first, first + count));
+        var flex_sum: f64 = 0;
+        for (tracks, 0..) |track, i| {
+            if (track.isFlexible() and !treat_inflexible.isSet(i)) {
+                flex_sum += track.flex();
+            } else leftover -= @floatFromInt(track.base);
+        }
+        if (flex_sum < 1) flex_sum = 1;
+        const hypothetical = @max(0, leftover) / flex_sum;
+        var restart = false;
+        for (tracks, 0..) |track, i| {
+            if (!track.isFlexible() or treat_inflexible.isSet(i)) continue;
+            if (hypothetical * track.flex() < @as(f64, @floatFromInt(track.base))) {
+                treat_inflexible.set(i);
+                restart = true;
+            }
+        }
+        if (!restart) return hypothetical;
+    }
+}
+
+/// §12.7 Expand flexible tracks.
+fn expandFlexible(g: *const Grid, axis: Axis, tracks: []Track, contributions: []const Contribution, space: Space) void {
+    var any = false;
+    for (tracks) |track| {
+        if (track.isFlexible()) any = true;
+    }
+    if (!any) return;
+    const fraction: f64 = switch (space) {
+        // Under a min-content constraint the flex fraction is zero.
+        .min_content => return,
+        .definite => |available| findFrSize(g, axis, tracks, 0, tracks.len, available),
+        // An indefinite free space: the largest of what each flexible track's base
+        // size and each item that crosses one ask.
+        .max_content => blk: {
+            var largest: f64 = 0;
+            for (tracks) |track| {
+                if (!track.isFlexible()) continue;
+                const base: f64 = @floatFromInt(track.base);
+                largest = @max(largest, if (track.flex() > 1) base / track.flex() else base);
+            }
+            for (g.items, contributions) |*item, c| {
+                const place = switch (axis) {
+                    .column => item.column,
+                    .row => item.row,
+                };
+                if (!spansFlexible(tracks, place)) continue;
+                const first: usize = @intCast(place.start.?);
+                largest = @max(largest, findFrSize(g, axis, tracks, first, @min(tracks.len, first + place.span) - first, c.max_content));
+            }
+            break :blk largest;
+        },
+    };
+    // A track's size is a whole number of layout units: the part that is cut off
+    // goes to the next flexible track, so the tracks fill the space. In single
+    // precision, as Blink does it: the sizes of `repeat(3, 1fr)` in 580px (12373
+    // units each, one unit left over) and in 560px (11946, 11947, 11947) come out
+    // the same only so (measured, grid-layout-probe "fr remainders").
+    const fr: f32 = @floatCast(fraction);
+    var carry: f32 = 0;
+    for (tracks) |*track| {
+        if (!track.isFlexible()) continue;
+        const share: f32 = fr * track.flex() + carry;
+        const floored = @floor(share);
+        if (floored >= @as(f32, @floatFromInt(infinity))) continue;
+        const size: Unit = @intFromFloat(floored);
+        if (size >= track.base) {
+            track.base = size;
+            carry = @max(0, share - floored);
+        }
+    }
+}
+
+/// §12.8 Stretch `auto` tracks: with `normal` / `stretch` content distribution the
+/// positive free space is divided equally among the tracks with an `auto` max track
+/// sizing function.
+fn stretchAutoTracks(g: *const Grid, axis: Axis, tracks: []Track, container: Unit) void {
+    var stretchable: Unit = 0;
+    for (tracks) |track| {
+        if (track.max == .auto and !track.collapsed and track.fit_content == null) stretchable += 1;
+    }
+    const free = container -| tracksExtent(g, axis, tracks);
+    if (stretchable == 0 or free <= 0) return;
+    var left = free;
+    var remaining = stretchable;
+    for (tracks) |*track| {
+        if (track.max != .auto or track.collapsed or track.fit_content != null) continue;
+        const share = @divFloor(left, remaining);
+        track.base +|= share;
+        left -= share;
+        remaining -= 1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Alignment of an item in its area (§10.3, §10.4)
+// ---------------------------------------------------------------------------
 
 const SelfAlignment = enum { stretch, start, center, end };
 
 /// How grid item `item` is aligned in one axis of its area for the resolved
 /// `justify-self` / `align-self` value `value` (CSS Box Alignment 3 §6.1, §6.2; CSS
-/// Grid 1 §6.2). `normal` is `stretch`, except in the block axis for a box whose
+/// Grid 2 §6.2). `normal` is `stretch`, except in the block axis for a box whose
 /// height its preferred aspect ratio gives (CSS Sizing 4 §4.2) and for a replaced
 /// element, which behave as `start`. Baseline alignment is not built: `start`.
-fn selfAlignment(layout: *@import("../zss.zig").Layout, subtree: Subtree.View, item: Subtree.Size, value: types.AlignItems, axis: enum { inline_axis, block }) SelfAlignment {
+fn selfAlignment(layout: *Layout, subtree: Subtree.View, item: Subtree.Size, value: types.AlignItems, axis: enum { inline_axis, block }) SelfAlignment {
     return switch (value) {
         .stretch => .stretch,
         .normal => blk: {
@@ -436,25 +1553,104 @@ fn selfAlignment(layout: *@import("../zss.zig").Layout, subtree: Subtree.View, i
     };
 }
 
-/// `justify-self` of grid item `child` in an area `cell_width` wide, when it is not
-/// `stretch`: a block with an auto width takes its fit-content size (CSS Grid 1
-/// §6.2), and the result is the distance its margin box moves from the area's start
-/// edge. An item with an auto inline margin is left as laid out: its margins take
-/// the free space (§10.2), which the block layout of the item did.
-fn justifyItem(layout: *@import("../zss.zig").Layout, subtree: Subtree.View, subtree_id: Subtree.Id, child: Subtree.Size, cell_width: Unit, justify_items: types.AlignItems) Unit {
-    if (cell_width <= 0 or subtree.items(.type)[child] != .block) return 0;
+/// The inline-axis alignment of grid item `child` in an area `cell_width` wide, when
+/// it is not stretched: a block with an auto width takes its fit-content size (CSS
+/// Grid 2 §6.2), and then either its auto margins take the positive free space
+/// (§10.2; the used left margin is written to the box) or `justify-self` moves its
+/// margin box — the result is that distance from the area's start edge.
+fn justifyItem(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id, child: Subtree.Size, cell_width: Unit, justify_items: types.AlignItems) Unit {
+    if (subtree.items(.type)[child] != .block) return 0;
     const flags = subtree.items(.intrinsic)[child];
+    const auto_margins = flags.margin_start_auto or flags.margin_end_auto;
     const self_align = selfAlignment(layout, subtree, child, flags.justify_self.resolve(justify_items), .inline_axis);
-    if (self_align == .stretch or flags.margin_start_auto or flags.margin_end_auto) return 0;
+    // Box Alignment 3 §6.1: `stretch` stretches a box only if neither margin is auto.
+    if (self_align == .stretch and !auto_margins) return 0;
     const specified = subtree.items(.specified_margins)[child];
-    const margin_left = subtree.items(.box_offsets)[child].border_pos.x;
+    const margin_left: Unit = if (flags.margin_start_auto) 0 else subtree.items(.box_offsets)[child].border_pos.x;
     const margin_right = specified[1];
     if (flags.width == .auto) {
         const available = @max(0, cell_width -| margin_left -| margin_right);
-        const sizes = @import("intrinsic.zig").blockBorderBoxSizes(layout, subtree, subtree_id, child);
-        relayout.resizeItem(layout, subtree, subtree_id, child, @min(@max(sizes.min, available), sizes.max));
+        const sizes = intrinsic.blockBorderBoxSizes(layout, subtree, subtree_id, child);
+        relayout.resizeItem(layout, subtree, subtree_id, child, relayout.clampBorderInlineSize(subtree, child, @min(@max(sizes.min, available), sizes.max)));
     }
+    return alignInColumns(subtree, child, cell_width, self_align);
+}
+
+/// A size of an item that depends on its grid area, the item's containing block
+/// (§11.1) — a percentage, or a math function with one — resolved against `base`;
+/// null for any other value.
+fn areaDependentSize(g: *const Grid, node: zss.Environment.NodeId, value: anytype, base: Unit) ?Unit {
+    return switch (value) {
+        .percentage => |p| solve.positivePercentage(p, base),
+        .calc => |c| blk: {
+            const env = g.layout.inputs.env;
+            if (!solve.calcHasPercentage(env, c)) break :blk null;
+            break :blk solve.positiveCalc(env, .{
+                .id = c.id,
+                .font_size = g.layout.computer.resolvedFontSizePxForNode(.box_gen, node),
+                .root_font_size = g.info.root_font_size_px,
+            }, base);
+        },
+        else => null,
+    };
+}
+
+fn dependsOnArea(g: *const Grid, value: anytype) bool {
+    return switch (value) {
+        .percentage => true,
+        .calc => |c| solve.calcHasPercentage(g.layout.inputs.env, c),
+        else => false,
+    };
+}
+
+/// Whether the height of item `box` is a percentage of its grid area: `auto` until
+/// the rows are sized (CSS 2.1 §10.5).
+fn heightDependsOnArea(g: *const Grid, box: Subtree.Size) bool {
+    if (g.subtree.items(.type)[box] != .block) return false;
+    const node = g.subtree.items(.node)[box] orelse return false;
+    const heights = g.layout.computer.committedValue(.box_gen, .content_height, node) orelse return false;
+    return dependsOnArea(g, heights.height);
+}
+
+/// `min-width` / `max-width` of an item that depend on its grid area, which the
+/// track sizes depend on: while the columns are sized they are none (CSS Sizing 3
+/// §5.2.1: a cyclic percentage is `auto` / `none`).
+fn neutralizePercentInlineLimits(g: *const Grid) void {
+    for (g.items) |item| {
+        if (g.subtree.items(.type)[item.box] != .block) continue;
+        const node = g.subtree.items(.node)[item.box] orelse continue;
+        const widths = g.layout.computer.committedValue(.box_gen, .content_width, node) orelse continue;
+        if (dependsOnArea(g, widths.min_width)) g.subtree.items(.min_inline_size)[item.box] = 0;
+        if (dependsOnArea(g, widths.max_width)) g.subtree.items(.max_inline_size)[item.box] = infinity;
+    }
+}
+
+/// The same limits of item `box`, for its `area_width` wide grid area (as stored: of
+/// the content box).
+fn resolvePercentInlineLimits(g: *const Grid, box: Subtree.Size, area_width: Unit) void {
+    if (g.subtree.items(.type)[box] != .block) return;
+    const node = g.subtree.items(.node)[box] orelse return;
+    const widths = g.layout.computer.committedValue(.box_gen, .content_width, node) orelse return;
+    const bo = g.subtree.items(.box_offsets)[box];
+    const edges: Unit = if (g.subtree.items(.intrinsic)[box].border_box) bo.border_size.w -| bo.content_size.w else 0;
+    if (areaDependentSize(g, node, widths.min_width, area_width)) |resolved| g.subtree.items(.min_inline_size)[box] = @max(0, resolved -| edges);
+    if (areaDependentSize(g, node, widths.max_width, area_width)) |resolved| g.subtree.items(.max_inline_size)[box] = @max(0, resolved -| edges);
+}
+
+/// The offset of item `child`, at its used width, from the start of its `cell_width`
+/// wide grid area in the inline axis: auto margins take the positive free space
+/// (§10.2, written to the item), else `self_align` places the margin box.
+fn alignInColumns(subtree: Subtree.View, child: Subtree.Size, cell_width: Unit, self_align: SelfAlignment) Unit {
+    const flags = subtree.items(.intrinsic)[child];
+    const auto_margins = flags.margin_start_auto or flags.margin_end_auto;
+    const margin_left: Unit = if (flags.margin_start_auto) 0 else subtree.items(.box_offsets)[child].border_pos.x;
+    const margin_right = subtree.items(.specified_margins)[child][1];
     const free = cell_width -| margin_left -| subtree.items(.box_offsets)[child].border_size.w -| margin_right;
+    if (auto_margins) {
+        const positive = @max(0, free);
+        subtree.items(.box_offsets)[child].border_pos.x = margin_left +| (if (!flags.margin_start_auto) 0 else if (flags.margin_end_auto) @divFloor(positive, 2) else positive);
+        return 0;
+    }
     return switch (self_align) {
         .stretch, .start => 0,
         .center => @divFloor(free, 2),
@@ -462,287 +1658,59 @@ fn justifyItem(layout: *@import("../zss.zig").Layout, subtree: Subtree.View, sub
     };
 }
 
-/// Whether in-flow child `child` of a grid container is a grid item (CSS
-/// Grid 1 §6.1): element children are; a contiguous run of child text is
-/// wrapped in an anonymous block container item — the anonymous inline
-/// formatting context generated for it — unless it holds only white
-/// space, in which case it is not rendered (same as a flex container's
-/// anonymous items, Flexbox §4). Out-of-flow children are not items.
-fn isGridItem(box_tree: *BoxTree, subtree: Subtree.View, child: Subtree.Size) bool {
-    if (subtree.items(.out_of_flow)[child]) return false;
-    return switch (subtree.items(.type)[child]) {
-        .ifc_container => |ifc_id| box_tree.getIfc(ifc_id).has_visible_content,
-        else => true,
+test "items placed by span in twelve flexible columns (Tailwind grid-cols-12)" {
+    const allocator = std.testing.allocator;
+    const source_code = try zss.syntax.SourceCode.init(
+        \\* (display: block) {
+        \\  @name(g) * (display: grid; width: 600px; grid-template-columns: repeat(12, minmax(0, 1fr)); column-gap: 24px; row-gap: 5px) {
+        \\    @name(a) * (display: block; height: 10px; grid-column: span 4 / span 4) {}
+        \\    @name(b) * (display: block; height: 30px; grid-column: span 8 / span 8) {}
+        \\    @name(c) * (display: block; height: 20px; grid-column: span 6 / span 6) {}
+        \\    @name(d) * (display: block; height: 20px; grid-column: -4 / -1; grid-row: 1 / 3) {}
+        \\  }
+        \\}
+    );
+    var document = try zss.zml.parseAndCreateDocument(allocator, source_code);
+    defer document.deinit(allocator);
+    const cascade_list: zss.cascade.List = .{ .author = &.{&.{ .leaf = &document.cascade_source }} };
+    try zss.cascade.run(&cascade_list, &document.env, allocator);
+
+    var images = zss.Images.init();
+    defer images.deinit(allocator);
+    var fonts = zss.Fonts.init();
+    defer fonts.deinit();
+    var layout = Layout.init(&document.env, allocator, 800, 600, &images, &fonts);
+    defer layout.deinit();
+    var tree = try layout.run(allocator);
+    defer tree.deinit();
+
+    const ns = struct {
+        const Rect = struct { x: Unit, y: Unit, w: Unit, h: Unit };
+        fn rect(doc: *const zss.zml.Document, box_tree: *const BoxTree, name: []const u8) !Rect {
+            const node = doc.named_nodes.get(name).?.toZssNode(doc);
+            const ref = switch (box_tree.node_to_generated_box.get(node) orelse return error.TestFailure) {
+                .block_ref => |ref| ref,
+                else => return error.TestFailure,
+            };
+            const view = box_tree.getSubtree(ref.subtree).view();
+            const bo = view.items(.box_offsets)[ref.index];
+            const offset = view.items(.offset)[ref.index];
+            return .{ .x = offset.x + bo.border_pos.x, .y = offset.y + bo.border_pos.y, .w = bo.border_size.w, .h = bo.border_size.h };
+        }
     };
-}
+    const px = zss.math.units_per_pixel;
+    // (600 - 11 * 24) / 12 = 28 a column; `d` takes the last three columns of rows
+    // 1 and 2, so `b` (8 columns) does not fit beside `a` in the 9 left and
+    // starts row 2, and `c` (6 columns) goes to row 3.
+    try std.testing.expectEqual(ns.Rect{ .x = 0, .y = 0, .w = 184 * px, .h = 10 * px }, try ns.rect(&document, &tree, "a"));
+    try std.testing.expectEqual(ns.Rect{ .x = 0, .y = 15 * px, .w = 392 * px, .h = 30 * px }, try ns.rect(&document, &tree, "b"));
+    try std.testing.expectEqual(ns.Rect{ .x = 0, .y = 50 * px, .w = 288 * px, .h = 20 * px }, try ns.rect(&document, &tree, "c"));
+    try std.testing.expectEqual(ns.Rect{ .x = 468 * px, .y = 0, .w = 132 * px, .h = 20 * px }, try ns.rect(&document, &tree, "d"));
 
-/// Resolve track sizes for one dimension (columns or rows).
-/// Handles: fixed, fr, min-content, max-content, auto, minmax().
-fn resolveTrackSizes(
-    sizes: *[MAX_TRACKS]Unit,
-    count: u8,
-    template: *const types.GridTrackList,
-    available_space: Unit,
-    gap_size: Unit,
-    intrinsic_sizes: ?*const [MAX_TRACKS]Unit,
-    /// Grow auto tracks into the leftover space here (columns: their
-    /// intrinsic sizes are already known). Rows pass false: they are
-    /// content-sized after placement, and `stretchAutoRows` runs then.
-    stretch_auto: bool,
-) void {
-    if (count == 0) return;
-
-    // Total gap space
-    const total_gaps = gap_size * @as(Unit, @intCast(if (count > 1) count - 1 else 0));
-    var remaining = available_space -| total_gaps;
-    if (remaining < 0) remaining = 0;
-
-    // First pass: resolve fixed sizes and count fr units
-    var total_fr: f32 = 0;
-    var fixed_total: Unit = 0;
-    var fr_count: u8 = 0;
-    var auto_count: u8 = 0;
-
-    for (0..count) |i| {
-        const track = if (i < template.count) template.tracks[i] else types.GridTrackSize{};
-        switch (track.kind) {
-            .fixed => {
-                sizes[i] = track.value;
-                fixed_total +|= track.value;
-            },
-            .fr => {
-                total_fr += track.frValue();
-                fr_count += 1;
-                sizes[i] = 0; // Will be resolved in second pass
-            },
-            .min_content, .auto => {
-                auto_count += 1;
-                // Use pre-measured intrinsic width if available
-                const intrinsic = if (intrinsic_sizes) |is| is[i] else 0;
-                sizes[i] = intrinsic;
-                fixed_total +|= intrinsic;
-            },
-            .max_content => {
-                const intrinsic = if (intrinsic_sizes) |is| is[i] else 0;
-                sizes[i] = intrinsic;
-                fixed_total +|= intrinsic;
-                auto_count += 1;
-            },
-            .minmax => {
-                // minmax(min, max): resolve based on max track sizing function
-                sizes[i] = track.value; // start at min value
-                switch (track.max_kind) {
-                    .fr => {
-                        // minmax(fixed, fr): participate in fr distribution (pass 2)
-                        fixed_total +|= track.value;
-                        total_fr += track.maxFrValue();
-                        fr_count += 1;
-                    },
-                    .fixed => {
-                        // minmax(fixed, fixed): start at MIN. The Maximize Tracks
-                        // pass below grows it up to max only if there is space.
-                        // Old behaviour clamped to max immediately, which overflows
-                        // the container when available_space < sum of maxes
-                        // (e.g. Wikipedia's nested .mw-body grid inside
-                        // .mw-page-container-inner). CSS Grid §12.6.
-                        fixed_total +|= track.value;
-                    },
-                    .auto, .min_content, .max_content => {
-                        // minmax(fixed, auto/content): use intrinsic width with floor
-                        const intrinsic = if (intrinsic_sizes) |is| is[i] else 0;
-                        const resolved = @max(intrinsic, track.value);
-                        sizes[i] = resolved;
-                        fixed_total +|= resolved;
-                        auto_count += 1;
-                    },
-                    .minmax => {
-                        // Nested minmax not valid CSS; treat as fixed at min
-                        fixed_total +|= track.value;
-                    },
-                }
-            },
-        }
-    }
-
-    // Second pass — Maximize Tracks (CSS Grid §12.6).
-    // Grow minmax(fixed, fixed) tracks from their min toward their max,
-    // bounded by the leftover space after pass 1's fixed bases. Runs before
-    // fr distribution so fr tracks only consume what minmax-fixed didn't claim.
-    // For fully-constrained cases (leftover >= total headroom), every
-    // minmax-fixed track reaches its max. For under-constrained cases
-    // (leftover < total headroom), distribute proportional to each track's
-    // headroom — matches Chrome's behavior on Wikipedia's nested grids.
-    {
-        var used_for_max: Unit = 0;
-        for (0..count) |i| used_for_max +|= sizes[i];
-        const max_leftover = remaining -| used_for_max;
-        if (max_leftover > 0) {
-            var total_headroom: Unit = 0;
-            for (0..count) |i| {
-                const track = if (i < template.count) template.tracks[i] else types.GridTrackSize{};
-                if (track.kind == .minmax and track.max_kind == .fixed) {
-                    const headroom = track.max_value -| sizes[i];
-                    if (headroom > 0) total_headroom +|= headroom;
-                }
-            }
-            if (total_headroom > 0) {
-                if (max_leftover >= total_headroom) {
-                    for (0..count) |i| {
-                        const track = if (i < template.count) template.tracks[i] else types.GridTrackSize{};
-                        if (track.kind == .minmax and track.max_kind == .fixed) {
-                            const headroom = track.max_value -| sizes[i];
-                            if (headroom > 0) {
-                                sizes[i] +|= headroom;
-                                fixed_total +|= headroom;
-                            }
-                        }
-                    }
-                } else {
-                    for (0..count) |i| {
-                        const track = if (i < template.count) template.tracks[i] else types.GridTrackSize{};
-                        if (track.kind == .minmax and track.max_kind == .fixed) {
-                            const headroom = track.max_value -| sizes[i];
-                            if (headroom <= 0) continue;
-                            const grow_f: f32 = @as(f32, @floatFromInt(max_leftover)) *
-                                @as(f32, @floatFromInt(headroom)) / @as(f32, @floatFromInt(total_headroom));
-                            const grow: Unit = zss.math.unitsFromFloat(grow_f);
-                            sizes[i] +|= grow;
-                            fixed_total +|= grow;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Third pass: distribute remaining space to fr tracks
-    const space_for_flex = remaining -| fixed_total;
-    if (space_for_flex > 0 and total_fr > 0) {
-        for (0..count) |i| {
-            const track = if (i < template.count) template.tracks[i] else types.GridTrackSize{};
-            switch (track.kind) {
-                .fr => {
-                    const fraction = track.frValue();
-                    sizes[i] = zss.math.unitsFromFloat(@as(f32, @floatFromInt(space_for_flex)) * fraction / total_fr);
-                },
-                .minmax => {
-                    if (track.max_kind == .fr) {
-                        const fraction = track.maxFrValue();
-                        const fr_size: Unit = zss.math.unitsFromFloat(@as(f32, @floatFromInt(space_for_flex)) * fraction / total_fr);
-                        // minmax: use max of min and fr allocation
-                        if (fr_size > sizes[i]) {
-                            sizes[i] = fr_size;
-                        }
-                    }
-                },
-                else => {},
-            }
-        }
-    }
-
-    // Third pass, CSS Grid 1 §12.8 "Stretch auto Tracks": the positive free space
-    // left is divided equally among the tracks with an `auto` max track sizing
-    // function, each growing by its share (`min-content` / `max-content` tracks
-    // keep their size).
-    if (stretch_auto) {
-        var used: Unit = 0;
-        var stretchable: Unit = 0;
-        for (0..count) |i| {
-            const track = if (i < template.count) template.tracks[i] else types.GridTrackSize{};
-            if (track.kind == .minmax and track.max_kind == .auto and track.value > sizes[i]) sizes[i] = track.value;
-            used +|= sizes[i];
-            if (stretchesAsAuto(track)) stretchable += 1;
-        }
-        const auto_space = remaining -| used;
-        if (auto_space > 0 and stretchable > 0) {
-            const per_auto = @divFloor(auto_space, stretchable);
-            for (0..count) |i| {
-                const track = if (i < template.count) template.tracks[i] else types.GridTrackSize{};
-                if (stretchesAsAuto(track)) sizes[i] +|= per_auto;
-            }
-        }
-    }
-}
-
-/// Whether a track has an `auto` max track sizing function (`auto`, `minmax(x, auto)`).
-fn stretchesAsAuto(track: types.GridTrackSize) bool {
-    return track.kind == .auto or (track.kind == .minmax and track.max_kind == .auto);
-}
-
-fn stretchAutoRows(sizes: *[MAX_TRACKS]Unit, count: u8, template: *const types.GridTrackList, available: Unit, gap: Unit) void {
-    if (count == 0) return;
-    var used: Unit = gap * @as(Unit, count - 1);
-    var auto_rows: Unit = 0;
-    for (0..count) |i| {
-        used +|= sizes[i];
-        if (hasAutoMax(template, i)) auto_rows +|= 1;
-    }
-    const free = available -| used;
-    if (free <= 0 or auto_rows == 0) return;
-    const share = @divFloor(free, auto_rows);
-    for (0..count) |i| {
-        if (hasAutoMax(template, i)) sizes[i] +|= share;
-    }
-}
-
-/// The track's max track sizing function is auto (an implicit track's is:
-/// `grid-auto-rows` is not parsed, its initial value is auto).
-fn hasAutoMax(template: *const types.GridTrackList, i: usize) bool {
-    const track = if (i < template.count) template.tracks[i] else types.GridTrackSize{};
-    return track.kind == .auto or (track.kind == .minmax and track.max_kind == .auto);
-}
-
-/// Measure the intrinsic content width of a grid item.
-/// Uses the same approach as flex measureContentMainSize:
-/// for blocks, recurse to find the maximum content width of children;
-/// for IFC containers, measure the widest line.
-fn measureGridItemWidth(box_tree: *BoxTree, subtree: Subtree.View, child_idx: Subtree.Size) Unit {
-    const bo = subtree.items(.box_offsets)[child_idx];
-    const child_skip = subtree.items(.skip)[child_idx];
-    const child_end = child_idx + child_skip;
-    const types_slice = subtree.items(.type);
-
-    // IFC container: compute max-content from shaped glyphs
-    switch (types_slice[child_idx]) {
-        .ifc_container => |ifc_id| {
-            const ifc = box_tree.getIfc(ifc_id);
-            if (ifc.glyphs.len == 0) return 0;
-            const inline_layout = @import("./inline.zig");
-            const max_content = inline_layout.computeMaxContentWidth(ifc, subtree);
-            const left_edge = bo.content_pos.x;
-            return max_content +| left_edge * 2;
-        },
-        else => {},
-    }
-
-    // Block container: recurse to find max intrinsic child width
-    var max_child_intrinsic: Unit = 0;
-    var has_children = false;
-    var gc = child_idx +| 1;
-    while (gc < child_end) {
-        if (!subtree.items(.out_of_flow)[gc]) {
-            has_children = true;
-            const w = measureGridItemWidth(box_tree, subtree, gc);
-            max_child_intrinsic = @max(max_child_intrinsic, w);
-        }
-        gc += subtree.items(.skip)[gc];
-    }
-
-    if (!has_children) {
-        return bo.border_size.w;
-    }
-
-    // Add this block's own edges
-    const left_edge = bo.content_pos.x;
-    const right_edge = bo.border_size.w -| bo.content_pos.x -| bo.content_size.w;
-    const child_based = left_edge +| max_child_intrinsic +| right_edge;
-
-    // CSS Grid §6.6: a grid item's min-content contribution is the larger of
-    // the size derived from its content and the size derived from its own
-    // declared sizing (width). border_size.w was set during initial block
-    // layout from the cascade, so it reflects an explicit `width` if present.
-    // Without this max, items with `width: 15.5rem` and short text content
-    // (e.g. Wikipedia's .vector-column-end) shrink the column to ~text
-    // width and the explicit declared width is lost.
-    return @max(child_based, bo.border_size.w);
+    // The used tracks are kept with the tree (the resolved value of
+    // grid-template-columns / -rows).
+    const tracks = tree.grid_tracks.get(document.named_nodes.get("g").?.toZssNode(&document)).?;
+    try std.testing.expectEqual(@as(usize, 12), tracks.columns.len);
+    for (tracks.columns) |column| try std.testing.expectEqual(@as(Unit, 28 * px), column);
+    try std.testing.expectEqualSlices(Unit, &.{ 10 * px, 30 * px, 20 * px }, tracks.rows);
 }

@@ -235,6 +235,10 @@ pub const JustifyContent = enum {
     center,
     space_between,
     space_around,
+    space_evenly,
+    start,
+    end,
+    stretch,
 };
 
 pub const AlignItems = enum {
@@ -347,145 +351,149 @@ pub const ListStyleType = enum {
     none,
 };
 
-// --- CSS Grid types ---
+// --- CSS Grid (CSS Grid Layout 2) ---
 
-/// Maximum number of explicit grid tracks per dimension.
-pub const MAX_GRID_TRACKS = 8;
-/// Maximum number of named grid areas per container.
-pub const MAX_GRID_AREAS = 16;
+/// An interned grid identifier: a line name or an area name
+/// (`Environment.internGridIdent`). 0 is "none".
+pub const GridIdent = u15;
 
-/// A single grid track size definition.
-/// Covers the subset needed for Wikipedia: fixed, fr, min-content, max-content, auto, minmax().
+/// The largest line number and span that are kept (the specification lets an
+/// implementation clamp them; Blink keeps ±10,000,000).
+pub const grid_max_line = 10000;
+/// The largest number of tracks an expanded `<track-list>` holds: the count of an
+/// integer `repeat()` is clamped to fit, as is the count of an auto-repeat.
+pub const grid_max_tracks = 10000;
+
+/// One <track-breadth> (§7.2): a min or max track sizing function.
+pub const GridBreadth = union(enum) {
+    auto,
+    min_content,
+    max_content,
+    /// <flex>: the flex factor (only as a max track sizing function).
+    fr: f32,
+    /// <length-percentage>, not negative.
+    size: LengthPercentage,
+
+    pub fn isIntrinsic(self: GridBreadth) bool {
+        return self == .auto or self == .min_content or self == .max_content;
+    }
+
+    pub fn eql(a: GridBreadth, b: GridBreadth) bool {
+        return std.meta.eql(a, b);
+    }
+};
+
+/// A <track-size> as its min and max track sizing functions (§7.2.1 … §12.3):
+///   <track-breadth> L            minmax(L, L) — a <flex> is minmax(auto, <flex>)
+///   minmax(min, max)             as written
+///   fit-content(limit)           minmax(auto, max-content), the growth limit clamped
+///                                by `limit` (§12.5)
 pub const GridTrackSize = struct {
-    kind: Kind = .auto,
-    /// For .fixed: the resolved length in layout units.
-    /// For .fr: the fraction value encoded via @bitCast from f32.
-    /// For .minmax: the min value in layout units (min is always fixed or 0).
-    value: i32 = 0,
-    /// For .minmax only: the max track sizing function.
-    max_kind: Kind = .auto,
-    /// For .minmax only: the max value (same encoding as value).
-    max_value: i32 = 0,
-    /// The unit of a length `value` / `max_value` as specified: `.em` / `.rem` hold the
-    /// number as written (f32 bits) until `resolveFontRelative` (CSS Values 4 §6.1).
-    value_unit: LengthUnit = .units,
-    max_value_unit: LengthUnit = .units,
+    min: GridBreadth = .auto,
+    max: GridBreadth = .auto,
+    /// The argument of `fit-content()`.
+    fit_content: ?LengthPercentage = null,
 
-    pub const LengthUnit = enum(u2) { units, em, rem };
+    pub const auto: GridTrackSize = .{};
 
-    pub fn initFontRelative(unit: LengthUnit, number: f32) GridTrackSize {
-        return .{ .kind = .fixed, .value = @bitCast(number), .value_unit = unit };
-    }
-
-    /// The track size with font-relative lengths in layout units.
-    pub fn resolveFontRelative(self: GridTrackSize, font_size_px: f32, root_font_size_px: f32) GridTrackSize {
-        var out = self;
-        out.value = resolveValue(self.value, self.value_unit, font_size_px, root_font_size_px);
-        out.value_unit = .units;
-        out.max_value = resolveValue(self.max_value, self.max_value_unit, font_size_px, root_font_size_px);
-        out.max_value_unit = .units;
-        return out;
-    }
-
-    fn resolveValue(value: i32, unit: LengthUnit, font_size_px: f32, root_font_size_px: f32) i32 {
-        const zss_math = @import("../zss.zig").math;
-        const number: f32 = @bitCast(value);
-        const px = switch (unit) {
-            .units => return value,
-            .em => number * font_size_px,
-            .rem => number * root_font_size_px,
+    pub fn fromBreadth(breadth: GridBreadth) GridTrackSize {
+        return switch (breadth) {
+            .fr => .{ .min = .auto, .max = breadth },
+            else => .{ .min = breadth, .max = breadth },
         };
-        const upp: f32 = @floatFromInt(zss_math.units_per_pixel);
-        return zss_math.unitsFromFloat(@import("calc.zig").clampPx(px) * upp);
     }
+};
 
-    pub const Kind = enum(u8) {
-        auto,
-        fixed,
-        fr,
-        min_content,
-        max_content,
-        /// minmax() function. min is in value (fixed units), max described by max_kind/max_value.
-        minmax,
+/// A <track-list> or <auto-track-list> (§7.2), with every integer `repeat()`
+/// expanded: the tracks before the auto-repeat (all of them when there is none),
+/// the tracks of one repetition of `repeat(auto-fill | auto-fit, …)`, the tracks
+/// after it, and the line names. Kept by the environment
+/// (`Environment.internGridTrackList`); a null pointer is `none`.
+pub const GridTrackList = struct {
+    leading: []const GridTrackSize = &.{},
+    auto_repeat: AutoRepeat = .none,
+    repeated: []const GridTrackSize = &.{},
+    trailing: []const GridTrackSize = &.{},
+    names: []const LineName = &.{},
+
+    pub const AutoRepeat = enum(u8) { none, auto_fill, auto_fit };
+    pub const Section = enum(u8) { leading, repeated, trailing };
+
+    /// A line name: the line `line` of `section` (0 is the line before the section's
+    /// first track, the section's track count the line after its last). The last
+    /// line of one section is the first line of the next, and the last line of a
+    /// repetition the first of the following one.
+    pub const LineName = struct {
+        name: GridIdent,
+        section: Section,
+        line: u16,
     };
 
-    pub fn initFixed(units: i32) GridTrackSize {
-        return .{ .kind = .fixed, .value = units };
+    /// The number of explicit tracks with `repetitions` repetitions of the auto-repeat.
+    pub fn trackCount(self: *const GridTrackList, repetitions: usize) usize {
+        return self.leading.len + self.repeated.len * repetitions + self.trailing.len;
     }
 
-    pub fn initFr(fraction: f32) GridTrackSize {
-        return .{ .kind = .fr, .value = @bitCast(fraction) };
+    /// The explicit track `index` with `repetitions` repetitions.
+    pub fn track(self: *const GridTrackList, index: usize, repetitions: usize) GridTrackSize {
+        if (index < self.leading.len) return self.leading[index];
+        const in_repeat = index - self.leading.len;
+        const repeated_total = self.repeated.len * repetitions;
+        if (in_repeat < repeated_total) return self.repeated[in_repeat % self.repeated.len];
+        return self.trailing[in_repeat - repeated_total];
     }
 
-    /// minmax(fixed_min, fr_max) — covers Wikipedia's `minmax(0, 1fr)` pattern.
-    pub fn initMinmaxFixedFr(min_units: i32, max_fr: f32) GridTrackSize {
-        return .{
-            .kind = .minmax,
-            .value = min_units,
-            .max_kind = .fr,
-            .max_value = @bitCast(max_fr),
-        };
-    }
-
-    pub fn frValue(self: GridTrackSize) f32 {
-        return @bitCast(self.value);
-    }
-
-    pub fn maxFrValue(self: GridTrackSize) f32 {
-        return @bitCast(self.max_value);
+    /// Whether explicit track `index` belongs to the auto-repeat.
+    pub fn isAutoRepeated(self: *const GridTrackList, index: usize, repetitions: usize) bool {
+        return index >= self.leading.len and index - self.leading.len < self.repeated.len * repetitions;
     }
 };
 
-/// Grid track list for one dimension (columns or rows).
-pub const GridTrackList = struct {
-    tracks: [MAX_GRID_TRACKS]GridTrackSize = [_]GridTrackSize{.{}} ** MAX_GRID_TRACKS,
-    count: u8 = 0,
-
-    pub fn resolveFontRelative(self: GridTrackList, font_size_px: f32, root_font_size_px: f32) GridTrackList {
-        var out = self;
-        for (out.tracks[0..out.count]) |*t| t.* = t.resolveFontRelative(font_size_px, root_font_size_px);
-        return out;
-    }
-};
-
-/// A named grid area entry: maps a name hash to a rectangular region.
-pub const GridAreaEntry = struct {
-    /// FNV-1a hash of the area name.
-    name_hash: u32 = 0,
-    row_start: u8 = 0,
-    row_end: u8 = 0,
-    col_start: u8 = 0,
-    col_end: u8 = 0,
-};
-
-/// Named grid areas for a grid container.
+/// `grid-template-areas` (§7.3): the named areas of a `rows` × `columns` grid of
+/// cells. Kept by the environment (`Environment.internGridAreas`); a null pointer is
+/// `none`.
 pub const GridAreas = struct {
-    entries: [MAX_GRID_AREAS]GridAreaEntry = [_]GridAreaEntry{.{}} ** MAX_GRID_AREAS,
-    count: u8 = 0,
+    rows: u16 = 0,
+    columns: u16 = 0,
+    areas: []const Area = &.{},
 
-    /// Look up an area by name hash. Returns row/col bounds or null.
-    pub fn findArea(self: *const GridAreas, name_hash: u32) ?GridAreaEntry {
-        if (name_hash == 0) return null;
-        for (self.entries[0..self.count]) |entry| {
-            if (entry.name_hash == name_hash) return entry;
+    /// Lines are zero-based: the area covers the tracks `start .. end`.
+    pub const Area = struct {
+        name: GridIdent,
+        row_start: u16,
+        row_end: u16,
+        column_start: u16,
+        column_end: u16,
+    };
+
+    pub fn find(self: *const GridAreas, name: GridIdent) ?Area {
+        for (self.areas) |area| {
+            if (area.name == name) return area;
         }
         return null;
     }
 };
 
-/// Grid placement for a child element (grid-area property).
-/// Stores the FNV-1a hash of the area name (0 = auto-placement).
-pub const GridAreaPlacement = u32;
+/// A <grid-line> (§8.3): `auto`, a line by number and / or name, or a span.
+///   auto                  .kind = .auto
+///   <custom-ident>        .kind = .line, .number = 0, .name
+///   <integer> <ident>?    .kind = .line, .number (not 0), .name (0: none)
+///   span <integer>? <ident>?   .kind = .span, .number (≥ 1), .name (0: none)
+pub const GridLine = packed struct(u32) {
+    kind: Kind = .auto,
+    number: i15 = 0,
+    name: GridIdent = 0,
 
-/// FNV-1a hash for grid area name strings.
-pub fn gridAreaNameHash(name: []const u8) u32 {
-    var h: u32 = 2166136261;
-    for (name) |byte| {
-        h ^= byte;
-        h *%= 16777619;
-    }
-    return h;
-}
+    pub const Kind = enum(u2) { auto, line, span };
+    pub const auto: GridLine = .{};
+};
+
+/// `grid-auto-flow` (§7.7).
+pub const GridAutoFlow = packed struct(u8) {
+    column: bool = false,
+    dense: bool = false,
+    _: u6 = 0,
+};
 
 pub const Clear = enum {
     left,

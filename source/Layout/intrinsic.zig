@@ -22,8 +22,9 @@
 //! - Row flex container (CSS Flexbox 1 §9.9.1): max-content is the sum of
 //!   its items' max-content contributions plus gaps; min-content is their
 //!   sum for `nowrap` and the largest one when lines may wrap. A column flex
-//!   container behaves as a block container. A grid container also does for
-//!   now (CSS Grid 1 §12 track-based intrinsic sizes are not implemented).
+//!   container behaves as a block container.
+//! - Grid container (CSS Grid 2 §5.2): its columns sized under a min-content /
+//!   max-content constraint (`grid.intrinsicInlineSizes`).
 //! - A box whose `width` is a fixed length contributes that border-box width
 //!   (already clamped by min/max-width at layout); `auto` and percentage
 //!   widths contribute their content size (CSS Sizing 3 §5.2.1: a cyclic
@@ -74,6 +75,13 @@ pub fn blockBorderBoxSizes(layout: *Layout, subtree: Subtree.View, subtree_id: S
     if (intrinsic.width == .fixed) return .{ .min = bo.border_size.w, .max = bo.border_size.w };
 
     const edges = bo.border_size.w -| bo.content_size.w;
+    // A replaced element with a percentage width (CSS Sizing 3 §5.2.1, §5.2.2): the
+    // percentage behaves as `auto` for the max-content contribution, which is the
+    // natural width, and the element is compressible: its min-content contribution
+    // is that of a zero width.
+    if (intrinsic.width == .percentage) if (subtree.items(.node)[index]) |node| {
+        if (@import("./replaced.zig").naturalWidth(layout.inputs.env, node)) |natural| return .{ .min = edges, .max = natural +| edges };
+    };
     var content = contentSizes(layout, subtree, subtree_id, index);
     content.min +|= edges;
     content.max +|= edges;
@@ -114,19 +122,10 @@ fn contentSizesTo(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id
     if (subtree.items(.intrinsic)[index].contain != .normal) return result;
     const skips = subtree.items(.skip);
     const types = subtree.items(.type);
-    if (layout.box_gen.grid_containers.get(.{ .subtree_id = subtree_id, .block_idx = index })) |info| {
-        // CSS Grid 1 §12: with only fixed column tracks, both intrinsic
-        // sizes are the tracks plus gaps.
-        const columns = info.columns;
-        if (columns.count > 0) fixed: {
-            var sum: Unit = 0;
-            for (columns.tracks[0..columns.count]) |track| {
-                if (track.kind != .fixed) break :fixed;
-                sum +|= track.value;
-            }
-            sum += info.column_gap * @as(Unit, columns.count - 1);
-            return .{ .min = sum, .max = sum };
-        }
+    // CSS Grid 2 §5.2: the intrinsic sizes of a grid container are the sums of its
+    // columns sized under a min-content / max-content constraint.
+    if (layout.box_gen.grid_containers.getPtr(.{ .subtree_id = subtree_id, .block_idx = index })) |info| {
+        return @import("grid.zig").intrinsicInlineSizes(layout, subtree, subtree_id, index, end - index, info);
     }
     const flex_row = if (layout.box_gen.flex_containers.get(.{ .subtree_id = subtree_id, .block_idx = index })) |info| (if (info.flex_is_column) null else info) else null;
     var items: Unit = 0;
@@ -154,6 +153,17 @@ fn contentSizesTo(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id
         } else result.include(sizes);
     }
     return result;
+}
+
+/// The min- / max-content contribution of in-flow child `index`, whatever it is: a
+/// block (with its margins), an anonymous inline formatting context or a subtree
+/// proxy.
+pub fn childSizes(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id, index: Subtree.Size) Sizes {
+    return switch (subtree.items(.type)[index]) {
+        .ifc_container => |ifc_id| ifcSizes(layout, layout.box_tree.ptr.getIfc(ifc_id), subtree, subtree_id),
+        .subtree_proxy => |child_id| subtreeSizes(layout, child_id),
+        .block => blockContribution(layout, subtree, subtree_id, index),
+    };
 }
 
 /// The content a subtree proxy stands for: the widest contribution among

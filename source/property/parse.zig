@@ -1525,50 +1525,162 @@ pub fn @"line-height"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.
 
 // --- CSS Grid property parsers ---
 
-pub fn @"grid-template-columns"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"grid-template-columns") {
+fn isNone(ctx: *Context) bool {
+    const save = ctx.savePoint();
+    if (values.parse.keyword(ctx, bool, &.{.{ "none", true }}) != null) {
+        if (ctx.empty()) return true;
+        ctx.resetPoint(save);
+    }
+    return false;
+}
+
+/// `none | <track-list> | <auto-track-list>` (CSS Grid 2 §7.2).
+fn gridTemplateTracks(ctx: *Context, declaration_index: Ast.Index, env: *Environment) !??*const values.types.GridTrackList {
     ctx.initDecl(declaration_index);
-    const value = values.parse.gridTrackList(ctx) orelse return null;
+    const none: ?*const values.types.GridTrackList = null;
+    if (isNone(ctx)) return none;
+    const list = (try values.parse.gridTrackList(ctx, env, .{})) orelse return null;
+    if (!ctx.empty()) return null;
+    return list;
+}
+
+pub fn @"grid-template-columns"(ctx: *Context, declaration_index: Ast.Index, env: *Environment) !?ReturnType(.@"grid-template-columns") {
+    const value = (try gridTemplateTracks(ctx, declaration_index, env)) orelse return null;
     return .{ .grid_template = .{ .columns = .{ .declared = value } } };
 }
 
-pub fn @"grid-template-rows"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"grid-template-rows") {
-    ctx.initDecl(declaration_index);
-    const value = values.parse.gridTrackList(ctx) orelse return null;
+pub fn @"grid-template-rows"(ctx: *Context, declaration_index: Ast.Index, env: *Environment) !?ReturnType(.@"grid-template-rows") {
+    const value = (try gridTemplateTracks(ctx, declaration_index, env)) orelse return null;
     return .{ .grid_template = .{ .rows = .{ .declared = value } } };
 }
 
-pub fn @"grid-template-areas"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"grid-template-areas") {
+pub fn @"grid-template-areas"(ctx: *Context, declaration_index: Ast.Index, env: *Environment) !?ReturnType(.@"grid-template-areas") {
     ctx.initDecl(declaration_index);
-    const value = values.parse.gridAreas(ctx) orelse return null;
+    if (isNone(ctx)) return .{ .grid_template = .{ .areas = .{ .declared = null } } };
+    const value = (try values.parse.gridAreas(ctx, env)) orelse return null;
     if (!ctx.empty()) return null;
     return .{ .grid_template = .{ .areas = .{ .declared = value } } };
 }
 
-/// grid-template shorthand: <rows> / <columns> with optional area strings.
-/// For now, parse the track lists separated by '/' and consume area strings if present.
-pub fn @"grid-template"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"grid-template") {
+/// The `grid-template` shorthand (CSS Grid 2 §7.4): it sets all three longhands (a
+/// form without area strings resets `grid-template-areas`).
+pub fn @"grid-template"(ctx: *Context, declaration_index: Ast.Index, env: *Environment) !?ReturnType(.@"grid-template") {
     ctx.initDecl(declaration_index);
-    // Try parsing: <row-tracks> / <column-tracks>
-    // Also handle area strings interleaved with row tracks.
-    const result = values.parse.gridTemplate(ctx) orelse return null;
-    // Only set grid-template-areas if the shorthand actually contained area strings.
-    // Per CSS spec, `grid-template: <rows> / <columns>` (without area strings)
-    // resets grid-template-areas. But our cascade uses reverse-order first-write-wins,
-    // so setting areas to empty here would overwrite a separately-declared
-    // grid-template-areas that was parsed first. Only declare areas when present.
-    const has_areas = result.areas.count > 0;
+    const result: values.parse.GridTemplate = if (isNone(ctx)) .{} else (try values.parse.gridTemplate(ctx, env)) orelse return null;
     return .{ .grid_template = .{
         .rows = .{ .declared = result.rows },
         .columns = .{ .declared = result.columns },
-        .areas = if (has_areas) .{ .declared = result.areas } else .undeclared,
+        .areas = .{ .declared = result.areas },
     } };
 }
 
-pub fn @"grid-area"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"grid-area") {
+/// The `grid` shorthand (CSS Grid 2 §7.8): the explicit grid as `grid-template`, or
+/// one axis of it and the auto-flow of the other; every longhand it does not give
+/// is reset.
+pub fn @"grid"(ctx: *Context, declaration_index: Ast.Index, env: *Environment) !?ReturnType(.@"grid") {
     ctx.initDecl(declaration_index);
-    const value = values.parse.gridAreaPlacement(ctx) orelse return null;
+    const result: values.parse.GridShorthand = if (isNone(ctx)) .{} else (try values.parse.gridShorthand(ctx, env)) orelse return null;
+    return .{ .grid_template = .{
+        .rows = .{ .declared = result.rows },
+        .columns = .{ .declared = result.columns },
+        .areas = .{ .declared = result.areas },
+        .auto_flow = .{ .declared = result.auto_flow },
+        .auto_rows = .{ .declared = result.auto_rows },
+        .auto_columns = .{ .declared = result.auto_columns },
+    } };
+}
+
+pub fn @"grid-auto-flow"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"grid-auto-flow") {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.gridAutoFlow(ctx) orelse return null;
     if (!ctx.empty()) return null;
-    return .{ .box_style = .{ .grid_area = .{ .declared = value } } };
+    return .{ .grid_template = .{ .auto_flow = .{ .declared = value } } };
+}
+
+pub fn @"grid-auto-rows"(ctx: *Context, declaration_index: Ast.Index, env: *Environment) !?ReturnType(.@"grid-auto-rows") {
+    ctx.initDecl(declaration_index);
+    const value = (try values.parse.gridAutoTracks(ctx, env)) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .grid_template = .{ .auto_rows = .{ .declared = value } } };
+}
+
+pub fn @"grid-auto-columns"(ctx: *Context, declaration_index: Ast.Index, env: *Environment) !?ReturnType(.@"grid-auto-columns") {
+    ctx.initDecl(declaration_index);
+    const value = (try values.parse.gridAutoTracks(ctx, env)) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .grid_template = .{ .auto_columns = .{ .declared = value } } };
+}
+
+fn gridLineLonghand(ctx: *Context, declaration_index: Ast.Index, env: *Environment) !?values.types.GridLine {
+    ctx.initDecl(declaration_index);
+    const line = (try values.parse.gridLine(ctx, env)) orelse return null;
+    if (!ctx.empty()) return null;
+    return line;
+}
+
+pub fn @"grid-row-start"(ctx: *Context, declaration_index: Ast.Index, env: *Environment) !?ReturnType(.@"grid-row-start") {
+    const line = (try gridLineLonghand(ctx, declaration_index, env)) orelse return null;
+    return .{ .box_style = .{ .grid_row_start = .{ .declared = line } } };
+}
+
+pub fn @"grid-column-start"(ctx: *Context, declaration_index: Ast.Index, env: *Environment) !?ReturnType(.@"grid-column-start") {
+    const line = (try gridLineLonghand(ctx, declaration_index, env)) orelse return null;
+    return .{ .box_style = .{ .grid_column_start = .{ .declared = line } } };
+}
+
+pub fn @"grid-row-end"(ctx: *Context, declaration_index: Ast.Index, env: *Environment) !?ReturnType(.@"grid-row-end") {
+    const line = (try gridLineLonghand(ctx, declaration_index, env)) orelse return null;
+    return .{ .box_style = .{ .grid_row_end = .{ .declared = line } } };
+}
+
+pub fn @"grid-column-end"(ctx: *Context, declaration_index: Ast.Index, env: *Environment) !?ReturnType(.@"grid-column-end") {
+    const line = (try gridLineLonghand(ctx, declaration_index, env)) orelse return null;
+    return .{ .box_style = .{ .grid_column_end = .{ .declared = line } } };
+}
+
+/// <grid-line> [ / <grid-line> ]{0,count-1} (CSS Grid 2 §8.4); an omitted line is
+/// left null.
+fn gridLines(ctx: *Context, declaration_index: Ast.Index, env: *Environment, comptime count: usize) !?[count]?values.types.GridLine {
+    ctx.initDecl(declaration_index);
+    var lines: [count]?values.types.GridLine = @splat(null);
+    lines[0] = (try values.parse.gridLine(ctx, env)) orelse return null;
+    for (lines[1..]) |*line| {
+        if (!values.parse.slash(ctx)) break;
+        line.* = (try values.parse.gridLine(ctx, env)) orelse return null;
+    }
+    if (!ctx.empty()) return null;
+    return lines;
+}
+
+pub fn @"grid-row"(ctx: *Context, declaration_index: Ast.Index, env: *Environment) !?ReturnType(.@"grid-row") {
+    const lines = (try gridLines(ctx, declaration_index, env, 2)) orelse return null;
+    const start = lines[0].?;
+    return .{ .box_style = .{
+        .grid_row_start = .{ .declared = start },
+        .grid_row_end = .{ .declared = lines[1] orelse values.parse.gridLineOmitted(start) },
+    } };
+}
+
+pub fn @"grid-column"(ctx: *Context, declaration_index: Ast.Index, env: *Environment) !?ReturnType(.@"grid-column") {
+    const lines = (try gridLines(ctx, declaration_index, env, 2)) orelse return null;
+    const start = lines[0].?;
+    return .{ .box_style = .{
+        .grid_column_start = .{ .declared = start },
+        .grid_column_end = .{ .declared = lines[1] orelse values.parse.gridLineOmitted(start) },
+    } };
+}
+
+/// `grid-area`: row-start / column-start / row-end / column-end (CSS Grid 2 §8.4).
+pub fn @"grid-area"(ctx: *Context, declaration_index: Ast.Index, env: *Environment) !?ReturnType(.@"grid-area") {
+    const lines = (try gridLines(ctx, declaration_index, env, 4)) orelse return null;
+    const row_start = lines[0].?;
+    const column_start = lines[1] orelse values.parse.gridLineOmitted(row_start);
+    return .{ .box_style = .{
+        .grid_row_start = .{ .declared = row_start },
+        .grid_column_start = .{ .declared = column_start },
+        .grid_row_end = .{ .declared = lines[2] orelse values.parse.gridLineOmitted(row_start) },
+        .grid_column_end = .{ .declared = lines[3] orelse values.parse.gridLineOmitted(column_start) },
+    } };
 }
 
 pub fn @"column-gap"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"column-gap") {

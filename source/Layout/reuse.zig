@@ -522,6 +522,8 @@ fn takeBlocks(box_gen: *BoxGen, previous: *BoxTree, old_subtree: Subtree.Id, sub
             if (previous.node_to_generated_box.get(n)) |old| switch (old) {
                 .block_ref => |r| if (std.meta.eql(r, old_ref)) {
                     try layout.box_tree.ptr.node_to_generated_box.putNoClobber(new_tree.allocator, n, .{ .block_ref = here });
+                    // A grid container's used tracks go with its box.
+                    if (previous.grid_tracks.fetchRemove(n)) |tracks| try new_tree.grid_tracks.put(new_tree.allocator, n, tracks.value);
                     if (n.value < state.node_range.items.len) state.node_range.items[n.value] = @intCast(state.ranges.items.len);
                 },
                 else => {},

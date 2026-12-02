@@ -67,7 +67,13 @@ pub fn blockElement(box_gen: *BoxGen, node: NodeId, inner_block: BoxStyle.InnerB
                 break :blk .{ .normal = containing_block_size.width };
             } else
                 .{ .normal = containing_block_size.width };
-            var sizes = solveAllSizes(computer, position, layout_width, containing_block_size.height, parent_is_flex_or_grid);
+            // A grid item's containing block is its grid area (CSS Grid 2 §11.1), whose
+            // height is known only when the rows are sized: a percentage height is
+            // `auto` until then (CSS 2.1 §10.5) and resolved by the grid layout.
+            const parent_is_grid = position != .absolute and position != .fixed and
+                (if (box_gen.stacks.block_info.top) |parent_info| parent_info.is_grid_container else false);
+            const containing_height: ?Unit = if (parent_is_grid) null else containing_block_size.height;
+            var sizes = solveAllSizes(computer, position, layout_width, containing_height, parent_is_flex_or_grid);
             form_controls.applyIntrinsicSizes(box_gen.getLayout(), node, &sizes);
             if (!parent_is_flex_or_grid and position != .absolute) {
                 if (box_gen.stacks.block_info.top) |parent| alignToParentTextAlign(&sizes, containing_block_size.width, parent.text_align);
@@ -129,7 +135,12 @@ pub fn blockElement(box_gen: *BoxGen, node: NodeId, inner_block: BoxStyle.InnerB
                         solve.percentage(pct, containing_block_size.width)
                     else if (containing_block_size.height) |h| solve.percentage(pct, h) else @as(i32, -1),
                 };
-                info.grid_area_hash = box_style_specified.grid_area;
+                info.grid_placement = .{
+                    .row_start = box_style_specified.grid_row_start,
+                    .column_start = box_style_specified.grid_column_start,
+                    .row_end = box_style_specified.grid_row_end,
+                    .column_end = box_style_specified.grid_column_end,
+                };
                 // CSS spec: float and clear have no effect on flex/grid items.
                 // Suppress them when parent is a flex or grid container.
                 if (parent_is_flex_or_grid) {
@@ -167,11 +178,13 @@ pub fn setupContainer(box_gen: *BoxGen, inner_block: BoxStyle.InnerBlock, box_st
         info.is_flex_container = true;
         info.flex_is_column = (box_style_specified.flex_direction == .column);
         info.flex_justify = switch (box_style_specified.justify_content) {
-            .flex_start => .flex_start,
+            // `normal` and `stretch` behave as `flex-start` (Flexbox §8.2).
+            .normal, .stretch, .flex_start, .start => .flex_start,
             .center => .center,
-            .flex_end => .flex_end,
+            .flex_end, .end => .flex_end,
             .space_between => .space_between,
-            else => .flex_start,
+            // KNOWN: not distributed in a flex container yet (as `flex-start`).
+            .space_around, .space_evenly => .flex_start,
         };
         info.flex_align = flexAlign(box_style_specified.align_items, box_style_specified.flex_wrap == .wrap_reverse);
         info.flex_gap = solve.length(.px, box_style_specified.column_gap.resolvePx(computer.resolvedFontSizePx(.box_gen), computer.resolvedRootFontSizePx(.box_gen)));
@@ -180,17 +193,24 @@ pub fn setupContainer(box_gen: *BoxGen, inner_block: BoxStyle.InnerBlock, box_st
     if (inner_block == .grid) {
         const info = &box_gen.stacks.block_info.top.?;
         info.is_grid_container = true;
-        info.grid_align_items = box_style_specified.align_items;
-        info.grid_justify_items = box_style_specified.justify_items;
-        info.grid_column_gap = solve.length(.px, box_style_specified.column_gap.resolvePx(computer.resolvedFontSizePx(.box_gen), computer.resolvedRootFontSizePx(.box_gen)));
-        info.grid_row_gap = solve.length(.px, box_style_specified.row_gap.resolvePx(computer.resolvedFontSizePx(.box_gen), computer.resolvedRootFontSizePx(.box_gen)));
-        // Read grid template properties from cascade
-        const grid_tmpl = computer.getSpecifiedValue(.box_gen, .grid_template);
-        const fs = computer.resolvedFontSizePx(.box_gen);
-        const rfs = computer.resolvedRootFontSizePx(.box_gen);
-        info.grid_columns = grid_tmpl.columns.resolveFontRelative(fs, rfs);
-        info.grid_rows = grid_tmpl.rows.resolveFontRelative(fs, rfs);
-        info.grid_areas = grid_tmpl.areas;
+        const template = computer.getSpecifiedValue(.box_gen, .grid_template);
+        const font_size_px = computer.resolvedFontSizePx(.box_gen);
+        const root_font_size_px = computer.resolvedRootFontSizePx(.box_gen);
+        info.grid = .{
+            .column_gap = solve.length(.px, box_style_specified.column_gap.resolvePx(font_size_px, root_font_size_px)),
+            .row_gap = solve.length(.px, box_style_specified.row_gap.resolvePx(font_size_px, root_font_size_px)),
+            .columns = template.columns,
+            .rows = template.rows,
+            .areas = template.areas,
+            .auto_flow = template.auto_flow,
+            .auto_columns = template.auto_columns,
+            .auto_rows = template.auto_rows,
+            .justify_content = box_style_specified.justify_content,
+            .font_size_px = font_size_px,
+            .root_font_size_px = root_font_size_px,
+            .align_items = box_style_specified.align_items,
+            .justify_items = box_style_specified.justify_items,
+        };
     }
 }
 

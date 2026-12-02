@@ -168,6 +168,19 @@ pub fn heightForWidth(env: *const zss.Environment, node: NodeId, width: Unit, mi
     return zss.math.unitsFromFloat(@round(h));
 }
 
+/// The width replaced element `node` has when its width is `auto` and nothing else
+/// sizes it (CSS 2.1 §10.3.2): the natural width; else the natural height through
+/// the natural ratio; else 300px. Null when `node` is no sized replaced element.
+pub fn naturalWidth(env: *const zss.Environment, node: NodeId) ?Unit {
+    if (env.getNodeProperty(.replaced, node) != .object) return null;
+    const upp: f32 = @floatFromInt(units_per_pixel);
+    if (env.getNodeProperty(.natural_width, node)) |w| return zss.math.unitsFromFloat(@round(w * upp));
+    if (env.getNodeProperty(.natural_height, node)) |h| {
+        if (env.getNodeProperty(.natural_ratio, node)) |ratio| return zss.math.unitsFromFloat(@round(h * ratio * upp));
+    }
+    return zss.math.unitsFromFloat(default_width_px * upp);
+}
+
 fn units(v: Unit) f32 {
     return @floatFromInt(v);
 }

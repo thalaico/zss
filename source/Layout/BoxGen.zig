@@ -56,25 +56,48 @@ absolute: Absolute = .{},
 /// Without this, relayoutSubtree only updates block widths and leaves the
 /// inner grid's track sizes stale at the original (wider) container width.
 grid_containers: std.AutoHashMapUnmanaged(GridContainerKey, GridContainerInfo) = .{},
+/// The placement of every grid item that has one (keyed by the item's block; an
+/// item without an entry is auto-placed).
+grid_items: std.AutoHashMapUnmanaged(GridContainerKey, GridItemPlacement) = .{},
 /// Per-flex-container info preserved past initial layout so nested flex
 /// containers can be re-laid-out when their parent grid resolves a smaller
 /// cell width. Without this, relayoutSubtree only updates block widths and
 /// leaves flex item sizes stale at the original (wider) container width.
 flex_containers: std.AutoHashMapUnmanaged(FlexContainerKey, FlexContainerInfo) = .{},
 
+/// The four <grid-line>s of a grid item (`grid-row-start` …, CSS Grid 2 §8.3).
+pub const GridItemPlacement = struct {
+    row_start: zss.values.types.GridLine = .auto,
+    column_start: zss.values.types.GridLine = .auto,
+    row_end: zss.values.types.GridLine = .auto,
+    column_end: zss.values.types.GridLine = .auto,
+
+    pub fn isAuto(self: GridItemPlacement) bool {
+        return self.row_start.kind == .auto and self.column_start.kind == .auto and self.row_end.kind == .auto and self.column_end.kind == .auto;
+    }
+};
+
 pub const GridContainerKey = struct {
     subtree_id: Subtree.Id,
     block_idx: Subtree.Size,
 };
 
+/// What a grid container's layout reads of its computed style (CSS Grid 2 §7):
+/// the box generation records it, `grid.zig` lays the items out from it.
 pub const GridContainerInfo = struct {
-    column_gap: math.Unit,
-    row_gap: math.Unit,
-    columns: zss.values.types.GridTrackList,
-    rows: zss.values.types.GridTrackList,
-    areas: zss.values.types.GridAreas,
-    child_area_hashes: [128]u32,
-    child_count: u8,
+    column_gap: math.Unit = 0,
+    row_gap: math.Unit = 0,
+    columns: ?*const zss.values.types.GridTrackList = null,
+    rows: ?*const zss.values.types.GridTrackList = null,
+    areas: ?*const zss.values.types.GridAreas = null,
+    auto_flow: zss.values.types.GridAutoFlow = .{},
+    auto_columns: ?*const zss.values.types.GridTrackList = null,
+    auto_rows: ?*const zss.values.types.GridTrackList = null,
+    /// `justify-content`: how the columns are distributed (CSS Box Alignment 3 §5).
+    justify_content: zss.values.types.JustifyContent = .normal,
+    /// The container's and the root's font sizes, for `em` / `rem` track sizes.
+    font_size_px: f32 = 16,
+    root_font_size_px: f32 = 16,
     /// `align-items` / `justify-items` (CSS Box Alignment 3 §6.1, §6.2).
     align_items: zss.values.types.AlignItems = .normal,
     justify_items: zss.values.types.AlignItems = .normal,
@@ -129,6 +152,7 @@ pub fn deinit(box_gen: *BoxGen) void {
     box_gen.sct_builder.deinit(allocator);
     box_gen.absolute.deinit(allocator);
     box_gen.grid_containers.deinit(allocator);
+    box_gen.grid_items.deinit(allocator);
     box_gen.flex_containers.deinit(allocator);
 }
 
@@ -532,22 +556,10 @@ pub const BlockInfo = struct {
     flex_wrap: zss.values.types.FlexWrap = .nowrap,
     /// Grid layout container (display: grid)
     is_grid_container: bool = false,
-    /// CSS column-gap for grid containers (in layout units, 4 units = 1px)
-    grid_column_gap: zss.math.Unit = 0,
-    /// CSS row-gap for grid containers (in layout units, 4 units = 1px)
-    grid_row_gap: zss.math.Unit = 0,
-    /// Grid template columns (parsed track list)
-    grid_columns: zss.values.types.GridTrackList = .{},
-    /// Grid template rows (parsed track list)
-    grid_rows: zss.values.types.GridTrackList = .{},
-    /// Grid named areas
-    grid_areas: zss.values.types.GridAreas = .{},
-    /// Grid area placement hash for this block (0 = auto)
-    grid_area_hash: zss.values.types.GridAreaPlacement = 0,
-    /// Grid area hashes for children (populated during child block finalization).
-    /// Index i corresponds to the i-th in-flow child.
-    grid_child_area_hashes: [128]u32 = [_]u32{0} ** 128,
-    grid_child_count: u8 = 0,
+    /// A grid container's style (CSS Grid 2 §7).
+    grid: GridContainerInfo = .{},
+    /// This block's placement as a grid item (§8.3).
+    grid_placement: GridItemPlacement = .{},
     /// CSS float property for this block
     float_side: zss.values.types.Float = .none,
     /// CSS clear property for this block
@@ -566,9 +578,6 @@ pub const BlockInfo = struct {
     /// align-items). See BoxTree.Subtree.Block.align_self for full semantics.
     align_self: zss.values.types.AlignSelf = .auto,
     justify_self: zss.values.types.AlignSelf = .auto,
-    /// A grid container's `align-items` / `justify-items`.
-    grid_align_items: zss.values.types.AlignItems = .normal,
-    grid_justify_items: zss.values.types.AlignItems = .normal,
     /// A float was generated in this BFC root's formatting context:
     /// `bfc.zig` lays the context out when the root is finished.
     bfc_has_floats: bool = false,
@@ -808,24 +817,15 @@ pub fn popFlowBlock(
         if (parent_info.is_flex_container or parent_info.is_grid_container) block_info.is_bfc = true;
     }
 
-    // If the parent is a grid container, record this child's grid-area hash.
-    // The list is indexed by element child in order (grid.zig consumes one
-    // entry per element item): anonymous IFC containers (text runs, which
-    // are auto-placed anonymous items, or inter-element white space) and
-    // out-of-flow children (not grid items, CSS Grid 1 §9) are not counted,
-    // otherwise later children get auto-placed into extra rows instead of
-    // their named areas.
+    // A grid item's placement (CSS Grid 2 §8.3). An anonymous item (a text run) has
+    // none, and an out-of-flow child is no grid item (§9).
     if (box_gen.stacks.block_info.top) |*parent_info| {
-        if (parent_info.is_grid_container) {
-            const subtree_view = layout.box_tree.ptr.getSubtree(box_gen.currentSubtree()).view();
-            const is_ifc = subtree_view.items(.type)[block.index] == .ifc_container;
-            if (!is_ifc and !block_info.out_of_flow) {
-                if (block_info.grid_area_hash != 0) {
-                    if (parent_info.grid_child_count < parent_info.grid_child_area_hashes.len) {
-                        parent_info.grid_child_area_hashes[parent_info.grid_child_count] = block_info.grid_area_hash;
-                    }
-                }
-                parent_info.grid_child_count +|= 1;
+        if (parent_info.is_grid_container and !block_info.out_of_flow) {
+            const key: GridContainerKey = .{ .subtree_id = box_gen.currentSubtree(), .block_idx = block.index };
+            if (block_info.grid_placement.isAuto()) {
+                _ = box_gen.grid_items.remove(key);
+            } else {
+                box_gen.grid_items.put(layout.allocator, key, block_info.grid_placement) catch {};
             }
         }
     }
@@ -850,29 +850,27 @@ pub fn popFlowBlock(
         break :blk height;
     } else if (block_info.is_grid_container) blk: {
         const container_height = block_info.sizes.get(.block_size);
-        // Persist grid template + children info so that if a parent grid later
-        // resizes this block's containing cell, relayout.zig can re-run
-        // grid layout instead of just resizing this block's box. Without this
-        // step nested grids inside narrower outer cells overflow (Wikipedia
-        // .vector-column-end clipping case).
+        // The container's style is kept past box generation: a relayout of the
+        // container at another width (an outer grid or flex item, a shrink-to-fit
+        // box) runs the grid layout again.
         const key = GridContainerKey{
             .subtree_id = box_gen.currentSubtree(),
             .block_idx = block.index,
         };
-        box_gen.grid_containers.put(box_gen.getLayout().allocator, key, .{
-            .column_gap = block_info.grid_column_gap,
-            .row_gap = block_info.grid_row_gap,
-            .columns = block_info.grid_columns,
-            .rows = block_info.grid_rows,
-            .areas = block_info.grid_areas,
-            .child_area_hashes = block_info.grid_child_area_hashes,
-            .child_count = block_info.grid_child_count,
-            .align_items = block_info.grid_align_items,
-            .justify_items = block_info.grid_justify_items,
-        }) catch {};
+        box_gen.grid_containers.put(layout.allocator, key, block_info.grid) catch break :blk 0;
+        // The grid reads the container's node (its used tracks are recorded by
+        // node) and min / max sizes (auto-repeat counts, the rows of an `auto`
+        // height that they limit) before the block is finished.
+        subtree.items(.node)[block.index] = block_info.node;
+        subtree.items(.min_inline_size)[block.index] = block_info.sizes.min_inline_size;
+        subtree.items(.max_inline_size)[block.index] = block_info.sizes.max_inline_size;
+        subtree.items(.min_block_size)[block.index] = block_info.sizes.min_block_size;
+        subtree.items(.max_block_size)[block.index] = block_info.sizes.max_block_size;
         if (block_info.fit_content_available) |available| fitContentWidth(layout, subtree, box_gen.currentSubtree(), block.index, block.skip, &block_info.sizes, available);
         const grid_width = block_info.sizes.get(.inline_size).?;
-        break :blk grid.layoutGridChildren(layout, subtree, block.index, block.skip, grid_width, container_height, block_info.grid_column_gap, block_info.grid_row_gap, block_info.grid_columns, block_info.grid_rows, block_info.grid_areas, &block_info.grid_child_area_hashes, block_info.grid_child_count);
+        // `fitContentWidth` may have run grid layouts that moved the map.
+        const info = box_gen.grid_containers.getPtr(key).?;
+        break :blk grid.layoutGrid(layout, subtree, box_gen.currentSubtree(), block.index, block.skip, grid_width, container_height, info);
     } else if (block_info.table_role == .table)
         // CSS 2.1 §17.5 / CSS Tables 3: columns, the table's used width,
         // cell relayout, rows and positions. Sets the used inline size.

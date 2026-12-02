@@ -22,6 +22,7 @@ fn endMode(box_gen: *BoxGen) void {
 
 pub fn blockElement(box_gen: *BoxGen, node: NodeId, inner_block: BoxTree.BoxStyle.InnerBlock, position: BoxTree.BoxStyle.Position) !void {
     const layout = box_gen.getLayout();
+    const box_style_specified = layout.computer.getSpecifiedValue(.box_gen, .box_style);
     const sizes = flow.solveAllSizes(&layout.computer, position, .{ .normal = layout.viewport.w }, layout.viewport.h, false);
     const stacking_context = rootBlockSolveStackingContext(&layout.computer);
     layout.computer.commitNode(.box_gen);
@@ -42,6 +43,8 @@ pub fn blockElement(box_gen: *BoxGen, node: NodeId, inner_block: BoxTree.BoxStyl
             const box_style = BoxTree.BoxStyle{ .outer = .{ .block = inner_block }, .position = position };
             const ref = try box_gen.pushFlowBlock(box_style, sizes, .normal, stacking_context, node);
             try layout.box_tree.setGeneratedBox(node, .{ .block_ref = ref });
+            // The root element can be a flex or grid container as any other block.
+            flow.setupContainer(box_gen, inner_block, box_style_specified);
             try layout.pushNode();
             return box_gen.beginFlowMode(.root);
         },

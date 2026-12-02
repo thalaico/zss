@@ -324,7 +324,10 @@ pub const BoxStyle = struct {
     flex_shrink: types.FlexFactor,
     flex_basis: types.FlexBasis,
     flex_wrap: types.FlexWrap,
-    grid_area: types.GridAreaPlacement,
+    grid_row_start: types.GridLine,
+    grid_column_start: types.GridLine,
+    grid_row_end: types.GridLine,
+    grid_column_end: types.GridLine,
     /// Not inherited (CSS 2.1 §10.8.1) — it lived in the inherited font
     /// group until s106, so a cell's `middle` leaked into its content.
     vertical_align: types.VerticalAlign,
@@ -349,7 +352,10 @@ pub const BoxStyle = struct {
         .flex_shrink = 1.0,
         .flex_basis = .auto,
         .flex_wrap = .nowrap,
-        .grid_area = 0,
+        .grid_row_start = .auto,
+        .grid_column_start = .auto,
+        .grid_row_end = .auto,
+        .grid_column_end = .auto,
         .vertical_align = .baseline,
         .container_type = .normal,
         .container_name = .none,
@@ -629,15 +635,25 @@ pub const Background = struct {
 /// columns -> grid-template-columns
 /// rows    -> grid-template-rows
 /// areas   -> grid-template-areas
+/// auto_flow    -> grid-auto-flow
+/// auto_columns -> grid-auto-columns
+/// auto_rows    -> grid-auto-rows
+/// A null pointer is `none` (the templates) or `auto` (the implicit track sizes).
 pub const GridTemplate = struct {
-    columns: types.GridTrackList,
-    rows: types.GridTrackList,
-    areas: types.GridAreas,
+    columns: ?*const types.GridTrackList,
+    rows: ?*const types.GridTrackList,
+    areas: ?*const types.GridAreas,
+    auto_flow: types.GridAutoFlow,
+    auto_columns: ?*const types.GridTrackList,
+    auto_rows: ?*const types.GridTrackList,
 
     pub const initial_values = GridTemplate{
-        .columns = .{},
-        .rows = .{},
-        .areas = .{},
+        .columns = null,
+        .rows = null,
+        .areas = null,
+        .auto_flow = .{},
+        .auto_columns = null,
+        .auto_rows = null,
     };
 };
 

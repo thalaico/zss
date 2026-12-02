@@ -336,6 +336,9 @@ fn completeComputedValues(sc: *StyleComputer, comptime stage: Stage) void {
     }
     if (cur.z_index == null) cur.z_index = sc.getSpecifiedValue(stage, .z_index);
     if (cur.border_styles == null) cur.border_styles = sc.getSpecifiedValue(stage, .border_styles);
+    // The grid properties keep their font-relative lengths (a track list is shared
+    // by the elements that declare it): who reads them resolves `em` / `rem`.
+    if (cur.grid_template == null) cur.grid_template = sc.getSpecifiedValue(stage, .grid_template);
 }
 
 /// Finish the per-element table after box generation (CSS-CASCADE-4 §4.4:

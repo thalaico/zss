@@ -219,7 +219,8 @@ fn relayoutContentAuto(layout: *Layout, subtree: Subtree.View, subtree_id: Subtr
     }
 
     if (layout.box_gen.grid_containers.getPtr(.{ .subtree_id = subtree_id, .block_idx = index })) |info| {
-        const height = grid.layoutGridChildrenInSubtree(layout, subtree, subtree_id, index, skip, content_w, null, info.column_gap, info.row_gap, info.columns, info.rows, info.areas, &info.child_area_hashes, info.child_count);
+        const container_height: ?Unit = if (subtree.items(.intrinsic)[index].height_auto) null else bo.content_size.h;
+        const height = grid.layoutGrid(layout, subtree, subtree_id, index, skip, content_w, container_height, info);
         if (subtree.items(.intrinsic)[index].height_auto) setAutoHeight(subtree, index, height);
         return;
     }
@@ -297,6 +298,39 @@ pub fn resolvePercentHeights(layout: *Layout, subtree: Subtree.View, subtree_id:
         } else resolvePercentHeights(layout, subtree, subtree_id, child);
     }
     if (any) _ = flow.offsetChildBlocks(subtree, index, skip, bo.content_size.w, positioningEdge(subtree, index), layout.box_tree.ptr);
+}
+
+/// Block `index` got a definite content height from the grid it is an item of (a
+/// stretched item, or a percentage height resolved against its grid area): what
+/// depends on that height inside it is laid out for it. A flex or grid container
+/// lays its items out again in the definite height; any other block resolves its
+/// children's percentage heights.
+pub fn contentHeightBecameDefinite(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id, index: Subtree.Size) void {
+    if (layout.box_gen.grid_containers.contains(.{ .subtree_id = subtree_id, .block_idx = index }) or
+        layout.box_gen.flex_containers.contains(.{ .subtree_id = subtree_id, .block_idx = index }))
+    {
+        // `relayoutContentAuto` gives a container its definite height only when the
+        // height is not `auto`.
+        const height = subtree.items(.box_offsets)[index].content_size.h;
+        const was_auto = subtree.items(.intrinsic)[index].height_auto;
+        subtree.items(.intrinsic)[index].height_auto = false;
+        relayoutContentAuto(layout, subtree, subtree_id, index, subtree.items(.box_offsets)[index].content_size.w);
+        subtree.items(.intrinsic)[index].height_auto = was_auto;
+        setContentHeight(subtree, index, height);
+        return;
+    }
+    resolvePercentHeights(layout, subtree, subtree_id, index);
+}
+
+/// Block `index` has a height that depends on a base not known (again): a grid item
+/// with a percentage height, or a math function with one, before its rows are
+/// sized. It takes its content's height, as `auto` does (CSS 2.1 §10.5), at its
+/// current width.
+pub fn heightAsAuto(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id, index: Subtree.Size) void {
+    unresolvePercentHeights(layout, subtree, subtree_id, index);
+    subtree.items(.intrinsic)[index].height_auto = true;
+    relayoutContent(layout, subtree, subtree_id, index, subtree.items(.box_offsets)[index].content_size.w);
+    subtree.items(.intrinsic)[index].height_auto = false;
 }
 
 /// The inverse: block `index` is measured for its natural height again, so the

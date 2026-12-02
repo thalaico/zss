@@ -69,6 +69,14 @@ url_texts: std.AutoHashMapUnmanaged(UrlId, []const u8) = .empty,
 url_text_images: std.StringHashMapUnmanaged(zss.Images.Handle) = .empty,
 /// Every gradient a declaration named, once each (by its canonical text).
 gradients: std.StringHashMapUnmanaged(*const zss.values.types.Gradient) = .empty,
+/// Grid identifiers (line and area names): `grid_idents.items[id - 1]` is the name of
+/// `id`.
+grid_idents: std.ArrayListUnmanaged([]const u8) = .empty,
+grid_ident_ids: std.StringHashMapUnmanaged(zss.values.types.GridIdent) = .empty,
+/// Every grid track list and `grid-template-areas` value a declaration named, once
+/// each (by its canonical text).
+grid_track_lists: std.StringHashMapUnmanaged(*const zss.values.types.GridTrackList) = .empty,
+grid_areas: std.StringHashMapUnmanaged(*const zss.values.types.GridAreas) = .empty,
 
 /// Viewport dimensions in CSS pixels, used for @media query evaluation.
 /// Set to 0 to disable media query filtering (all @media blocks included).
@@ -270,6 +278,29 @@ pub fn deinit(env: *Environment) void {
             env.allocator.free(entry.key_ptr.*);
         }
         env.gradients.deinit(env.allocator);
+    }
+    {
+        for (env.grid_idents.items) |name| env.allocator.free(name);
+        env.grid_idents.deinit(env.allocator);
+        env.grid_ident_ids.deinit(env.allocator);
+        var lists = env.grid_track_lists.iterator();
+        while (lists.next()) |entry| {
+            const list = entry.value_ptr.*;
+            env.allocator.free(list.leading);
+            env.allocator.free(list.repeated);
+            env.allocator.free(list.trailing);
+            env.allocator.free(list.names);
+            env.allocator.destroy(list);
+            env.allocator.free(entry.key_ptr.*);
+        }
+        env.grid_track_lists.deinit(env.allocator);
+        var areas = env.grid_areas.iterator();
+        while (areas.next()) |entry| {
+            env.allocator.free(entry.value_ptr.*.areas);
+            env.allocator.destroy(entry.value_ptr.*);
+            env.allocator.free(entry.key_ptr.*);
+        }
+        env.grid_areas.deinit(env.allocator);
     }
     {
         var it = env.url_texts.valueIterator();
@@ -731,6 +762,93 @@ pub fn internGradient(env: *Environment, gradient: zss.values.types.Gradient) !*
     errdefer env.allocator.free(stops);
     const copy = try env.allocator.create(zss.values.types.Gradient);
     copy.* = .{ .repeating = gradient.repeating, .direction = gradient.direction, .stops = stops };
+    entry.key_ptr.* = owned_key;
+    entry.value_ptr.* = copy;
+    return copy;
+}
+
+/// The id of the grid identifier `name` (a line or an area name; case-sensitive),
+/// interning it. Null when the table is full.
+pub fn internGridIdent(env: *Environment, name: []const u8) !?zss.values.types.GridIdent {
+    if (env.grid_ident_ids.get(name)) |id| return id;
+    if (env.grid_idents.items.len >= std.math.maxInt(zss.values.types.GridIdent)) return null;
+    const owned = try env.allocator.dupe(u8, name);
+    errdefer env.allocator.free(owned);
+    try env.grid_idents.append(env.allocator, owned);
+    errdefer _ = env.grid_idents.pop();
+    const id: zss.values.types.GridIdent = @intCast(env.grid_idents.items.len);
+    try env.grid_ident_ids.put(env.allocator, owned, id);
+    return id;
+}
+
+/// The id of the grid identifier `name` if some declaration has named it.
+pub fn findGridIdent(env: *const Environment, name: []const u8) ?zss.values.types.GridIdent {
+    return env.grid_ident_ids.get(name);
+}
+
+/// The name of a grid identifier.
+pub fn gridIdentText(env: *const Environment, id: zss.values.types.GridIdent) []const u8 {
+    if (id == 0 or id > env.grid_idents.items.len) return "";
+    return env.grid_idents.items[id - 1];
+}
+
+/// The environment's copy of the track list `list`: equal lists are one object, which
+/// lives as long as the environment (declared values point at it).
+pub fn internGridTrackList(env: *Environment, list: zss.values.types.GridTrackList) !*const zss.values.types.GridTrackList {
+    const T = zss.values.types.GridTrackList;
+    var key: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer key.deinit(env.allocator);
+    const w = key.writer(env.allocator);
+    try w.print("{s}", .{@tagName(list.auto_repeat)});
+    for ([_][]const zss.values.types.GridTrackSize{ list.leading, list.repeated, list.trailing }) |section| {
+        try w.writeAll("/");
+        for (section) |track| try w.print("{any},{any},{any};", .{ track.min, track.max, track.fit_content });
+    }
+    for (list.names) |name| try w.print("[{d} {s} {d}]", .{ name.name, @tagName(name.section), name.line });
+    const entry = try env.grid_track_lists.getOrPut(env.allocator, key.items);
+    if (entry.found_existing) {
+        key.deinit(env.allocator);
+        return entry.value_ptr.*;
+    }
+    errdefer env.grid_track_lists.removeByPtr(entry.key_ptr);
+    const owned_key = try key.toOwnedSlice(env.allocator);
+    errdefer env.allocator.free(owned_key);
+    const leading = try env.allocator.dupe(zss.values.types.GridTrackSize, list.leading);
+    errdefer env.allocator.free(leading);
+    const repeated = try env.allocator.dupe(zss.values.types.GridTrackSize, list.repeated);
+    errdefer env.allocator.free(repeated);
+    const trailing = try env.allocator.dupe(zss.values.types.GridTrackSize, list.trailing);
+    errdefer env.allocator.free(trailing);
+    const names = try env.allocator.dupe(T.LineName, list.names);
+    errdefer env.allocator.free(names);
+    const copy = try env.allocator.create(T);
+    copy.* = .{ .leading = leading, .auto_repeat = list.auto_repeat, .repeated = repeated, .trailing = trailing, .names = names };
+    entry.key_ptr.* = owned_key;
+    entry.value_ptr.* = copy;
+    return copy;
+}
+
+/// The environment's copy of the `grid-template-areas` value `value` (as
+/// `internGridTrackList`).
+pub fn internGridAreas(env: *Environment, value: zss.values.types.GridAreas) !*const zss.values.types.GridAreas {
+    const T = zss.values.types.GridAreas;
+    var key: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer key.deinit(env.allocator);
+    const w = key.writer(env.allocator);
+    try w.print("{d}x{d}", .{ value.rows, value.columns });
+    for (value.areas) |area| try w.print("|{d} {d} {d} {d} {d}", .{ area.name, area.row_start, area.row_end, area.column_start, area.column_end });
+    const entry = try env.grid_areas.getOrPut(env.allocator, key.items);
+    if (entry.found_existing) {
+        key.deinit(env.allocator);
+        return entry.value_ptr.*;
+    }
+    errdefer env.grid_areas.removeByPtr(entry.key_ptr);
+    const owned_key = try key.toOwnedSlice(env.allocator);
+    errdefer env.allocator.free(owned_key);
+    const areas = try env.allocator.dupe(T.Area, value.areas);
+    errdefer env.allocator.free(areas);
+    const copy = try env.allocator.create(T);
+    copy.* = .{ .rows = value.rows, .columns = value.columns, .areas = areas };
     entry.key_ptr.* = owned_key;
     entry.value_ptr.* = copy;
     return copy;

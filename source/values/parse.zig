@@ -949,6 +949,10 @@ pub fn justifyContent(ctx: *Context) ?types.JustifyContent {
         .{ "center", .center },
         .{ "space-between", .space_between },
         .{ "space-around", .space_around },
+        .{ "space-evenly", .space_evenly },
+        .{ "start", .start },
+        .{ "end", .end },
+        .{ "stretch", .stretch },
     });
 }
 
@@ -2135,325 +2139,605 @@ test "value parsers" {
 }
 
 
-// --- CSS Grid value parsers ---
+// --- CSS Grid value parsers (CSS Grid Layout 2) ---
 
-/// Hash an identifier at a Location using FNV-1a (case-insensitive).
-fn hashIdentAtLocation(ctx: *Context, loc: Location) u32 {
-    var it = ctx.source_code.identTokenIterator(loc);
-    var h: u32 = 2166136261;
-    while (it.next()) |codepoint| {
-        // Case-insensitive: lowercase ASCII
-        const byte: u8 = if (codepoint >= 'A' and codepoint <= 'Z')
-            @intCast(codepoint + 32)
-        else if (codepoint <= 0x7F)
-            @intCast(codepoint)
-        else
-            @intCast(codepoint & 0xFF);
-        h ^= byte;
-        h *%= 16777619;
-    }
-    return h;
+fn isSlash(ctx: *const Context, item: Context.Item) bool {
+    return item.tag == .token_delim and ctx.source_code.text[@intFromEnum(item.index.location(ctx.ast))] == '/';
 }
 
-/// Hash a string token's contents using FNV-1a (case-insensitive).
-fn hashStringAtLocation(ctx: *Context, loc: Location) u32 {
-    var it = ctx.source_code.stringTokenIterator(loc);
-    var h: u32 = 2166136261;
-    while (it.next()) |codepoint| {
-        const byte: u8 = if (codepoint >= 'A' and codepoint <= 'Z')
-            @intCast(codepoint + 32)
-        else if (codepoint <= 0x7F)
-            @intCast(codepoint)
-        else
-            @intCast(codepoint & 0xFF);
-        h ^= byte;
-        h *%= 16777619;
-    }
-    return h;
+/// A `/` between the parts of a grid shorthand.
+pub fn slash(ctx: *Context) bool {
+    const item = ctx.next() orelse return false;
+    if (isSlash(ctx, item)) return true;
+    ctx.resetPoint(item.index);
+    return false;
 }
 
-/// Parse a single grid track size: auto | min-content | max-content | <length> | <percentage> | <number>fr | minmax(...)
-fn gridTrackSize(ctx: *Context) ?types.GridTrackSize {
-    const save = ctx.savePoint();
-    // Try keywords
-    if (keyword(ctx, enum { auto, min_content, max_content }, &.{
+const GridIdentKind = enum { auto, span, reserved };
+
+/// What an identifier is in a grid value: `auto`, `span`, a keyword that is no
+/// <custom-ident> there (the CSS-wide keywords and `default`), or null for a name.
+fn gridKeyword(ctx: *const Context, location: Location) ?GridIdentKind {
+    return ctx.source_code.mapIdentifierValue(location, GridIdentKind, &.{
         .{ "auto", .auto },
-        .{ "min-content", .min_content },
-        .{ "max-content", .max_content },
-    })) |kw| {
-        return switch (kw) {
-            .auto => .{ .kind = .auto },
-            .min_content => .{ .kind = .min_content },
-            .max_content => .{ .kind = .max_content },
-        };
-    }
-    // Try minmax() function
-    const item = ctx.next() orelse return null;
-    if (item.tag == .function) {
-        const fn_loc = item.index.location(ctx.ast);
-        if (ctx.source_code.mapIdentifierValue(fn_loc, enum { minmax }, &.{
-            .{ "minmax", .minmax },
-        })) |_| {
-            // Enter function argument sequence
-            const state = ctx.enterSequence(item.index);
-            defer ctx.resetState(state);
-
-            // Parse minmax(min, max)
-            const min_val = gridTrackSize(ctx) orelse {
-                ctx.resetPoint(save);
-                return null;
-            };
-            // Expect comma
-            const comma = ctx.next() orelse {
-                ctx.resetPoint(save);
-                return null;
-            };
-            if (comma.tag != .token_comma) {
-                ctx.resetPoint(save);
-                return null;
-            }
-            const max_val = gridTrackSize(ctx) orelse {
-                ctx.resetPoint(save);
-                return null;
-            };
-            return types.GridTrackSize{
-                .kind = .minmax,
-                .value = min_val.value,
-                .value_unit = min_val.value_unit,
-                .max_kind = max_val.kind,
-                .max_value = max_val.value,
-                .max_value_unit = max_val.value_unit,
-            };
-        }
-        ctx.resetPoint(save);
-        return null;
-    }
-    ctx.resetPoint(save);
-    // Try <dimension> (length with units) for fr or fixed
-    if (parseFrOrLength(ctx)) |result| return result;
-    // Try bare 0 (integer)
-    if (integer(ctx)) |val| {
-        if (val == 0) return types.GridTrackSize.initFixed(0);
-    }
-    ctx.resetPoint(save);
-    return null;
+        .{ "span", .span },
+        .{ "initial", .reserved },
+        .{ "inherit", .reserved },
+        .{ "unset", .reserved },
+        .{ "revert", .reserved },
+        .{ "revert-layer", .reserved },
+        .{ "default", .reserved },
+    });
 }
 
-/// Parse a dimension token as either fr or a length in layout units.
-fn parseFrOrLength(ctx: *Context) ?types.GridTrackSize {
+/// The id of the identifier at `location` as a line or area name (case-sensitive).
+fn internGridIdentAt(ctx: *const Context, env: *Environment, location: Location) !?types.GridIdent {
+    const name = try ctx.source_code.copyIdentifier(location, .{ .allocator = env.allocator });
+    defer env.allocator.free(name);
+    return env.internGridIdent(name);
+}
+
+/// <flex [0,∞]>: a dimension in `fr`.
+fn gridFlex(ctx: *Context) ?f32 {
     const item = ctx.next() orelse return null;
-    if (item.tag == .token_dimension) {
-        const index = item.index;
-        var children = index.children(ctx.ast);
-        const unit_index = children.nextSkipSpaces(ctx.ast).?;
-        const number: f32 = index.extra(ctx.ast).number orelse blk: {
-            const int_val = index.extra(ctx.ast).integer orelse {
-                ctx.resetPoint(item.index);
-                return null;
-            };
-            break :blk @floatFromInt(int_val);
-        };
-        const unit = unit_index.extra(ctx.ast).unit orelse {
-            // Check for 'fr' unit which isn't a standard CSS unit
-            const loc = unit_index.location(ctx.ast);
-            if (ctx.source_code.identifierEqlIgnoreCase(loc, "fr")) {
-                return types.GridTrackSize.initFr(number);
-            }
-            ctx.resetPoint(item.index);
-            return null;
-        };
-        const px: f32 = switch (unit) {
-            .em => return types.GridTrackSize.initFontRelative(.em, number),
-            .rem => return types.GridTrackSize.initFontRelative(.rem, number),
-            else => absLength(ctx, unit, number),
-        };
-        return types.GridTrackSize.initFixed(pxToUnits(px));
+    if (item.tag == .token_dimension) flex: {
+        var children = item.index.children(ctx.ast);
+        const unit_index = children.nextSkipSpaces(ctx.ast) orelse break :flex;
+        if (unit_index.extra(ctx.ast).unit != null) break :flex;
+        if (!ctx.source_code.identifierEqlIgnoreCase(unit_index.location(ctx.ast), "fr")) break :flex;
+        const extra = item.index.extra(ctx.ast);
+        const number: f32 = extra.number orelse @floatFromInt(extra.integer orelse break :flex);
+        if (number < 0) break :flex;
+        return number;
     }
     ctx.resetPoint(item.index);
     return null;
 }
 
-/// Parse grid-template-columns or grid-template-rows: <track-size>+
-pub fn gridTrackList(ctx: *Context) ?types.GridTrackList {
-    var result = types.GridTrackList{};
-    // Parse track sizes until we hit '/' or end
-    while (result.count < types.MAX_GRID_TRACKS) {
-        const save = ctx.savePoint();
-        // Stop at '/' (used in grid-template shorthand)
-        const item = ctx.next() orelse break;
-        if (item.tag == .token_delim) {
-            // Check for '/'
-            ctx.resetPoint(save);
-            break;
-        }
-        ctx.resetPoint(save);
-        // Try to parse a track size
-        const track = gridTrackSize(ctx) orelse break;
-        result.tracks[result.count] = track;
-        result.count += 1;
+/// <track-breadth> = <length-percentage [0,∞]> | <flex [0,∞]> | min-content |
+/// max-content | auto; without the <flex> it is an <inflexible-breadth> (§7.2).
+fn gridBreadth(ctx: *Context, flexible: bool) ?types.GridBreadth {
+    if (keyword(ctx, types.GridBreadth, &.{
+        .{ "auto", .auto },
+        .{ "min-content", .min_content },
+        .{ "max-content", .max_content },
+    })) |breadth| return breadth;
+    if (flexible) {
+        if (gridFlex(ctx)) |factor| return .{ .fr = factor };
     }
-    if (result.count == 0) return null;
-    return result;
+    if (nonNegativeLengthPercentage(ctx, types.LengthPercentage)) |size| return .{ .size = size };
+    return null;
 }
 
-/// Parse grid-template-areas: <string>+
-/// Each string is one row. Area names within a string are space-separated.
-pub fn gridAreas(ctx: *Context) ?types.GridAreas {
-    var result = types.GridAreas{};
-    var row: u8 = 0;
-    var max_cols: u8 = 0;
-    while (row < types.MAX_GRID_TRACKS) {
-        const loc = string(ctx) orelse break;
-        // Parse the area names from this row string
-        var col: u8 = 0;
-        var it = ctx.source_code.stringTokenIterator(loc);
-        var name_start: bool = false;
-        var name_hash: u32 = 2166136261;
-        while (it.next()) |codepoint| {
-            if (codepoint == ' ' or codepoint == '\t') {
-                if (name_start) {
-                    // End of name
-                    if (name_hash != 2166136261 and col < types.MAX_GRID_TRACKS) {
-                        addAreaCell(&result, row, col, name_hash);
-                        col += 1;
-                    }
-                    name_start = false;
-                    name_hash = 2166136261;
-                }
-            } else {
-                name_start = true;
-                if (codepoint == '.') {
-                    // Dot = unnamed cell
-                    if (col < types.MAX_GRID_TRACKS) col += 1;
-                    name_start = false;
-                    name_hash = 2166136261;
-                } else {
-                    // Hash the character (case-insensitive)
-                    const byte: u8 = if (codepoint >= 'A' and codepoint <= 'Z')
-                        @intCast(codepoint + 32)
-                    else if (codepoint <= 0x7F)
-                        @intCast(codepoint)
-                    else
-                        @intCast(codepoint & 0xFF);
-                    name_hash ^= byte;
-                    name_hash *%= 16777619;
-                }
-            }
+/// <track-size> = <track-breadth> | minmax( <inflexible-breadth> , <track-breadth> ) |
+/// fit-content( <length-percentage [0,∞]> ). Consumes nothing on failure.
+pub fn gridTrackSize(ctx: *Context) ?types.GridTrackSize {
+    const save = ctx.savePoint();
+    if (gridBreadth(ctx, true)) |breadth| return types.GridTrackSize.fromBreadth(breadth);
+    const item = ctx.next() orelse return null;
+    if (item.tag == .function) function: {
+        const Function = enum { minmax, fit_content };
+        const function = ctx.source_code.mapIdentifierValue(item.index.location(ctx.ast), Function, &.{
+            .{ "minmax", .minmax },
+            .{ "fit-content", .fit_content },
+        }) orelse break :function;
+        const state = ctx.enterSequence(item.index);
+        defer ctx.resetState(state);
+        switch (function) {
+            .minmax => {
+                const min = gridBreadth(ctx, false) orelse break :function;
+                const comma = ctx.next() orelse break :function;
+                if (comma.tag != .token_comma) break :function;
+                const max = gridBreadth(ctx, true) orelse break :function;
+                if (!ctx.empty()) break :function;
+                return .{ .min = min, .max = max };
+            },
+            .fit_content => {
+                const limit = nonNegativeLengthPercentage(ctx, types.LengthPercentage) orelse break :function;
+                if (!ctx.empty()) break :function;
+                return .{ .min = .auto, .max = .max_content, .fit_content = limit };
+            },
         }
-        // Final name in row
-        if (name_start and name_hash != 2166136261 and col < types.MAX_GRID_TRACKS) {
-            addAreaCell(&result, row, col, name_hash);
-            col += 1;
-        }
-        if (col > max_cols) max_cols = col;
-        row += 1;
     }
-    if (row == 0) return null;
-    return result;
+    ctx.resetPoint(save);
+    return null;
 }
 
-/// Add a cell to the grid area map. If the name_hash already has an entry, extend it.
-/// Otherwise create a new entry.
-fn addAreaCell(areas: *types.GridAreas, row: u8, col: u8, name_hash: u32) void {
-    // Look for existing entry with same hash
-    for (areas.entries[0..areas.count]) |*entry| {
-        if (entry.name_hash == name_hash) {
-            // Extend the area to include this cell
-            if (row < entry.row_start) entry.row_start = row;
-            if (row + 1 > entry.row_end) entry.row_end = row + 1;
-            if (col < entry.col_start) entry.col_start = col;
-            if (col + 1 > entry.col_end) entry.col_end = col + 1;
-            return;
-        }
-    }
-    // New area
-    if (areas.count < types.MAX_GRID_AREAS) {
-        areas.entries[areas.count] = .{
-            .name_hash = name_hash,
-            .row_start = row,
-            .row_end = row + 1,
-            .col_start = col,
-            .col_end = col + 1,
-        };
-        areas.count += 1;
-    }
+/// <fixed-size> (§7.2): a track size whose min or max sizing function is a
+/// <length-percentage> — the only sizes allowed beside or in an auto-repeat.
+fn gridIsFixedSize(track: types.GridTrackSize) bool {
+    if (track.fit_content != null) return false;
+    return track.min == .size or track.max == .size;
 }
 
-/// Parse grid-template shorthand: [<area-strings>? <row-tracks>] / <column-tracks>
-/// Wikipedia uses: grid-template: min-content 1fr min-content / 12.25rem minmax(0, 1fr)
-pub fn gridTemplate(ctx: *Context) ?struct { rows: types.GridTrackList, columns: types.GridTrackList, areas: types.GridAreas } {
-    // Try parsing areas first (strings interleaved with row sizes)
-    var rows = types.GridTrackList{};
-    var areas = types.GridAreas{};
-    // Parse row tracks (and possible area strings) before '/'
-    while (rows.count < types.MAX_GRID_TRACKS) {
-        const save = ctx.savePoint();
-        // Check for area string (e.g., 'siteNotice siteNotice')
-        if (string(ctx)) |loc| {
-            // Parse area names from this row string
-            var col: u8 = 0;
-            var sit = ctx.source_code.stringTokenIterator(loc);
-            var name_started: bool = false;
-            var name_h: u32 = 2166136261;
-            while (sit.next()) |codepoint| {
-                if (codepoint == ' ' or codepoint == '\t') {
-                    if (name_started) {
-                        if (name_h != 2166136261 and col < types.MAX_GRID_TRACKS) {
-                            addAreaCell(&areas, rows.count, col, name_h);
-                            col += 1;
-                        }
-                        name_started = false;
-                        name_h = 2166136261;
-                    }
-                } else {
-                    name_started = true;
-                    if (codepoint == '.') {
-                        if (col < types.MAX_GRID_TRACKS) col += 1;
-                        name_started = false;
-                        name_h = 2166136261;
-                    } else {
-                        const byte: u8 = if (codepoint >= 'A' and codepoint <= 'Z')
-                            @intCast(codepoint + 32)
-                        else if (codepoint <= 0x7F)
-                            @intCast(codepoint)
-                        else
-                            @intCast(codepoint & 0xFF);
-                        name_h ^= byte;
-                        name_h *%= 16777619;
-                    }
-                }
+const GridTrackListBuilder = struct {
+    allocator: Allocator,
+    sections: [3]std.ArrayListUnmanaged(types.GridTrackSize) = .{ .empty, .empty, .empty },
+    names: std.ArrayListUnmanaged(types.GridTrackList.LineName) = .empty,
+    auto_repeat: types.GridTrackList.AutoRepeat = .none,
+    section: types.GridTrackList.Section = .leading,
+
+    fn deinit(b: *GridTrackListBuilder) void {
+        for (&b.sections) |*section| section.deinit(b.allocator);
+        b.names.deinit(b.allocator);
+    }
+
+    fn current(b: *GridTrackListBuilder) *std.ArrayListUnmanaged(types.GridTrackSize) {
+        return &b.sections[@intFromEnum(b.section)];
+    }
+
+    fn total(b: *const GridTrackListBuilder) usize {
+        return b.sections[0].items.len + b.sections[1].items.len + b.sections[2].items.len;
+    }
+
+    fn addName(b: *GridTrackListBuilder, name: types.GridIdent) !void {
+        try b.names.append(b.allocator, .{ .name = name, .section = b.section, .line = @intCast(b.current().items.len) });
+    }
+
+    fn finish(b: *GridTrackListBuilder, env: *Environment) !?*const types.GridTrackList {
+        if (b.total() == 0) return null;
+        // §7.2.3.2: beside an auto-repeat every track has a fixed size.
+        if (b.auto_repeat != .none) {
+            for (b.sections) |section| {
+                for (section.items) |track| if (!gridIsFixedSize(track)) return null;
             }
-            // Final name in row
-            if (name_started and name_h != 2166136261 and col < types.MAX_GRID_TRACKS) {
-                addAreaCell(&areas, rows.count, col, name_h);
-            }
-            // After area string, optionally parse a row track size
-            rows.tracks[rows.count] = gridTrackSize(ctx) orelse .{ .kind = .auto };
-            rows.count += 1;
+        }
+        return try env.internGridTrackList(.{
+            .leading = b.sections[0].items,
+            .auto_repeat = b.auto_repeat,
+            .repeated = b.sections[1].items,
+            .trailing = b.sections[2].items,
+            .names = b.names.items,
+        });
+    }
+};
+
+/// <line-names> = '[' <custom-ident>* ']' at `block`, added at the builder's current line.
+fn gridLineNames(ctx: *Context, env: *Environment, block: Ast.Index, builder: *GridTrackListBuilder) !bool {
+    const state = ctx.enterSequence(block);
+    defer ctx.resetState(state);
+    while (ctx.next()) |item| {
+        if (item.tag != .token_ident) return false;
+        const location = item.index.location(ctx.ast);
+        if (gridKeyword(ctx, location) != null) return false;
+        const name = (try internGridIdentAt(ctx, env, location)) orelse return false;
+        try builder.addName(name);
+    }
+    return true;
+}
+
+/// The arguments of `repeat()` (§7.2.3): `<integer [1,∞]> | auto-fill | auto-fit`, a
+/// comma, then `[ <line-names>? <track-size> ]+ <line-names>?`.
+fn gridRepeat(ctx: *Context, env: *Environment, function: Ast.Index, builder: *GridTrackListBuilder) !bool {
+    const state = ctx.enterSequence(function);
+    defer ctx.resetState(state);
+    const Count = union(enum) { integer: usize, auto: types.GridTrackList.AutoRepeat };
+    const count: Count = if (integer(ctx)) |n| blk: {
+        if (n < 1) return false;
+        break :blk .{ .integer = @intCast(n) };
+    } else if (keyword(ctx, types.GridTrackList.AutoRepeat, &.{
+        .{ "auto-fill", .auto_fill },
+        .{ "auto-fit", .auto_fit },
+    })) |auto| .{ .auto = auto } else return false;
+    const comma = ctx.next() orelse return false;
+    if (comma.tag != .token_comma) return false;
+
+    // One repetition, with its line names relative to its first line.
+    var one: GridTrackListBuilder = .{ .allocator = builder.allocator };
+    defer one.deinit();
+    while (ctx.next()) |item| {
+        if (item.tag == .simple_block_square) {
+            if (!try gridLineNames(ctx, env, item.index, &one)) return false;
             continue;
         }
-        // Check for '/' delimiter
-        const item = ctx.next() orelse break;
-        if (item.tag == .token_delim) {
-            // Assume it's '/' — move to column parsing
-            break;
-        }
-        ctx.resetPoint(save);
-        // Try to parse a row track size
-        const track = gridTrackSize(ctx) orelse break;
-        rows.tracks[rows.count] = track;
-        rows.count += 1;
+        ctx.resetPoint(item.index);
+        const track = gridTrackSize(ctx) orelse return false;
+        try one.current().append(one.allocator, track);
     }
-    // Parse column tracks after '/'. If there is no '/', columns is empty (auto-sized).
-    const columns = gridTrackList(ctx) orelse types.GridTrackList{};
-    return .{ .rows = rows, .columns = columns, .areas = areas };
+    const tracks = one.sections[0].items;
+    if (tracks.len == 0) return false;
+
+    switch (count) {
+        .integer => |n| {
+            const room = types.grid_max_tracks -| builder.total();
+            const repetitions = @min(n, room / tracks.len);
+            for (0..repetitions) |_| {
+                const base = builder.current().items.len;
+                for (one.names.items) |name| try builder.names.append(builder.allocator, .{ .name = name.name, .section = builder.section, .line = @intCast(base + name.line) });
+                try builder.current().appendSlice(builder.allocator, tracks);
+            }
+        },
+        .auto => |auto| {
+            // §7.2.3.2: at most one auto-repeat in a track list.
+            if (builder.auto_repeat != .none) return false;
+            builder.auto_repeat = auto;
+            builder.section = .repeated;
+            for (one.names.items) |name| try builder.names.append(builder.allocator, .{ .name = name.name, .section = .repeated, .line = name.line });
+            try builder.current().appendSlice(builder.allocator, tracks);
+            builder.section = .trailing;
+        },
+    }
+    return true;
 }
 
-/// Parse grid-area: <ident> (the area name)
-pub fn gridAreaPlacement(ctx: *Context) ?types.GridAreaPlacement {
-    const loc = identifier(ctx) orelse return null;
-    return hashIdentAtLocation(ctx, loc);
+pub const GridTrackListOptions = struct {
+    /// <explicit-track-list> (in the `grid-template` shorthand): no `repeat()`.
+    repeat: bool = true,
+};
+
+/// <track-list> | <auto-track-list> (§7.2), up to the end of the value or a `/` (left
+/// unread). Null when there is no valid track list; `subgrid` is not supported.
+pub fn gridTrackList(ctx: *Context, env: *Environment, options: GridTrackListOptions) !?*const types.GridTrackList {
+    var builder: GridTrackListBuilder = .{ .allocator = env.allocator };
+    defer builder.deinit();
+    while (ctx.next()) |item| {
+        switch (item.tag) {
+            .simple_block_square => {
+                if (!try gridLineNames(ctx, env, item.index, &builder)) return null;
+                continue;
+            },
+            .function => if (ctx.source_code.mapIdentifierValue(item.index.location(ctx.ast), bool, &.{.{ "repeat", true }}) != null) {
+                if (!options.repeat) return null;
+                if (!try gridRepeat(ctx, env, item.index, &builder)) return null;
+                continue;
+            },
+            else => {},
+        }
+        ctx.resetPoint(item.index);
+        if (isSlash(ctx, item)) break;
+        const track = gridTrackSize(ctx) orelse break;
+        if (builder.total() >= types.grid_max_tracks) continue;
+        try builder.current().append(builder.allocator, track);
+    }
+    return builder.finish(env);
 }
+
+/// `grid-auto-rows` / `grid-auto-columns`: <track-size>+ (§7.6). Null when there is
+/// none; a null pointer is a single `auto`.
+pub fn gridAutoTracks(ctx: *Context, env: *Environment) !??*const types.GridTrackList {
+    var tracks: std.ArrayListUnmanaged(types.GridTrackSize) = .empty;
+    defer tracks.deinit(env.allocator);
+    while (gridTrackSize(ctx)) |track| {
+        if (tracks.items.len < types.grid_max_tracks) try tracks.append(env.allocator, track);
+    }
+    if (tracks.items.len == 0) return null;
+    const none: ?*const types.GridTrackList = null;
+    if (tracks.items.len == 1 and tracks.items[0].min == .auto and tracks.items[0].max == .auto and tracks.items[0].fit_content == null) return none;
+    return try env.internGridTrackList(.{ .leading = tracks.items });
+}
+
+const GridAreasBuilder = struct {
+    allocator: Allocator,
+    /// The cells row by row; 0 is a null cell.
+    cells: std.ArrayListUnmanaged(types.GridIdent) = .empty,
+    rows: usize = 0,
+    columns: usize = 0,
+
+    fn deinit(b: *GridAreasBuilder) void {
+        b.cells.deinit(b.allocator);
+    }
+
+    /// One <string> of `grid-template-areas` (§7.3): a row of cells — a name, or a
+    /// run of `.` for a null cell, separated by white space. False when the string
+    /// holds anything else, no cell at all, or another number of cells than the rows
+    /// before it.
+    fn addRow(b: *GridAreasBuilder, ctx: *const Context, env: *Environment, location: Location) !bool {
+        const text = try ctx.source_code.copyString(location, .{ .allocator = b.allocator });
+        defer b.allocator.free(text);
+        var columns: usize = 0;
+        var i: usize = 0;
+        while (i < text.len) {
+            const c = text[i];
+            if (c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == 0x0c) {
+                i += 1;
+                continue;
+            }
+            const start = i;
+            if (c == '.') {
+                while (i < text.len and text[i] == '.') i += 1;
+                try b.cells.append(b.allocator, 0);
+            } else {
+                while (i < text.len and isNameByte(text[i])) i += 1;
+                if (i == start) return false;
+                const name = (try env.internGridIdent(text[start..i])) orelse return false;
+                try b.cells.append(b.allocator, name);
+            }
+            columns += 1;
+        }
+        if (columns == 0) return false;
+        if (b.rows != 0 and columns != b.columns) return false;
+        b.columns = columns;
+        b.rows += 1;
+        return true;
+    }
+
+    fn isNameByte(c: u8) bool {
+        return std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c >= 0x80;
+    }
+
+    /// The named areas: every name must fill one rectangle (§7.3).
+    fn finish(b: *GridAreasBuilder, env: *Environment) !?*const types.GridAreas {
+        if (b.rows == 0 or b.rows > std.math.maxInt(u16) or b.columns > std.math.maxInt(u16)) return null;
+        var areas: std.ArrayListUnmanaged(types.GridAreas.Area) = .empty;
+        defer areas.deinit(b.allocator);
+        for (0..b.rows) |row| {
+            for (0..b.columns) |column| {
+                const name = b.cells.items[row * b.columns + column];
+                if (name == 0) continue;
+                const found = for (areas.items) |*area| {
+                    if (area.name == name) break area;
+                } else null;
+                if (found) |area| {
+                    area.row_start = @min(area.row_start, @as(u16, @intCast(row)));
+                    area.row_end = @max(area.row_end, @as(u16, @intCast(row + 1)));
+                    area.column_start = @min(area.column_start, @as(u16, @intCast(column)));
+                    area.column_end = @max(area.column_end, @as(u16, @intCast(column + 1)));
+                } else try areas.append(b.allocator, .{
+                    .name = name,
+                    .row_start = @intCast(row),
+                    .row_end = @intCast(row + 1),
+                    .column_start = @intCast(column),
+                    .column_end = @intCast(column + 1),
+                });
+            }
+        }
+        for (areas.items) |area| {
+            var cells: usize = 0;
+            for (b.cells.items) |name| {
+                if (name == area.name) cells += 1;
+            }
+            if (cells != @as(usize, area.row_end - area.row_start) * (area.column_end - area.column_start)) return null;
+        }
+        return try env.internGridAreas(.{ .rows = @intCast(b.rows), .columns = @intCast(b.columns), .areas = areas.items });
+    }
+};
+
+/// `grid-template-areas`: <string>+ (§7.3). Null when the value is not valid.
+pub fn gridAreas(ctx: *Context, env: *Environment) !?*const types.GridAreas {
+    var builder: GridAreasBuilder = .{ .allocator = env.allocator };
+    defer builder.deinit();
+    while (string(ctx)) |location| {
+        if (!try builder.addRow(ctx, env, location)) return null;
+    }
+    return builder.finish(env);
+}
+
+pub const GridTemplate = struct {
+    rows: ?*const types.GridTrackList = null,
+    columns: ?*const types.GridTrackList = null,
+    areas: ?*const types.GridAreas = null,
+};
+
+/// The `grid-template` shorthand (§7.4), except `none`:
+///   <'grid-template-rows'> / <'grid-template-columns'>
+///   [ <line-names>? <string> <track-size>? <line-names>? ]+ [ / <explicit-track-list> ]?
+pub fn gridTemplate(ctx: *Context, env: *Environment) !?GridTemplate {
+    const save = ctx.savePoint();
+    plain: {
+        const rows = (try gridTrackList(ctx, env, .{})) orelse break :plain;
+        if (!slash(ctx)) break :plain;
+        const columns = (try gridTrackList(ctx, env, .{})) orelse break :plain;
+        if (!ctx.empty()) break :plain;
+        return .{ .rows = rows, .columns = columns };
+    }
+    ctx.resetPoint(save);
+
+    var rows: GridTrackListBuilder = .{ .allocator = env.allocator };
+    defer rows.deinit();
+    var areas: GridAreasBuilder = .{ .allocator = env.allocator };
+    defer areas.deinit();
+    while (ctx.next()) |item| {
+        switch (item.tag) {
+            .simple_block_square => if (!try gridLineNames(ctx, env, item.index, &rows)) return null,
+            .token_string => {
+                if (!try areas.addRow(ctx, env, item.index.location(ctx.ast))) return null;
+                try rows.current().append(rows.allocator, gridTrackSize(ctx) orelse types.GridTrackSize.auto);
+            },
+            else => {
+                ctx.resetPoint(item.index);
+                break;
+            },
+        }
+    }
+    if (areas.rows == 0) return null;
+    var result: GridTemplate = .{};
+    result.areas = (try areas.finish(env)) orelse return null;
+    result.rows = (try rows.finish(env)) orelse return null;
+    if (slash(ctx)) result.columns = (try gridTrackList(ctx, env, .{ .repeat = false })) orelse return null;
+    if (!ctx.empty()) return null;
+    return result;
+}
+
+/// <grid-line> (§8.3) = auto | <custom-ident> | [ <integer> && <custom-ident>? ] |
+/// [ span && [ <integer [1,∞]> || <custom-ident> ] ]. Consumes nothing on failure.
+pub fn gridLine(ctx: *Context, env: *Environment) !?types.GridLine {
+    const save = ctx.savePoint();
+    var span = false;
+    var number: ?i32 = null;
+    var name: types.GridIdent = 0;
+    var parts: usize = 0;
+    while (ctx.next()) |item| {
+        switch (item.tag) {
+            .token_integer => {
+                if (number != null) {
+                    ctx.resetPoint(item.index);
+                    break;
+                }
+                number = item.index.extra(ctx.ast).integer orelse {
+                    ctx.resetPoint(save);
+                    return null;
+                };
+            },
+            .token_ident => {
+                const location = item.index.location(ctx.ast);
+                if (gridKeyword(ctx, location)) |kind| switch (kind) {
+                    .auto => {
+                        if (parts != 0) {
+                            ctx.resetPoint(save);
+                            return null;
+                        }
+                        return .auto;
+                    },
+                    .span => {
+                        if (span) {
+                            ctx.resetPoint(save);
+                            return null;
+                        }
+                        span = true;
+                    },
+                    .reserved => {
+                        ctx.resetPoint(save);
+                        return null;
+                    },
+                } else {
+                    if (name != 0) {
+                        ctx.resetPoint(item.index);
+                        break;
+                    }
+                    name = (try internGridIdentAt(ctx, env, location)) orelse {
+                        ctx.resetPoint(save);
+                        return null;
+                    };
+                }
+            },
+            else => {
+                ctx.resetPoint(item.index);
+                break;
+            },
+        }
+        parts += 1;
+    }
+    const max = types.grid_max_line;
+    if (span) {
+        if (number == null and name == 0) {
+            ctx.resetPoint(save);
+            return null;
+        }
+        const n = number orelse 1;
+        if (n < 1) {
+            ctx.resetPoint(save);
+            return null;
+        }
+        return .{ .kind = .span, .number = @intCast(@min(n, max)), .name = name };
+    }
+    if (number) |n| {
+        if (n == 0) {
+            ctx.resetPoint(save);
+            return null;
+        }
+        return .{ .kind = .line, .number = @intCast(std.math.clamp(n, -max, max)), .name = name };
+    }
+    if (name != 0) return .{ .kind = .line, .number = 0, .name = name };
+    ctx.resetPoint(save);
+    return null;
+}
+
+/// The value an omitted later <grid-line> of `grid-row` / `grid-column` / `grid-area`
+/// takes from `line` (§8.4): the same <custom-ident>, else `auto`.
+pub fn gridLineOmitted(line: types.GridLine) types.GridLine {
+    if (line.kind == .line and line.number == 0 and line.name != 0) return line;
+    return .auto;
+}
+
+/// `grid-auto-flow`: [ row | column ] || dense (§7.7).
+pub const GridShorthand = struct {
+    rows: ?*const types.GridTrackList = null,
+    columns: ?*const types.GridTrackList = null,
+    areas: ?*const types.GridAreas = null,
+    auto_flow: types.GridAutoFlow = .{},
+    auto_rows: ?*const types.GridTrackList = null,
+    auto_columns: ?*const types.GridTrackList = null,
+};
+
+/// `[ auto-flow && dense? ]` of the `grid` shorthand: whether `dense` was given, or
+/// null (nothing consumed) when `auto-flow` is not next.
+fn gridShorthandAutoFlow(ctx: *Context) ?bool {
+    const save = ctx.savePoint();
+    const Word = enum { auto_flow, dense };
+    const words: []const struct { []const u8, Word } = &.{ .{ "auto-flow", .auto_flow }, .{ "dense", .dense } };
+    const first = keyword(ctx, Word, words) orelse return null;
+    const second = keyword(ctx, Word, words);
+    if (second) |s| {
+        if (s != first) return true;
+    } else if (first == .auto_flow) return false;
+    ctx.resetPoint(save);
+    return null;
+}
+
+/// `none | <track-list> | <auto-track-list>`, the value of `grid-template-rows` /
+/// `-columns`, inside a shorthand. The outer null is no such value.
+fn gridShorthandTemplate(ctx: *Context, env: *Environment) !??*const types.GridTrackList {
+    if (keyword(ctx, bool, &.{.{ "none", true }}) != null) return @as(?*const types.GridTrackList, null);
+    return (try gridTrackList(ctx, env, .{})) orelse return null;
+}
+
+/// The `grid` shorthand (§7.8), except `none`:
+///   <'grid-template'>
+///   <'grid-template-rows'> / [ auto-flow && dense? ] <'grid-auto-columns'>?
+///   [ auto-flow && dense? ] <'grid-auto-rows'>? / <'grid-template-columns'>
+pub fn gridShorthand(ctx: *Context, env: *Environment) !?GridShorthand {
+    const save = ctx.savePoint();
+    // Rows that flow automatically, and the explicit columns.
+    if (gridShorthandAutoFlow(ctx)) |dense| {
+        var result: GridShorthand = .{ .auto_flow = .{ .column = false, .dense = dense } };
+        if (!slash(ctx)) {
+            result.auto_rows = (try gridAutoTracks(ctx, env)) orelse return null;
+            if (!slash(ctx)) return null;
+        }
+        result.columns = (try gridShorthandTemplate(ctx, env)) orelse return null;
+        if (!ctx.empty()) return null;
+        return result;
+    }
+    // The explicit rows, and columns that flow automatically.
+    flow_columns: {
+        var result: GridShorthand = .{};
+        result.rows = (try gridShorthandTemplate(ctx, env)) orelse break :flow_columns;
+        if (!slash(ctx)) break :flow_columns;
+        const dense = gridShorthandAutoFlow(ctx) orelse break :flow_columns;
+        result.auto_flow = .{ .column = true, .dense = dense };
+        if (!ctx.empty()) {
+            result.auto_columns = (try gridAutoTracks(ctx, env)) orelse return null;
+            if (!ctx.empty()) return null;
+        }
+        return result;
+    }
+    ctx.resetPoint(save);
+    const template = (try gridTemplate(ctx, env)) orelse return null;
+    return .{ .rows = template.rows, .columns = template.columns, .areas = template.areas };
+}
+
+pub fn gridAutoFlow(ctx: *Context) ?types.GridAutoFlow {
+    const save = ctx.savePoint();
+    var flow: types.GridAutoFlow = .{};
+    var direction = false;
+    var dense = false;
+    var parts: usize = 0;
+    while (parts < 2) : (parts += 1) {
+        const Word = enum { row, column, dense };
+        const word = keyword(ctx, Word, &.{ .{ "row", .row }, .{ "column", .column }, .{ "dense", .dense } }) orelse break;
+        switch (word) {
+            .row, .column => {
+                if (direction) {
+                    ctx.resetPoint(save);
+                    return null;
+                }
+                direction = true;
+                flow.column = word == .column;
+            },
+            .dense => {
+                if (dense) {
+                    ctx.resetPoint(save);
+                    return null;
+                }
+                dense = true;
+                flow.dense = true;
+            },
+        }
+    }
+    if (parts == 0) return null;
+    return flow;
+}
+
 /// `text` as one CSS <color> and nothing else (the canvas `fillStyle` /
 /// `strokeStyle` / `addColorStop` grammar): null when it is not.
 pub fn colorFromText(allocator: std.mem.Allocator, text: []const u8) ?types.Color {
@@ -2467,4 +2751,205 @@ pub fn colorFromText(allocator: std.mem.Allocator, text: []const u8) ?types.Colo
     const value = color(&ctx) orelse return null;
     if (!ctx.empty()) return null;
     return value;
+}
+
+test "grid value parsers" {
+    const allocator = std.testing.allocator;
+    var env = Environment.init(allocator, &.empty_document, .all_insensitive, .no_quirks);
+    defer env.deinit();
+
+    const ns = struct {
+        /// Runs `parser(ctx, env)` over `input`; null also when input is left over.
+        fn run(e: *Environment, comptime Result: type, comptime parser: anytype, input: []const u8) !?Result {
+            const source_code = try SourceCode.init(input);
+            var ast, const component_list_index = blk: {
+                var syntax_parser = zss.syntax.Parser.init(source_code, e.allocator);
+                defer syntax_parser.deinit();
+                break :blk try syntax_parser.parseListOfComponentValues(e.allocator);
+            };
+            defer ast.deinit(e.allocator);
+            var ctx = Context.init(ast, source_code);
+            _ = ctx.enterSequence(component_list_index);
+            const value = (try parser(&ctx, e)) orelse return null;
+            if (!ctx.empty()) return null;
+            return value;
+        }
+
+        fn trackList(ctx: *Context, e: *Environment) !?*const types.GridTrackList {
+            return gridTrackList(ctx, e, .{});
+        }
+
+        fn autoFlow(ctx: *Context, _: *Environment) !?types.GridAutoFlow {
+            return gridAutoFlow(ctx);
+        }
+
+        fn nameAt(e: *const Environment, list: *const types.GridTrackList, text: []const u8, section: types.GridTrackList.Section, line: u16) bool {
+            const id = e.findGridIdent(text) orelse return false;
+            for (list.names) |name| {
+                if (name.name == id and name.section == section and name.line == line) return true;
+            }
+            return false;
+        }
+    };
+    const List = *const types.GridTrackList;
+
+    // §7.2.3: an integer repeat() is its tracks, written out.
+    {
+        const list = (try ns.run(&env, List, ns.trackList, "repeat(12, minmax(0, 1fr))")).?;
+        try std.testing.expectEqual(@as(usize, 12), list.trackCount(1));
+        try std.testing.expectEqual(types.GridTrackList.AutoRepeat.none, list.auto_repeat);
+        const track = list.track(7, 1);
+        try std.testing.expectEqual(@as(f32, 0), track.min.size.px);
+        try std.testing.expectEqual(@as(f32, 1), track.max.fr);
+        // Equal lists are one object.
+        try std.testing.expectEqual(list, (try ns.run(&env, List, ns.trackList, "repeat( 12 , minmax(0px,1fr) )")).?);
+    }
+    // §7.2.1: a <flex> is minmax(auto, <flex>), a breadth is minmax(b, b), and
+    // fit-content() keeps its argument.
+    {
+        const list = (try ns.run(&env, List, ns.trackList, "100px 2fr auto min-content fit-content(40%)")).?;
+        try std.testing.expectEqual(@as(usize, 5), list.trackCount(1));
+        try std.testing.expectEqual(@as(f32, 100), list.track(0, 1).min.size.px);
+        try std.testing.expectEqual(@as(f32, 100), list.track(0, 1).max.size.px);
+        try std.testing.expect(list.track(1, 1).min == .auto);
+        try std.testing.expectEqual(@as(f32, 2), list.track(1, 1).max.fr);
+        try std.testing.expect(list.track(2, 1).min == .auto and list.track(2, 1).max == .auto);
+        try std.testing.expect(list.track(3, 1).min == .min_content and list.track(3, 1).max == .min_content);
+        try std.testing.expect(list.track(4, 1).fit_content.? == .percentage);
+    }
+    // §7.2.2: line names, also inside repeat(): the last line of a repetition is
+    // the first of the next.
+    {
+        const list = (try ns.run(&env, List, ns.trackList, "[a] 100px [b c] repeat(2, [d] 1fr 2fr [e]) [f]")).?;
+        try std.testing.expectEqual(@as(usize, 5), list.trackCount(1));
+        try std.testing.expect(ns.nameAt(&env, list, "a", .leading, 0));
+        try std.testing.expect(ns.nameAt(&env, list, "b", .leading, 1));
+        try std.testing.expect(ns.nameAt(&env, list, "c", .leading, 1));
+        try std.testing.expect(ns.nameAt(&env, list, "d", .leading, 1));
+        try std.testing.expect(ns.nameAt(&env, list, "e", .leading, 3));
+        try std.testing.expect(ns.nameAt(&env, list, "d", .leading, 3));
+        try std.testing.expect(ns.nameAt(&env, list, "e", .leading, 5));
+        try std.testing.expect(ns.nameAt(&env, list, "f", .leading, 5));
+    }
+    // §7.2.3.2: one auto-repeat, of fixed-size tracks, beside fixed-size tracks.
+    {
+        const list = (try ns.run(&env, List, ns.trackList, "50px repeat(auto-fill, [c] minmax(150px, 1fr)) 10%")).?;
+        try std.testing.expectEqual(types.GridTrackList.AutoRepeat.auto_fill, list.auto_repeat);
+        try std.testing.expectEqual(@as(usize, 1), list.leading.len);
+        try std.testing.expectEqual(@as(usize, 1), list.repeated.len);
+        try std.testing.expectEqual(@as(usize, 1), list.trailing.len);
+        try std.testing.expectEqual(@as(usize, 5), list.trackCount(3));
+        try std.testing.expect(list.isAutoRepeated(1, 3) and list.isAutoRepeated(3, 3) and !list.isAutoRepeated(4, 3));
+        try std.testing.expect(ns.nameAt(&env, list, "c", .repeated, 0));
+    }
+    inline for (.{
+        "repeat(auto-fill, 1fr)",
+        "repeat(auto-fit, auto)",
+        "1fr repeat(auto-fill, 10px)",
+        "repeat(auto-fill, 10px) auto",
+        "repeat(auto-fill, 10px) repeat(auto-fit, 10px)",
+        "repeat(0, 10px)",
+        "repeat(2)",
+        "repeat(2, )",
+        "minmax(1fr, 10px)",
+        "fit-content(1fr)",
+        "fit-content(auto)",
+        "-10px",
+        "minmax(10px, -1px)",
+        "[span] 10px",
+        "[auto] 10px",
+        "[a]",
+        "10px 20px foo",
+        "repeat(2, repeat(2, 10px))",
+        "subgrid",
+    }) |input| {
+        errdefer std.debug.print("accepted: {s}\n", .{input});
+        try std.testing.expect((try ns.run(&env, List, ns.trackList, input)) == null);
+    }
+
+    // §8.3 <grid-line>.
+    {
+        const span = (try ns.run(&env, types.GridLine, gridLine, "span 4")).?;
+        try std.testing.expect(span.kind == .span and span.number == 4 and span.name == 0);
+        const negative = (try ns.run(&env, types.GridLine, gridLine, "-1")).?;
+        try std.testing.expect(negative.kind == .line and negative.number == -1);
+        const named = (try ns.run(&env, types.GridLine, gridLine, "foo 2")).?;
+        try std.testing.expect(named.kind == .line and named.number == 2 and named.name == env.findGridIdent("foo").?);
+        const reordered = (try ns.run(&env, types.GridLine, gridLine, "2 foo")).?;
+        try std.testing.expectEqual(@as(u32, @bitCast(named)), @as(u32, @bitCast(reordered)));
+        const ident = (try ns.run(&env, types.GridLine, gridLine, "foo")).?;
+        try std.testing.expect(ident.kind == .line and ident.number == 0 and ident.name != 0);
+        const span_name = (try ns.run(&env, types.GridLine, gridLine, "foo span")).?;
+        try std.testing.expect(span_name.kind == .span and span_name.name != 0);
+        try std.testing.expect((try ns.run(&env, types.GridLine, gridLine, "auto")).?.kind == .auto);
+        // The range is clamped (§8.3: a UA limit).
+        try std.testing.expectEqual(@as(i15, types.grid_max_line), (try ns.run(&env, types.GridLine, gridLine, "99999")).?.number);
+    }
+    inline for (.{ "0", "span 0", "span -1", "2 3", "span", "1.5", "span span", "foo bar", "10px" }) |input| {
+        errdefer std.debug.print("accepted: {s}\n", .{input});
+        try std.testing.expect((try ns.run(&env, types.GridLine, gridLine, input)) == null);
+    }
+
+    // §7.3 grid-template-areas: rectangles of named cells.
+    {
+        const areas = (try ns.run(&env, *const types.GridAreas, gridAreas, "\"a a .\" \"b c c\"")).?;
+        try std.testing.expectEqual(@as(u16, 2), areas.rows);
+        try std.testing.expectEqual(@as(u16, 3), areas.columns);
+        try std.testing.expectEqual(@as(usize, 3), areas.areas.len);
+        const c = areas.find(env.findGridIdent("c").?).?;
+        try std.testing.expect(c.row_start == 1 and c.row_end == 2 and c.column_start == 1 and c.column_end == 3);
+    }
+    inline for (.{ "\"a b\" \"a\"", "\"a b\" \"b a\"", "\"a a\" \"a b\"", "\"\"", "\"a . a\"" }) |input| {
+        errdefer std.debug.print("accepted: {s}\n", .{input});
+        try std.testing.expect((try ns.run(&env, *const types.GridAreas, gridAreas, input)) == null);
+    }
+
+    // §7.7 grid-auto-flow.
+    {
+        const flow = (try ns.run(&env, types.GridAutoFlow, ns.autoFlow, "dense column")).?;
+        try std.testing.expect(flow.column and flow.dense);
+        const row = (try ns.run(&env, types.GridAutoFlow, ns.autoFlow, "row")).?;
+        try std.testing.expect(!row.column and !row.dense);
+        try std.testing.expect((try ns.run(&env, types.GridAutoFlow, ns.autoFlow, "row column")) == null);
+        try std.testing.expect((try ns.run(&env, types.GridAutoFlow, ns.autoFlow, "dense dense")) == null);
+    }
+
+    // §7.8 grid.
+    {
+        const template = (try ns.run(&env, GridShorthand, gridShorthand, "50px 30px / 1fr 2fr")).?;
+        try std.testing.expectEqual(@as(usize, 2), template.rows.?.trackCount(1));
+        try std.testing.expectEqual(@as(usize, 2), template.columns.?.trackCount(1));
+        try std.testing.expect(!template.auto_flow.column and !template.auto_flow.dense and template.auto_rows == null);
+        const rows_flow = (try ns.run(&env, GridShorthand, gridShorthand, "auto-flow dense 40px / 1fr 1fr")).?;
+        try std.testing.expect(!rows_flow.auto_flow.column and rows_flow.auto_flow.dense);
+        try std.testing.expectEqual(@as(usize, 1), rows_flow.auto_rows.?.trackCount(1));
+        try std.testing.expectEqual(@as(usize, 2), rows_flow.columns.?.trackCount(1));
+        try std.testing.expect(rows_flow.rows == null and rows_flow.auto_columns == null);
+        const columns_flow = (try ns.run(&env, GridShorthand, gridShorthand, "10px 10px / dense auto-flow 30px 60px")).?;
+        try std.testing.expect(columns_flow.auto_flow.column and columns_flow.auto_flow.dense);
+        try std.testing.expectEqual(@as(usize, 2), columns_flow.rows.?.trackCount(1));
+        try std.testing.expectEqual(@as(usize, 2), columns_flow.auto_columns.?.trackCount(1));
+        try std.testing.expect(columns_flow.columns == null);
+        const bare = (try ns.run(&env, GridShorthand, gridShorthand, "none / auto-flow")).?;
+        try std.testing.expect(bare.auto_flow.column and bare.rows == null and bare.auto_columns == null);
+        const auto_rows_only = (try ns.run(&env, GridShorthand, gridShorthand, "auto-flow / none")).?;
+        try std.testing.expect(!auto_rows_only.auto_flow.column and auto_rows_only.columns == null and auto_rows_only.auto_rows == null);
+    }
+    inline for (.{ "auto-flow", "auto-flow 10px", "dense / 10px", "auto-flow / auto-flow", "10px / 10px auto-flow", "auto-flow dense dense / 10px", "10px", "auto" }) |input| {
+        errdefer std.debug.print("accepted: {s}\n", .{input});
+        try std.testing.expect((try ns.run(&env, GridShorthand, gridShorthand, input)) == null);
+    }
+
+    // §7.4 grid-template: `<rows> / <columns>`, and rows with area strings.
+    {
+        const plain = (try ns.run(&env, GridTemplate, gridTemplate, "50px 30px / 1fr 2fr")).?;
+        try std.testing.expectEqual(@as(usize, 2), plain.rows.?.trackCount(1));
+        try std.testing.expectEqual(@as(usize, 2), plain.columns.?.trackCount(1));
+        try std.testing.expect(plain.areas == null);
+        const with_areas = (try ns.run(&env, GridTemplate, gridTemplate, "\"a b\" 50px \"c d\" / 100px 200px")).?;
+        try std.testing.expectEqual(@as(u16, 2), with_areas.areas.?.rows);
+        try std.testing.expectEqual(@as(usize, 2), with_areas.rows.?.trackCount(1));
+        try std.testing.expect(with_areas.rows.?.track(1, 1).min == .auto);
+        try std.testing.expectEqual(@as(usize, 2), with_areas.columns.?.trackCount(1));
+    }
 }
