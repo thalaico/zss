@@ -376,6 +376,10 @@ pub const IntrinsicFlags = struct {
         /// A column flex layout changed this auto-height item's height: its
         /// content is laid out again for the natural height before the next.
         flexed_block: bool = false,
+        /// A flex layout resolved this item's percentage height against its
+        /// container's definite height: when the container's height is indefinite
+        /// the next time, the height is the content's again (CSS 2.1 §10.5).
+        percent_height_resolved: bool = false,
         /// Size containment from `container-type` (CSS Conditional 5 §5.1, CSS
         /// Contain 2 §3.1): the box's intrinsic size on the contained axes is that
         /// of a box without content — `inline_size`: its min- / max-content inline
@@ -430,8 +434,6 @@ pub const IntrinsicFlags = struct {
         flex_grow: f32,
         /// flex-shrink factor for this block when inside a flex container
         flex_shrink: f32,
-        /// flex-basis resolved to layout units; -1 = auto
-        flex_basis_px: math.Unit,
         /// align-self override for this item. `.auto` defers to the flex
         /// container's align-items (the common case); any other value wins.
         /// Only read during flex layout — ignored by block/inline.

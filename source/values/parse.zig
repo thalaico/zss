@@ -953,6 +953,25 @@ pub fn justifyContent(ctx: *Context) ?types.JustifyContent {
         .{ "start", .start },
         .{ "end", .end },
         .{ "stretch", .stretch },
+        .{ "left", .left },
+        .{ "right", .right },
+    });
+}
+
+/// `align-content` (CSS Box Alignment 3 §5.1): <content-distribution> and
+/// <content-position> without an overflow position; `baseline` is not built.
+pub fn alignContent(ctx: *Context) ?types.JustifyContent {
+    return keyword(ctx, types.JustifyContent, &.{
+        .{ "normal", .normal },
+        .{ "flex-start", .flex_start },
+        .{ "flex-end", .flex_end },
+        .{ "center", .center },
+        .{ "space-between", .space_between },
+        .{ "space-around", .space_around },
+        .{ "space-evenly", .space_evenly },
+        .{ "start", .start },
+        .{ "end", .end },
+        .{ "stretch", .stretch },
     });
 }
 
@@ -1013,6 +1032,16 @@ pub fn flexBasis(ctx: *Context) ?types.FlexBasis {
     if (keyword(ctx, enum { auto }, &.{.{ "auto", .auto }})) |_| {
         return .auto;
     }
+    if (keyword(ctx, enum { content }, &.{.{ "content", .content }})) |_| {
+        return .content;
+    }
+    if (mathLengthPercentage(ctx, types.LengthPercentage)) |value| switch (value) {
+        .px => |v| return .{ .px = v },
+        .em => |v| return .{ .em = v },
+        .rem => |v| return .{ .rem = v },
+        .percentage => |p| return .{ .percentage = p },
+        .calc => |c| return .{ .calc = c },
+    };
     // Try <length>
     if (parseLength(ctx)) |l| {
         return switch (l) {
@@ -1548,9 +1577,28 @@ pub fn borderSpacing(ctx: *Context) ?types.BorderSpacing {
     return .{ .h = h, .v = v };
 }
 
-/// Parse gap: <length>. Returns layout units (4 units = 1px).
-pub fn gap(ctx: *Context) ?types.Length {
-    return parseLength(ctx);
+/// `row-gap` / `column-gap`: normal | <length-percentage [0,∞]> (CSS Box Alignment 3
+/// §8.1); `normal` is 0 in a flex or grid container.
+pub fn gap(ctx: *Context) ?types.Gap {
+    if (keyword(ctx, enum { normal }, &.{.{ "normal", .normal }})) |_| return .normal;
+    const save = ctx.savePoint();
+    const value = lengthPercentage(ctx, types.LengthPercentage) orelse return null;
+    const negative = switch (value) {
+        .px, .em, .rem => |v| v < 0,
+        .percentage => |p| p.number < 0,
+        .calc => false,
+    };
+    if (negative) {
+        ctx.resetPoint(save);
+        return null;
+    }
+    return switch (value) {
+        .px => |v| .{ .px = v },
+        .em => |v| .{ .em = v },
+        .rem => |v| .{ .rem = v },
+        .percentage => |p| .{ .percentage = p },
+        .calc => |c| .{ .calc = c },
+    };
 }
 
 /// Parse line-height: <length> | <number> | normal.
@@ -2952,4 +3000,64 @@ test "grid value parsers" {
         try std.testing.expect(with_areas.rows.?.track(1, 1).min == .auto);
         try std.testing.expectEqual(@as(usize, 2), with_areas.columns.?.trackCount(1));
     }
+}
+
+test "flex and content-alignment value parsers" {
+    const allocator = std.testing.allocator;
+    var env = Environment.init(allocator, &.empty_document, .all_insensitive, .no_quirks);
+    defer env.deinit();
+
+    const ns = struct {
+        /// Runs `parser(ctx)` over `input`; null also when input is left over.
+        fn run(e: *Environment, comptime Result: type, comptime parser: anytype, input: []const u8) !?Result {
+            const source_code = try SourceCode.init(input);
+            var ast, const component_list_index = blk: {
+                var syntax_parser = zss.syntax.Parser.init(source_code, e.allocator);
+                defer syntax_parser.deinit();
+                break :blk try syntax_parser.parseListOfComponentValues(e.allocator);
+            };
+            defer ast.deinit(e.allocator);
+            var ctx = Context.init(ast, source_code);
+            // A math function that does not fold is kept in the environment.
+            ctx.env = e;
+            _ = ctx.enterSequence(component_list_index);
+            const value = parser(&ctx) orelse return null;
+            if (!ctx.empty()) return null;
+            return value;
+        }
+    };
+    const expect = std.testing.expect;
+
+    // Flexbox §7.2.3: flex-basis: content | <'width'>.
+    try expect((try ns.run(&env, types.FlexBasis, flexBasis, "content")).? == .content);
+    try expect((try ns.run(&env, types.FlexBasis, flexBasis, "auto")).? == .auto);
+    try std.testing.expectEqual(@as(f32, 12), (try ns.run(&env, types.FlexBasis, flexBasis, "12px")).?.px);
+    try std.testing.expectEqual(@as(f32, 2), (try ns.run(&env, types.FlexBasis, flexBasis, "2em")).?.em);
+    try expect((try ns.run(&env, types.FlexBasis, flexBasis, "calc(10px + 5%)")).? == .calc);
+    // A math function without a percentage or a font-relative unit folds.
+    try std.testing.expectEqual(@as(f32, 15), (try ns.run(&env, types.FlexBasis, flexBasis, "calc(10px + 5px)")).?.px);
+
+    // Box Alignment 3 §8.1: row-gap / column-gap: normal | <length-percentage [0,∞]>.
+    try expect((try ns.run(&env, types.Gap, gap, "normal")).? == .normal);
+    try std.testing.expectEqual(@as(f32, 8), (try ns.run(&env, types.Gap, gap, "8px")).?.px);
+    try std.testing.expectEqual(@as(f32, 10), (try ns.run(&env, types.Gap, gap, "10%")).?.percentage.number);
+    try expect((try ns.run(&env, types.Gap, gap, "calc(1px + 2%)")).? == .calc);
+    try expect((try ns.run(&env, types.Gap, gap, "-1px")) == null);
+    try expect((try ns.run(&env, types.Gap, gap, "-5%")) == null);
+    try expect((try ns.run(&env, types.Gap, gap, "auto")) == null);
+
+    // Box Alignment 3 §4.3: `left` / `right` are values of justify-content alone.
+    try expect((try ns.run(&env, types.JustifyContent, justifyContent, "left")).? == .left);
+    try expect((try ns.run(&env, types.JustifyContent, justifyContent, "right")).? == .right);
+    try expect((try ns.run(&env, types.JustifyContent, alignContent, "space-evenly")).? == .space_evenly);
+    try expect((try ns.run(&env, types.JustifyContent, alignContent, "stretch")).? == .stretch);
+    try expect((try ns.run(&env, types.JustifyContent, alignContent, "left")) == null);
+    // Overflow positions and baselines are not built: rejected, not approximated.
+    try expect((try ns.run(&env, types.JustifyContent, alignContent, "safe center")) == null);
+    try expect((try ns.run(&env, types.JustifyContent, alignContent, "baseline")) == null);
+    try expect((try ns.run(&env, types.JustifyContent, justifyContent, "unsafe end")) == null);
+
+    // CSS Display 3 §3: order: <integer>.
+    try std.testing.expectEqual(@as(i32, -3), (try ns.run(&env, i32, integer, "-3")).?);
+    try expect((try ns.run(&env, i32, integer, "1.5")) == null);
 }

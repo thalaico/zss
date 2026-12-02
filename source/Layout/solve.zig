@@ -63,6 +63,22 @@ pub fn calcHasPercentage(env: *const zss.Environment, value: types.Calc) bool {
     return env.calc.hasPercentage(value.id);
 }
 
+/// The used `row-gap` / `column-gap` (CSS Box Alignment 3 §8.1): a percentage is of
+/// the container's content box in that axis, and zero while that is indefinite.
+pub fn gap(env: *const zss.Environment, value: types.Gap, font_size_px: f32, root_font_size_px: f32, base: ?Unit) Unit {
+    return switch (value) {
+        .normal => 0,
+        .px => |v| positiveLength(.px, v),
+        .em => |v| positiveLength(.px, v * font_size_px),
+        .rem => |v| positiveLength(.px, v * root_font_size_px),
+        .percentage => |p| if (base) |b| positivePercentage(p, b) else 0,
+        .calc => |c| blk: {
+            if (base == null and calcHasPercentage(env, c)) break :blk 0;
+            break :blk positiveCalc(env, .{ .id = c.id, .font_size = font_size_px, .root_font_size = root_font_size_px }, base) orelse 0;
+        },
+    };
+}
+
 pub fn clampSize(size: Unit, min_size: Unit, max_size: Unit) Unit {
     return @max(min_size, @min(size, max_size));
 }
@@ -133,6 +149,8 @@ pub fn boxStyle(specified: SpecifiedValues(.box_style), comptime is_root: zss.La
         .align_self = specified.align_self,
         .justify_items = specified.justify_items,
         .justify_self = specified.justify_self,
+        .align_content = specified.align_content,
+        .order = specified.order,
         .column_gap = specified.column_gap,
         .row_gap = specified.row_gap,
         .flex_grow = specified.flex_grow,

@@ -30,6 +30,7 @@ const BoxTree = zss.BoxTree;
 const Subtree = BoxTree.Subtree;
 const types = zss.values.types;
 
+const flex = @import("./flex.zig");
 const solve = @import("./solve.zig");
 const intrinsic = @import("./intrinsic.zig");
 const relayout = @import("./relayout.zig");
@@ -49,7 +50,7 @@ pub fn run(layout: *Layout) void {
     const view = box_tree.getSubtree(root_id).view();
     if (view.len == 0) return;
     var it: Subtree.Iterator = .{ .current = 0, .end = view.items(.skip)[0] };
-    while (it.next(view)) |index| visit(layout, view, root_id, index, .{ .x = 0, .y = 0 }, viewport, viewport);
+    while (it.next(view)) |index| visit(layout, view, root_id, index, null, .{ .x = 0, .y = 0 }, viewport, viewport);
 }
 
 fn visit(
@@ -57,13 +58,15 @@ fn visit(
     view: Subtree.View,
     subtree_id: Subtree.Id,
     index: Subtree.Size,
+    /// The block `index` is a child of, when it is in the same subtree.
+    parent: ?Subtree.Size,
     parent_content: math.Vector,
     cb: Cb,
     viewport: Cb,
 ) void {
     const block_type = view.items(.type)[index];
     const out_of_flow = view.items(.out_of_flow)[index];
-    if (out_of_flow and block_type == .block) place(layout, view, subtree_id, index, parent_content, cb, viewport);
+    if (out_of_flow and block_type == .block) place(layout, view, subtree_id, index, parent, parent_content, cb, viewport);
 
     const bo = view.items(.box_offsets)[index];
     const offset = view.items(.offset)[index];
@@ -89,11 +92,11 @@ fn visit(
     switch (block_type) {
         .subtree_proxy => |child_id| {
             const child_view = layout.box_tree.ptr.getSubtree(child_id).view();
-            if (child_view.len > 0) visit(layout, child_view, child_id, 0, border_origin, child_cb, viewport);
+            if (child_view.len > 0) visit(layout, child_view, child_id, 0, null, border_origin, child_cb, viewport);
         },
         else => {
             var it: Subtree.Iterator = .{ .current = index + 1, .end = index + view.items(.skip)[index] };
-            while (it.next(view)) |child| visit(layout, view, subtree_id, child, content, child_cb, viewport);
+            while (it.next(view)) |child| visit(layout, view, subtree_id, child, index, content, child_cb, viewport);
         },
     }
 }
@@ -103,6 +106,7 @@ fn place(
     view: Subtree.View,
     subtree_id: Subtree.Id,
     index: Subtree.Size,
+    parent: ?Subtree.Size,
     parent_content: math.Vector,
     renderer_cb: Cb,
     viewport: Cb,
@@ -213,8 +217,20 @@ fn place(
 
     // The static position: the margin box where it was laid out in flow.
     const offset = view.items(.offset)[index];
-    const static_x = parent_content.x +| offset.x;
-    const static_y = parent_content.y +| offset.y;
+    var static_x = parent_content.x +| offset.x;
+    var static_y = parent_content.y +| offset.y;
+    // Flexbox §4.1: in a flex container the static position is where the box would
+    // be as the container's sole flex item, both boxes of their used size.
+    if (parent) |p| if (layout.box_gen.flex_containers.getPtr(.{ .subtree_id = subtree_id, .block_idx = p })) |info| {
+        const position = flex.staticPosition(
+            info,
+            view.items(.align_self)[index],
+            view.items(.box_offsets)[p].content_size,
+            .{ .w = ml +| bo.border_size.w +| mr, .h = mt +| bo.border_size.h +| mb },
+        );
+        static_x +|= position.x;
+        static_y +|= position.y;
+    };
 
     const x: Unit = if (left) |l|
         cb.origin.x +| l

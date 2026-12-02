@@ -65,6 +65,9 @@ pub fn applyNaturalSize(env: *const zss.Environment, node: NodeId, sizes: *Block
     var h: f32 = undefined;
     if (width_auto and height_auto) {
         // §10.3.2 and §10.6.2 for both `auto`, in their order.
+        // Given another width later (a stretched flex item), the height follows it.
+        if (replaced_ratio) |r| sizes.intrinsic.ratio = .{ .value = r };
+        sizes.intrinsic.replaced_auto_height = true;
         if (natural_w) |nw| {
             w = nw;
             h = natural_h orelse if (ratio) |r| nw / r else default_height_px * upp;

@@ -178,6 +178,31 @@ pub fn @"place-self"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@
     return .{ .box_style = .{ .align_self = .{ .declared = a }, .justify_self = .{ .declared = j } } };
 }
 
+pub fn @"align-content"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"align-content") {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.alignContent(ctx) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .box_style = .{ .align_content = .{ .declared = value } } };
+}
+
+// CSS Box Alignment 3 §5.4: place-content: <'align-content'> <'justify-content'>?
+// (a single value is both; one that `justify-content` does not take is `start`).
+pub fn @"place-content"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"place-content") {
+    ctx.initDecl(declaration_index);
+    const a = values.parse.alignContent(ctx) orelse return null;
+    const j = if (ctx.empty()) a else values.parse.justifyContent(ctx) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .box_style = .{ .align_content = .{ .declared = a }, .justify_content = .{ .declared = j } } };
+}
+
+// CSS Display 3 §3: order: <integer>
+pub fn order(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.order) {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.integer(ctx) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .box_style = .{ .order = .{ .declared = value } } };
+}
+
 pub fn gap(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.gap) {
     ctx.initDecl(declaration_index);
     const row_value = values.parse.gap(ctx) orelse return null;
@@ -2046,9 +2071,9 @@ pub fn animation(ctx: *Context, declaration_index: Ast.Index, env: *Environment)
         var any = false;
         // Each round takes one component: the longhands in the order that
         // settles the ambiguities (times: duration then delay; the name last).
-        const order = [_]AnimationPart{ .duration, .delay, .timing_function, .iteration_count, .direction, .fill_mode, .play_state, .name };
+        const part_order = [_]AnimationPart{ .duration, .delay, .timing_function, .iteration_count, .direction, .fill_mode, .play_state, .name };
         round: while (!ctx.empty()) {
-            inline for (order) |part| {
+            inline for (part_order) |part| {
                 const i = @intFromEnum(part);
                 if (!seen[i]) {
                     if ((try animationComponent(ctx, env, &item[i], part)) != null) {

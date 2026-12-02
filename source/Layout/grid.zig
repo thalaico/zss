@@ -126,6 +126,8 @@ const Grid = struct {
     index: Subtree.Size,
     info: *const GridContainerInfo,
     items: []Item = &.{},
+    /// The used column and row gap.
+    gaps: [2]Unit = .{ 0, 0 },
     /// The number of repetitions of each axis's auto-repeat.
     column_repetitions: usize = 1,
     row_repetitions: usize = 1,
@@ -176,8 +178,17 @@ const Grid = struct {
 
     fn gap(g: *const Grid, axis: Axis) Unit {
         return switch (axis) {
-            .column => g.info.column_gap,
-            .row => g.info.row_gap,
+            .column => g.gaps[0],
+            .row => g.gaps[1],
+        };
+    }
+
+    /// The used gaps (CSS Box Alignment 3 §8.1): a percentage is of the content
+    /// box in its axis, zero while that is indefinite.
+    fn resolveGaps(g: *Grid, width: ?Unit, height: ?Unit) void {
+        g.gaps = .{
+            solve.gap(g.env(), g.info.column_gap, g.info.font_size_px, g.info.root_font_size_px, width),
+            solve.gap(g.env(), g.info.row_gap, g.info.font_size_px, g.info.root_font_size_px, height),
         };
     }
 
@@ -233,6 +244,7 @@ fn layoutGridInner(
 
     const min_height = subtree.items(.min_block_size)[index];
     const max_height = subtree.items(.max_block_size)[index];
+    g.resolveGaps(container_width, container_height);
     try collectItems(&g, skip);
     neutralizePercentInlineLimits(&g);
     g.column_repetitions = autoRepetitions(&g, .column, container_width, null, 0);
@@ -266,7 +278,7 @@ fn layoutGridInner(
     try sizeTracks(&g, .row, rows, if (container_height) |h| .{ .definite = h } else .max_content);
     var grid_height = tracksExtent(&g, .row, rows);
     if (container_height) |h| {
-        stretchAutoTracks(&g, .row, rows, h);
+        if (stretchesTracks(info.align_content)) stretchAutoTracks(&g, .row, rows, h);
     } else {
         // An `auto` height that `min-height` / `max-height` limits, or percentage
         // rows (§7.2.1: `auto` while the height depends on them, then resolved
@@ -275,14 +287,17 @@ fn layoutGridInner(
         if (used != grid_height or listHasPercentage(g.list(.row)) or listHasPercentage(g.autoList(.row))) {
             const again = try makeTracks(&g, .row, used);
             try sizeTracks(&g, .row, again, .{ .definite = used });
-            stretchAutoTracks(&g, .row, again, used);
+            if (stretchesTracks(info.align_content)) stretchAutoTracks(&g, .row, again, used);
             @memcpy(rows, again);
             // The container keeps that height (§7.2.1: the percentages resolve
             // against the size they were `auto` for); the rows may overflow it.
             grid_height = used;
         }
     }
-    const row_positions = try trackPositions(&g, .row, rows, container_height orelse grid_height, .normal);
+    // A percentage row gap is zero while the rows give the `auto` height, and then
+    // of that height, which stays (measured against Chromium).
+    if (container_height == null) g.resolveGaps(container_width, grid_height);
+    const row_positions = try trackPositions(&g, .row, rows, container_height orelse grid_height, info.align_content);
 
     // The items in their rows (§10.4, Box Alignment 3 §6.2).
     for (g.items) |*item| {
@@ -441,6 +456,7 @@ pub fn intrinsicInlineSizes(
 }
 
 fn intrinsicInner(g: *Grid, skip: Subtree.Size) !intrinsic.Sizes {
+    g.resolveGaps(null, null);
     try collectItems(g, skip);
     neutralizePercentInlineLimits(g);
     // §7.2.3.2: the width is indefinite here; a definite `max-width` or `min-width`
@@ -482,6 +498,21 @@ fn collectItems(g: *Grid, skip: Subtree.Size) !void {
         if (!isGridItem(g.layout.box_tree.ptr, g.subtree, child)) continue;
         try items.append(g.arena, .{ .box = child });
     }
+    // §6.3: the items are placed in order-modified document order.
+    var ordered = false;
+    const orders = try g.arena.alloc(i32, g.index + skip);
+    for (items.items) |item| {
+        orders[item.box] = 0;
+        if (g.subtree.items(.node)[item.box]) |node| {
+            if (g.layout.computer.committedValue(.box_gen, .box_style, node)) |style| orders[item.box] = style.order;
+        }
+        ordered = ordered or orders[item.box] != 0;
+    }
+    if (ordered) std.mem.sort(Item, items.items, orders, struct {
+        fn lessThan(by: []const i32, a: Item, b: Item) bool {
+            return by[a.box] < by[b.box];
+        }
+    }.lessThan);
     g.items = items.items;
 }
 
@@ -936,10 +967,10 @@ fn trackPositions(g: *const Grid, axis: Axis, tracks: []const Track, container: 
     var start: Unit = 0;
     var between: Unit = 0;
     if (visible > 0) switch (content) {
-        .normal, .stretch, .start, .flex_start => {},
+        .normal, .stretch, .start, .flex_start, .left => {},
         // Overflowing tracks do not move before the start edge with a distribution
         // (its fallback is `start`), they do with `center` and `end`.
-        .end, .flex_end => start = free,
+        .end, .flex_end, .right => start = free,
         .center => start = @divFloor(free, 2),
         .space_between => if (free > 0 and visible > 1) {
             between = @divFloor(free, visible - 1);

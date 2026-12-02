@@ -36,6 +36,7 @@ const BoxGen = Layout.BoxGen;
 const flow = @import("./flow.zig");
 const solve = @import("./solve.zig");
 const grid = @import("./grid.zig");
+const flex = @import("./flex.zig");
 const table = @import("./table.zig");
 const bfc = @import("./bfc.zig");
 const inline_layout = @import("./inline.zig");
@@ -183,20 +184,28 @@ fn syncProxy(subtree: Subtree.View, index: Subtree.Size, child_subtree: Subtree.
 /// Relayout the content of block `index`, whose content box is now
 /// `content_w` wide, and recompute its auto height.
 pub fn relayoutContent(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id, index: Subtree.Size, content_w: Unit) void {
-    relayoutContentAuto(layout, subtree, subtree_id, index, content_w);
-    // A ratio-dependent height follows the new width (CSS Sizing 4 §4.2); the
-    // content's height, just computed, is its automatic minimum (§4.3).
     const ratio = subtree.items(.intrinsic)[index].ratio;
-    if (ratio.value == 0 or subtree.items(.intrinsic)[index].replaced_auto_height) return;
-    const bo = subtree.items(.box_offsets)[index];
-    setContentHeight(subtree, index, ratio.usedBlockSize(
-        content_w,
-        bo.border_size.w -| bo.content_size.w,
-        bo.border_size.h -| bo.content_size.h,
-        bo.content_size.h,
-        subtree.items(.min_block_size)[index],
-        subtree.items(.max_block_size)[index],
-    ));
+    if (ratio.value == 0 or subtree.items(.intrinsic)[index].replaced_auto_height) {
+        relayoutContentAuto(layout, subtree, subtree_id, index, content_w);
+        return;
+    }
+    // A ratio-dependent height follows the new width (CSS Sizing 4 §4.2). It is
+    // definite for the children's percentage heights, which resolve against it
+    // before the content is laid out, as at box generation (`settleRatioBlockSize`).
+    const edges_w = subtree.items(.box_offsets)[index].border_size.w -| subtree.items(.box_offsets)[index].content_size.w;
+    const edges_h = subtree.items(.box_offsets)[index].border_size.h -| subtree.items(.box_offsets)[index].content_size.h;
+    const min_h = subtree.items(.min_block_size)[index];
+    const max_h = subtree.items(.max_block_size)[index];
+    const from_width = ratio.usedBlockSize(content_w, edges_w, edges_h, 0, min_h, max_h);
+    if (from_width != subtree.items(.box_offsets)[index].content_size.h) {
+        setContentHeight(subtree, index, from_width);
+        resolvePercentHeights(layout, subtree, subtree_id, index);
+    }
+    relayoutContentAuto(layout, subtree, subtree_id, index, content_w);
+    // The content's height, just computed, is its automatic minimum (§4.3).
+    const used = ratio.usedBlockSize(content_w, edges_w, edges_h, subtree.items(.box_offsets)[index].content_size.h, min_h, max_h);
+    setContentHeight(subtree, index, used);
+    if (used != from_width) resolvePercentHeights(layout, subtree, subtree_id, index);
 }
 
 fn relayoutContentAuto(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id, index: Subtree.Size, content_w: Unit) void {
@@ -229,7 +238,7 @@ fn relayoutContentAuto(layout: *Layout, subtree: Subtree.View, subtree_id: Subtr
         // The flex algorithm sizes each item and lays out its content at
         // the size it was given (`resizeItem`).
         const container_height: ?Unit = if (subtree.items(.intrinsic)[index].height_auto) null else bo.content_size.h;
-        const height = flow.offsetChildBlocksFlex(layout, subtree, subtree_id, index, skip, content_w, container_height, subtree.items(.min_block_size)[index], subtree.items(.max_block_size)[index], info.justify, info.align_items, info.flex_gap, info.flex_is_column, info.flex_wrap);
+        const height = flex.layoutFlex(layout, subtree, subtree_id, index, skip, content_w, container_height, subtree.items(.min_block_size)[index], subtree.items(.max_block_size)[index], info);
         if (subtree.items(.intrinsic)[index].height_auto) setAutoHeight(subtree, index, height);
         return;
     }

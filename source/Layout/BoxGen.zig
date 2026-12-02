@@ -19,6 +19,7 @@ const IsRoot = Layout.IsRoot;
 const flow = @import("flow.zig");
 const form_controls = @import("form_controls.zig");
 const grid = @import("grid.zig");
+const flex = @import("flex.zig");
 const intrinsic = @import("intrinsic.zig");
 const bfc = @import("bfc.zig");
 const initial = @import("initial.zig");
@@ -85,8 +86,8 @@ pub const GridContainerKey = struct {
 /// What a grid container's layout reads of its computed style (CSS Grid 2 §7):
 /// the box generation records it, `grid.zig` lays the items out from it.
 pub const GridContainerInfo = struct {
-    column_gap: math.Unit = 0,
-    row_gap: math.Unit = 0,
+    column_gap: zss.values.types.Gap = .normal,
+    row_gap: zss.values.types.Gap = .normal,
     columns: ?*const zss.values.types.GridTrackList = null,
     rows: ?*const zss.values.types.GridTrackList = null,
     areas: ?*const zss.values.types.GridAreas = null,
@@ -95,6 +96,8 @@ pub const GridContainerInfo = struct {
     auto_rows: ?*const zss.values.types.GridTrackList = null,
     /// `justify-content`: how the columns are distributed (CSS Box Alignment 3 §5).
     justify_content: zss.values.types.JustifyContent = .normal,
+    /// `align-content`: how the rows are.
+    align_content: zss.values.types.JustifyContent = .normal,
     /// The container's and the root's font sizes, for `em` / `rem` track sizes.
     font_size_px: f32 = 16,
     root_font_size_px: f32 = 16,
@@ -108,12 +111,40 @@ pub const FlexContainerKey = struct {
     block_idx: Subtree.Size,
 };
 
+/// What a flex container's layout reads of its computed style (CSS Flexbox 1 §5,
+/// §8): the box generation records it, `flex.zig` lays the items out from it.
 pub const FlexContainerInfo = struct {
-    justify: BlockInfo.FlexJustify,
-    align_items: BlockInfo.FlexAlign,
-    flex_gap: zss.math.Unit,
-    flex_is_column: bool,
-    flex_wrap: zss.values.types.FlexWrap,
+    direction: zss.values.types.FlexDirection = .row,
+    wrap: zss.values.types.FlexWrap = .nowrap,
+    justify_content: zss.values.types.JustifyContent = .normal,
+    align_items: zss.values.types.AlignItems = .normal,
+    align_content: zss.values.types.JustifyContent = .normal,
+    row_gap: zss.values.types.Gap = .normal,
+    column_gap: zss.values.types.Gap = .normal,
+    /// The container's and the root's font sizes, for `em` / `rem` gaps.
+    font_size_px: f32 = 16,
+    root_font_size_px: f32 = 16,
+    env: ?*const zss.Environment = null,
+
+    pub fn isColumn(info: *const FlexContainerInfo) bool {
+        return info.direction == .column or info.direction == .column_reverse;
+    }
+
+    pub fn isReverse(info: *const FlexContainerInfo) bool {
+        return info.direction == .row_reverse or info.direction == .column_reverse;
+    }
+
+    /// The gap between the items of a line: `column-gap` in a row, `row-gap` in a
+    /// column (CSS Box Alignment 3 §8); `main_size`: the container's inner main
+    /// size when definite.
+    pub fn mainGap(info: *const FlexContainerInfo, main_size: ?zss.math.Unit) zss.math.Unit {
+        return solve.gap(info.env.?, if (info.isColumn()) info.row_gap else info.column_gap, info.font_size_px, info.root_font_size_px, main_size);
+    }
+
+    /// The gap between lines.
+    pub fn crossGap(info: *const FlexContainerInfo, cross_size: ?zss.math.Unit) zss.math.Unit {
+        return solve.gap(info.env.?, if (info.isColumn()) info.column_gap else info.row_gap, info.font_size_px, info.root_font_size_px, cross_size);
+    }
 };
 
 pub const Stacks = struct {
@@ -544,16 +575,8 @@ pub const BlockInfo = struct {
     /// it its shrink-to-fit width (CSS 2.1 §10.3.9) before running the
     /// flex or grid algorithm.
     fit_content_available: ?math.Unit = null,
-    /// justify-content for flex containers (default: flex_start)
-    flex_justify: FlexJustify = .flex_start,
-    /// align-items for flex containers (default: stretch)
-    flex_align: FlexAlign = .stretch,
-    /// CSS gap property for flex containers (in layout units, 4 units = 1px)
-    flex_gap: zss.math.Unit = 0,
-    /// flex-direction for flex containers
-    flex_is_column: bool = false,
-    /// flex-wrap for flex containers
-    flex_wrap: zss.values.types.FlexWrap = .nowrap,
+    /// A flex container's style (CSS Flexbox 1 §5, §8).
+    flex: FlexContainerInfo = .{},
     /// Grid layout container (display: grid)
     is_grid_container: bool = false,
     /// A grid container's style (CSS Grid 2 §7).
@@ -572,8 +595,6 @@ pub const BlockInfo = struct {
     flex_grow: f32 = 0.0,
     /// flex-shrink factor for this block (used when parent is a flex container)
     flex_shrink: f32 = 1.0,
-    /// flex-basis resolved to layout units; -1 = auto
-    flex_basis_px: math.Unit = -1,
     /// align-self override for this item (default .auto = defer to container's
     /// align-items). See BoxTree.Subtree.Block.align_self for full semantics.
     align_self: zss.values.types.AlignSelf = .auto,
@@ -582,8 +603,6 @@ pub const BlockInfo = struct {
     /// `bfc.zig` lays the context out when the root is finished.
     bfc_has_floats: bool = false,
 
-    pub const FlexJustify = enum { flex_start, center, flex_end, space_between };
-    pub const FlexAlign = enum { stretch, center, flex_start, flex_end };
 };
 
 fn newBlock(box_gen: *BoxGen) !BlockRef {
@@ -680,7 +699,6 @@ pub fn popInitialContainingBlock(box_gen: *BoxGen) void {
     subtree.items(.visibility)[index] = .visible;
     subtree.items(.flex_grow)[index] = 0.0;
     subtree.items(.flex_shrink)[index] = 1.0;
-    subtree.items(.flex_basis_px)[index] = -1;
     subtree.items(.align_self)[index] = .auto;
     subtree.items(.list_style_type)[index] = .none;
     subtree.items(.border_colors)[index] = .{};
@@ -836,17 +854,11 @@ pub fn popFlowBlock(
             .subtree_id = box_gen.currentSubtree(),
             .block_idx = block.index,
         };
-        box_gen.flex_containers.put(box_gen.getLayout().allocator, key, .{
-            .justify = block_info.flex_justify,
-            .align_items = block_info.flex_align,
-            .flex_gap = block_info.flex_gap,
-            .flex_is_column = block_info.flex_is_column,
-            .flex_wrap = block_info.flex_wrap,
-        }) catch {};
+        box_gen.flex_containers.put(box_gen.getLayout().allocator, key, block_info.flex) catch {};
         if (block_info.fit_content_available) |available| fitContentWidth(layout, subtree, box_gen.currentSubtree(), block.index, block.skip, &block_info.sizes, available);
         const container_width = block_info.sizes.get(.inline_size).?;
         const container_height = block_info.sizes.get(.block_size);
-        const height = flow.offsetChildBlocksFlex(layout, subtree, box_gen.currentSubtree(), block.index, block.skip, container_width, container_height, block_info.sizes.min_block_size, block_info.sizes.max_block_size, block_info.flex_justify, block_info.flex_align, block_info.flex_gap, block_info.flex_is_column, block_info.flex_wrap);
+        const height = flex.layoutFlex(layout, subtree, box_gen.currentSubtree(), block.index, block.skip, container_width, container_height, block_info.sizes.min_block_size, block_info.sizes.max_block_size, &block_info.flex);
         break :blk height;
     } else if (block_info.is_grid_container) blk: {
         const container_height = block_info.sizes.get(.block_size);
@@ -925,7 +937,6 @@ pub fn popFlowBlock(
     subtree.items(.is_bfc)[block.index] = block_info.is_bfc or parent_was_flex_or_grid;
     subtree.items(.flex_grow)[block.index] = block_info.flex_grow;
     subtree.items(.flex_shrink)[block.index] = block_info.flex_shrink;
-    subtree.items(.flex_basis_px)[block.index] = block_info.flex_basis_px;
     subtree.items(.align_self)[block.index] = block_info.align_self;
     subtree.items(.intrinsic)[block.index].justify_self = block_info.justify_self;
     subtree.items(.list_style_type)[block.index] = .none;
@@ -1263,7 +1274,6 @@ fn setDataBlock(
     subtree.items(.visibility)[index] = .visible;
     subtree.items(.flex_grow)[index] = 0.0;
     subtree.items(.flex_shrink)[index] = 1.0;
-    subtree.items(.flex_basis_px)[index] = -1;
     subtree.items(.align_self)[index] = .auto;
     subtree.items(.list_style_type)[index] = .none;
     subtree.items(.inner_block)[index] = inner_block;
@@ -1597,7 +1607,6 @@ fn setDataIfcContainer(
     subtree.items(.visibility)[index] = .visible;
     subtree.items(.flex_grow)[index] = 0.0;
     subtree.items(.flex_shrink)[index] = 1.0;
-    subtree.items(.flex_basis_px)[index] = -1;
     subtree.items(.align_self)[index] = .auto;
     subtree.items(.list_style_type)[index] = .none;
 }
@@ -1634,7 +1643,6 @@ fn setDataSubtreeProxy(
     subtree.items(.visibility)[index] = .visible;
     subtree.items(.flex_grow)[index] = 0.0;
     subtree.items(.flex_shrink)[index] = 1.0;
-    subtree.items(.flex_basis_px)[index] = -1;
     subtree.items(.align_self)[index] = .auto;
     subtree.items(.list_style_type)[index] = .none;
 }

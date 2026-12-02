@@ -196,7 +196,7 @@ pub const Tag = enum {
 
     pub fn FieldEnum(comptime tag: Tag) type {
         const Group = tag.Value();
-        @setEvalBranchQuota(@typeInfo(Group).@"struct".fields.len * 3000);
+        @setEvalBranchQuota(@typeInfo(Group).@"struct".fields.len * 5000);
         return std.meta.FieldEnum(Group);
     }
 
@@ -318,8 +318,12 @@ pub const BoxStyle = struct {
     align_self: types.AlignSelf,
     justify_items: types.AlignItems,
     justify_self: types.AlignSelf,
-    column_gap: types.Length,
-    row_gap: types.Length,
+    /// `align-content` (the values of `justify-content` without `left` / `right`).
+    align_content: types.JustifyContent,
+    /// `order` (CSS Display 3 §3): flex and grid items are laid out by it.
+    order: i32,
+    column_gap: types.Gap,
+    row_gap: types.Gap,
     flex_grow: types.FlexFactor,
     flex_shrink: types.FlexFactor,
     flex_basis: types.FlexBasis,
@@ -346,8 +350,10 @@ pub const BoxStyle = struct {
         .align_self = .auto,
         .justify_items = .normal,
         .justify_self = .auto,
-        .column_gap = .{ .px = 0 },
-        .row_gap = .{ .px = 0 },
+        .align_content = .normal,
+        .order = 0,
+        .column_gap = .normal,
+        .row_gap = .normal,
         .flex_grow = 0.0,
         .flex_shrink = 1.0,
         .flex_basis = .auto,

@@ -127,7 +127,7 @@ fn contentSizesTo(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id
     if (layout.box_gen.grid_containers.getPtr(.{ .subtree_id = subtree_id, .block_idx = index })) |info| {
         return @import("grid.zig").intrinsicInlineSizes(layout, subtree, subtree_id, index, end - index, info);
     }
-    const flex_row = if (layout.box_gen.flex_containers.get(.{ .subtree_id = subtree_id, .block_idx = index })) |info| (if (info.flex_is_column) null else info) else null;
+    const flex_row = if (layout.box_gen.flex_containers.get(.{ .subtree_id = subtree_id, .block_idx = index })) |info| (if (info.isColumn()) null else info) else null;
     var items: Unit = 0;
     var child = index + 1;
     while (child < end) : (child += skips[child]) {
@@ -146,9 +146,9 @@ fn contentSizesTo(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id
             // §9.9.1: max-content is the sum of the items' max-content
             // contributions; min-content is their sum on a single line and
             // the largest one when lines may wrap. Gaps add between items.
-            const gap: Unit = if (items > 0) info.flex_gap else 0;
+            const gap: Unit = if (items > 0) info.mainGap(null) else 0;
             result.max +|= sizes.max +| gap;
-            result.min = if (info.flex_wrap == .nowrap) result.min +| sizes.min +| gap else @max(result.min, sizes.min);
+            result.min = if (info.wrap == .nowrap) result.min +| sizes.min +| gap else @max(result.min, sizes.min);
             items +|= 1;
         } else result.include(sizes);
     }

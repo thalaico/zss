@@ -239,6 +239,10 @@ pub const JustifyContent = enum {
     start,
     end,
     stretch,
+    /// The physical edges of a `justify-content` (CSS-ALIGN-3 §4.3); no value of
+    /// `align-content`, which has this type too.
+    left,
+    right,
 };
 
 pub const AlignItems = enum {
@@ -291,8 +295,23 @@ pub const AlignSelf = enum {
 pub const FlexFactor = f32;
 
 /// flex-basis: auto | <length> | <percentage>
+/// `row-gap` / `column-gap` (CSS Box Alignment 3 §8.1): normal | <length-percentage>.
+/// `normal` is a used gap of zero in a flex or grid container.
+pub const Gap = union(enum) {
+    normal,
+    px: f32,
+    em: f32,
+    rem: f32,
+    percentage: Percentage,
+    calc: Calc,
+};
+
 pub const FlexBasis = union(enum) {
     auto,
+    /// Sized by the item's content (Flexbox §7.2.3).
+    content,
+    /// A math function that did not fold (CSS Values 4 §10).
+    calc: Calc,
     px: f32,
     /// Font-relative lengths (CSS Values 4 §6.1): resolved against the element's font
     /// sizes where layout reads them.
