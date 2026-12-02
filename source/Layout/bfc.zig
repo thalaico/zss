@@ -410,7 +410,7 @@ const Pass = struct {
             const border_w = switch (flags.width) {
                 .auto => blk: {
                     const sizes = intrinsic.blockBorderBoxSizes(pass.layout, subtree, pass.subtree_id, index);
-                    break :blk @min(@max(sizes.min, available), sizes.max);
+                    break :blk relayout.clampBorderInlineSize(subtree, index, @min(@max(sizes.min, available), sizes.max));
                 },
                 .fixed => bo.border_size.w,
                 .percentage => relayout.usedInlineSize(pass.layout.inputs.env, subtree, index, width).content_w + edges,

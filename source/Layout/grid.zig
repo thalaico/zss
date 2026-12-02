@@ -8,6 +8,7 @@ const types = zss.values.types;
 const Subtree = BoxTree.Subtree;
 const flow = @import("./flow.zig");
 const relayout = @import("./relayout.zig");
+const solve = @import("./solve.zig");
 
 /// Resolved track sizes in pixels (layout units).
 const MAX_TRACKS = types.MAX_GRID_TRACKS;
@@ -381,7 +382,7 @@ pub fn layoutGridChildrenInSubtree(
         }
         if (subtree.items(.type)[item] != .block or !subtree.items(.intrinsic)[item].height_auto) continue;
         const target = area_h - bo.border_pos.y - subtree.items(.margins)[item].bottom - (bo.border_size.h - bo.content_size.h);
-        if (p.span_rows == 1 or target > bo.content_size.h) relayout.setContentHeight(subtree, item, @max(0, target));
+        if (p.span_rows == 1 or target > bo.content_size.h) relayout.setContentHeight(subtree, item, solve.clampSize(@max(0, target), subtree.items(.min_block_size)[item], subtree.items(.max_block_size)[item]));
         // A box with a preferred aspect ratio that `align-self: stretch` stretches
         // (not `normal`) and whose width is automatic with `justify-self: normal`
         // takes its width from the stretched height (CSS Sizing 4 §4.2: the height

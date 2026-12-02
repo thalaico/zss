@@ -159,7 +159,8 @@ fn place(
             const sizes = intrinsic.blockBorderBoxSizes(layout, view, subtree_id, index);
             break :blk @min(@max(sizes.min, available), sizes.max);
         };
-        relayout.resizeItem(layout, view, subtree_id, index, border_w);
+        // §10.4: the used width is limited by `min-width` / `max-width` after §10.3.7 solved it.
+        relayout.resizeItem(layout, view, subtree_id, index, relayout.clampBorderInlineSize(view, index, border_w));
     }
     // Height.
     const bo = &view.items(.box_offsets)[index];
@@ -200,8 +201,10 @@ fn place(
     } else if (top != null and bottom != null and (flags.ratio.value == 0 or width_from_ratio)) {
         const border_h = @max(0, cb.size.h -| top.? - bottom.? - mt -| mb);
         const edges = bo.border_size.h -| bo.content_size.h;
-        bo.border_size.h = border_h;
-        bo.content_size.h = @max(0, border_h -| edges);
+        // §10.7: `min-height` / `max-height` limit the height §10.6.4 solved.
+        const content_h = solve.clampSize(@max(0, border_h -| edges), view.items(.min_block_size)[index], view.items(.max_block_size)[index]);
+        bo.border_size.h = content_h +| edges;
+        bo.content_size.h = content_h;
     }
 
     margins.left = ml;

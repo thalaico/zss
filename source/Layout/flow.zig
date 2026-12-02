@@ -1784,7 +1784,8 @@ pub fn offsetChildBlocksFlex(
                 subtree.items(.intrinsic)[child_idx].height_auto)
             {
                 const edges = box_offsets.border_size.h -| box_offsets.content_size.h;
-                relayout.setContentHeight(subtree, child_idx, @max(0, line_cross - cm[0] - cm[1] - edges));
+                // §9.4 step 11 gives the stretched size, which `min-` / `max-height` still limit (§9.7 / CSS 2.1 §10.7).
+                relayout.setContentHeight(subtree, child_idx, solve.clampSize(@max(0, line_cross - cm[0] - cm[1] - edges), subtree.items(.min_block_size)[child_idx], subtree.items(.max_block_size)[child_idx]));
             }
             const cross_offset: Unit = cross_cursor +| if (cross_auto_count > 0) 0 else switch (effective_align) {
                 .flex_start => 0,

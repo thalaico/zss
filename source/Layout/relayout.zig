@@ -24,8 +24,7 @@
 //! A BFC root whose formatting context has floats is relaid by `bfc.zig`.
 //!
 //! Known limits (documented, not approximated): padding percentages are not
-//! re-resolved; min/max-height are not re-applied to a recomputed auto
-//! height outside `bfc.zig`.
+//! re-resolved.
 const std = @import("std");
 const zss = @import("../zss.zig");
 const Unit = zss.math.Unit;
@@ -221,7 +220,7 @@ fn relayoutContentAuto(layout: *Layout, subtree: Subtree.View, subtree_id: Subtr
 
     if (layout.box_gen.grid_containers.getPtr(.{ .subtree_id = subtree_id, .block_idx = index })) |info| {
         const height = grid.layoutGridChildrenInSubtree(layout, subtree, subtree_id, index, skip, content_w, null, info.column_gap, info.row_gap, info.columns, info.rows, info.areas, &info.child_area_hashes, info.child_count);
-        if (subtree.items(.intrinsic)[index].height_auto) setContentHeight(subtree, index, height);
+        if (subtree.items(.intrinsic)[index].height_auto) setAutoHeight(subtree, index, height);
         return;
     }
 
@@ -230,7 +229,7 @@ fn relayoutContentAuto(layout: *Layout, subtree: Subtree.View, subtree_id: Subtr
         // the size it was given (`resizeItem`).
         const container_height: ?Unit = if (subtree.items(.intrinsic)[index].height_auto) null else bo.content_size.h;
         const height = flow.offsetChildBlocksFlex(layout, subtree, subtree_id, index, skip, content_w, container_height, subtree.items(.min_block_size)[index], subtree.items(.max_block_size)[index], info.justify, info.align_items, info.flex_gap, info.flex_is_column, info.flex_wrap);
-        if (subtree.items(.intrinsic)[index].height_auto) setContentHeight(subtree, index, height);
+        if (subtree.items(.intrinsic)[index].height_auto) setAutoHeight(subtree, index, height);
         return;
     }
 
@@ -262,7 +261,23 @@ fn relayoutContentAuto(layout: *Layout, subtree: Subtree.View, subtree_id: Subtr
         subtree.items(.margins)[index].bottom = result.trailing.with(subtree.items(.block_margins)[index][1]).sum();
         return;
     }
-    setContentHeight(subtree, index, result.auto_height);
+    setAutoHeight(subtree, index, result.auto_height);
+}
+
+/// Set an `auto` content height, limited by `min-height` / `max-height`
+/// (CSS 2.1 §10.7); a relayout recomputes the height from the content.
+fn setAutoHeight(subtree: Subtree.View, index: Subtree.Size, height: Unit) void {
+    setContentHeight(subtree, index, solve.clampSize(height, subtree.items(.min_block_size)[index], subtree.items(.max_block_size)[index]));
+}
+
+/// The border-box inline size `border_w` of a box whose width was shrunk to fit or
+/// stretched, limited by `min-width` / `max-width` (CSS 2.1 §10.4; the stored limits
+/// are of the content box).
+pub fn clampBorderInlineSize(subtree: Subtree.View, index: Subtree.Size, border_w: Unit) Unit {
+    const bo = subtree.items(.box_offsets)[index];
+    const edges = bo.border_size.w -| bo.content_size.w;
+    const content = @max(0, border_w -| edges);
+    return solve.clampSize(content, subtree.items(.min_inline_size)[index], subtree.items(.max_inline_size)[index]) +| edges;
 }
 
 /// Set the content height of block `index`, keeping its block-axis edges.
