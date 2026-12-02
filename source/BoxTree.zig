@@ -819,6 +819,10 @@ pub const InlineFormattingContext = struct {
         /// zero-size at its start, its out-of-flow boxes at its top — and
         /// does not exist otherwise: no height, no baseline, no painting.
         phantom: bool = false,
+        /// CSS 2.1 §10.8.1: the line box's height above and below `baseline`
+        /// (both zero for a phantom line box).
+        above: math.Unit = 0,
+        below: math.Unit = 0,
 
         /// The advance a glyph on this line takes.
         pub fn advance(line: LineBox, glyph: usize, is_text: bool, stored: math.Unit) math.Unit {
@@ -857,6 +861,12 @@ pub const InlineFormattingContext = struct {
             /// the next tab stop; its advance is set by line breaking.
             /// data is the advance of a space in its font.
             Tab,
+            /// A forced line break. It is between two line boxes, and so not
+            /// in either's elements — but when inline boxes end right after it
+            /// (`<span>a<br></span>`), it and their ends are the last elements
+            /// of the line it ends (CSS 2.1 §9.4.2: such a box is not split).
+            /// data has no meaning.
+            LineBreak = 6,
             /// The static position of an absolutely positioned box that was
             /// inline-level (in the line) or block-level (at the start of
             /// the next line); takes no space. data is the index of the

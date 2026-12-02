@@ -2277,8 +2277,9 @@ const IFCLineSplitState = struct {
                 if (j >= 1 and j - 1 >= self.line_box.elements[0] and g.items(.index)[j - 1] == 0) {
                     const special = Ifc.Special.decode(g.items(.index)[j]);
                     switch (special.kind) {
-                        // No content: the spaces before them hang too.
-                        .BoxStart, .BoxEnd, .OutOfFlowInline, .OutOfFlowBlock => {},
+                        // No content: the spaces before them hang too (a
+                        // forced break is in the line when box ends follow it).
+                        .BoxStart, .BoxEnd, .OutOfFlowInline, .OutOfFlowBlock, .LineBreak => {},
                         else => break,
                     }
                     k -|= 2;
@@ -2332,6 +2333,8 @@ const IFCLineSplitState = struct {
         }
         self.max_top_height = above;
         self.max_bottom_height = below;
+        self.line_box.above = above;
+        self.line_box.below = below;
         self.line_box.baseline +|= above;
         self.longest_line_box_length = @max(self.longest_line_box_length, self.cursor);
 
@@ -2630,7 +2633,23 @@ pub fn splitIntoLineBoxes(
                 .BoxStart => try s.pushInlineBox(layout.allocator, @as(Ifc.Size, special.data)),
                 .BoxEnd => s.popInlineBox(@as(Ifc.Size, special.data)),
                 .LineBreak => {
-                    try lines.next(&s, lc, 2, &line_top, &effective_right_mut);
+                    // CSS 2.1 §9.4.2: an inline box is split where a line ends inside
+                    // it. A box whose end follows the break at once has no content
+                    // after it: it is not split, and ends — with its end margin,
+                    // border and padding — on the line the break ends. That line
+                    // then holds the break and those ends; otherwise a break is
+                    // between two lines.
+                    var ends: usize = 0;
+                    while (i + 2 < glyphs.len and glyphs.items(.index)[i + 1] == 0) {
+                        const after = Ifc.Special.decode(glyphs.items(.index)[i + 2]);
+                        if (@as(std.meta.Tag(BoxTreeManaged.SpecialGlyph), @enumFromInt(@intFromEnum(after.kind))) != .BoxEnd) break;
+                        s.popInlineBox(@as(Ifc.Size, after.data));
+                        s.cursor +|= glyphs.items(.metrics)[i + 1].advance;
+                        i += 2;
+                        ends += 2;
+                    }
+                    if (ends != 0) s.line_box.elements[1] += 2 + ends;
+                    try lines.next(&s, lc, if (ends != 0) 0 else 2, &line_top, &effective_right_mut);
                     overflowing = false;
                     last_break_i = null;
                     continue;
