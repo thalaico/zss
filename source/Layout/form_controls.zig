@@ -234,6 +234,7 @@ pub fn applyIntrinsicSizes(layout: *Layout, node: NodeId, sizes: *BlockUsedSizes
     if (sizes.get(.block_size) == null) {
         sizes.setValue(.block_size, solve.positiveLength(.px, height_px));
         sizes.intrinsic.height_auto = false;
+        sizes.intrinsic.height_percentage = null;
     }
 }
 

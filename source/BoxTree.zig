@@ -336,6 +336,12 @@ pub const IntrinsicFlags = struct {
         /// resizes the box, so its current size is not it.
         specified_inline_size: math.Unit = -1,
         specified_block_size: math.Unit = -1,
+        /// The specified `height` when it is a percentage. Its content height is the
+        /// content's while the containing block's height is indefinite (CSS 2.1 §10.5)
+        /// — `height_auto` stays false: `align-self: stretch` needs a specified `auto`
+        /// — and `relayout.resolvePercentHeights` sets the resolved one when the parent's
+        /// content height becomes definite.
+        height_percentage: ?values.types.Percentage = null,
         /// A column flex layout changed this auto-height item's height: its
         /// content is laid out again for the natural height before the next.
         flexed_block: bool = false,

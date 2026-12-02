@@ -329,6 +329,10 @@ pub fn intrinsicFlags(env: *const zss.Environment, specified: BlockComputedSizes
         .margin_top_auto = specified.vertical_edges.margin_top == .auto,
         .margin_bottom_auto = specified.vertical_edges.margin_bottom == .auto,
         .height_auto = specified.content_height.height == .auto,
+        .height_percentage = switch (specified.content_height.height) {
+            .percentage => |v| v,
+            else => null,
+        },
         .border_box = specified.content_width.box_sizing == .border_box,
         .min_width_auto = specified.content_width.min_width == .auto,
         .min_height_auto = specified.content_height.min_height == .auto,
@@ -1510,10 +1514,12 @@ pub fn offsetChildBlocksFlex(
             // An earlier flex layout may have changed the height; the item's
             // own height is the natural one again before it is measured.
             if (flags.flexed_block) {
+                relayout.unresolvePercentHeights(layout, subtree, subtree_id, child_idx);
                 relayout.relayoutContent(layout, subtree, subtree_id, child_idx, bo.content_size.w);
                 subtree.items(.intrinsic)[child_idx].flexed_block = false;
             } else if (!flags.height_auto and flags.specified_block_size >= 0) {
                 relayout.setContentHeight(subtree, child_idx, flags.specified_block_size);
+                relayout.resolvePercentHeights(layout, subtree, subtree_id, child_idx);
             }
             relayout.resizeItem(layout, subtree, subtree_id, child_idx, border_w);
         }
@@ -1632,9 +1638,12 @@ pub fn offsetChildBlocksFlex(
             // The item's content keeps the width it has; only its height
             // changes (the main size of a column item).
             const bo = subtree.items(.box_offsets)[child_idx];
-            if (bo.border_size.h == used_main_sizes[ci]) continue;
-            relayout.setContentHeight(subtree, child_idx, @max(0, used_main_sizes[ci] -| (bo.border_size.h -| bo.content_size.h)));
-            if (subtree.items(.intrinsic)[child_idx].height_auto) subtree.items(.intrinsic)[child_idx].flexed_block = true;
+            if (bo.border_size.h != used_main_sizes[ci]) {
+                relayout.setContentHeight(subtree, child_idx, @max(0, used_main_sizes[ci] -| (bo.border_size.h -| bo.content_size.h)));
+                if (subtree.items(.intrinsic)[child_idx].height_auto) subtree.items(.intrinsic)[child_idx].flexed_block = true;
+            }
+            // A flexed main size is definite when the container's is (§9.8).
+            if (container_height != null) relayout.resolvePercentHeights(layout, subtree, subtree_id, child_idx);
         }
     }
 
@@ -1786,6 +1795,8 @@ pub fn offsetChildBlocksFlex(
                 const edges = box_offsets.border_size.h -| box_offsets.content_size.h;
                 // §9.4 step 11 gives the stretched size, which `min-` / `max-height` still limit (§9.7 / CSS 2.1 §10.7).
                 relayout.setContentHeight(subtree, child_idx, solve.clampSize(@max(0, line_cross - cm[0] - cm[1] - edges), subtree.items(.min_block_size)[child_idx], subtree.items(.max_block_size)[child_idx]));
+                // §9.4 step 11: the stretched size is the item's definite cross size.
+                relayout.resolvePercentHeights(layout, subtree, subtree_id, child_idx);
             }
             const cross_offset: Unit = cross_cursor +| if (cross_auto_count > 0) 0 else switch (effective_align) {
                 .flex_start => 0,

@@ -249,9 +249,8 @@ fn relayoutContentAuto(layout: *Layout, subtree: Subtree.View, subtree_id: Subtr
 
     // Vertical positions and the auto height (CSS 2.1 §10.6.3). A BFC root's
     // first child margin cannot escape (§8.3.1).
-    var parent_edge = bo.content_pos.y;
+    const parent_edge = positioningEdge(subtree, index);
     const bfc_root = subtree.items(.is_bfc)[index] or subtree.items(.out_of_flow)[index];
-    if (bfc_root and parent_edge == 0) parent_edge = 1;
     const result = flow.offsetChildBlocks(subtree, index, skip, content_w, parent_edge, box_tree);
     if (!subtree.items(.intrinsic)[index].height_auto) return;
     // The last child's bottom margin collapses with this block's (§8.3.1).
@@ -262,6 +261,68 @@ fn relayoutContentAuto(layout: *Layout, subtree: Subtree.View, subtree_id: Subtr
         return;
     }
     setAutoHeight(subtree, index, result.auto_height);
+}
+
+/// Whether the children of block `index` are laid out by an algorithm of their own
+/// (flex, grid, table, floats) rather than as normal flow.
+fn laysOutItsOwnChildren(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id, index: Subtree.Size) bool {
+    return layout.box_gen.grid_containers.contains(.{ .subtree_id = subtree_id, .block_idx = index }) or
+        layout.box_gen.flex_containers.contains(.{ .subtree_id = subtree_id, .block_idx = index }) or
+        subtree.items(.bfc_floats)[index] or table.isTable(layout, subtree_id, index);
+}
+
+/// The content height of block `index` has become definite (a flexed or stretched
+/// flex item, CSS Flexbox §9.8 and §9.4 step 11): its in-flow block children's
+/// percentage heights resolve against it (CSS 2.1 §10.5) and the children are
+/// positioned again. A child that is a flex, grid or table container, or has floats, lays
+/// its own children out for the height it got. Items of such a container as `index`
+/// itself are not resolved.
+pub fn resolvePercentHeights(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id, index: Subtree.Size) void {
+    if (laysOutItsOwnChildren(layout, subtree, subtree_id, index)) return;
+    const skip = subtree.items(.skip)[index];
+    const bo = subtree.items(.box_offsets)[index];
+    var any = false;
+    var child = index + 1;
+    while (child < index + skip) : (child += subtree.items(.skip)[child]) {
+        if (subtree.items(.out_of_flow)[child] or subtree.items(.type)[child] != .block) continue;
+        const flags = subtree.items(.intrinsic)[child];
+        const percentage = flags.height_percentage orelse continue;
+        any = true;
+        const cbo = subtree.items(.box_offsets)[child];
+        const resolved = solve.positivePercentage(percentage, bo.content_size.h);
+        const content = if (flags.border_box) @max(0, resolved -| (cbo.border_size.h -| cbo.content_size.h)) else resolved;
+        setContentHeight(subtree, child, solve.clampSize(content, subtree.items(.min_block_size)[child], subtree.items(.max_block_size)[child]));
+        if (laysOutItsOwnChildren(layout, subtree, subtree_id, child)) {
+            relayoutContentAuto(layout, subtree, subtree_id, child, cbo.content_size.w);
+        } else resolvePercentHeights(layout, subtree, subtree_id, child);
+    }
+    if (any) _ = flow.offsetChildBlocks(subtree, index, skip, bo.content_size.w, positioningEdge(subtree, index), layout.box_tree.ptr);
+}
+
+/// The inverse: block `index` is measured for its natural height again, so the
+/// percentage heights of its children that `resolvePercentHeights` made definite
+/// are `auto` and take their content's height.
+pub fn unresolvePercentHeights(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id, index: Subtree.Size) void {
+    if (laysOutItsOwnChildren(layout, subtree, subtree_id, index)) return;
+    const skip = subtree.items(.skip)[index];
+    var child = index + 1;
+    while (child < index + skip) : (child += subtree.items(.skip)[child]) {
+        if (subtree.items(.out_of_flow)[child] or subtree.items(.type)[child] != .block) continue;
+        if (subtree.items(.intrinsic)[child].height_percentage == null) continue;
+        unresolvePercentHeights(layout, subtree, subtree_id, child);
+        // `relayoutContentAuto` takes the content's height only for an `auto` one.
+        subtree.items(.intrinsic)[child].height_auto = true;
+        relayoutContentAuto(layout, subtree, subtree_id, child, subtree.items(.box_offsets)[child].content_size.w);
+        subtree.items(.intrinsic)[child].height_auto = false;
+    }
+}
+
+/// border_block_start + padding_block_start of block `index`, as `offsetChildBlocks`
+/// takes it: a BFC root's first child margin cannot escape (CSS 2.1 §8.3.1).
+fn positioningEdge(subtree: Subtree.View, index: Subtree.Size) Unit {
+    const edge = subtree.items(.box_offsets)[index].content_pos.y;
+    const bfc_root = subtree.items(.is_bfc)[index] or subtree.items(.out_of_flow)[index];
+    return if (bfc_root and edge == 0) 1 else edge;
 }
 
 /// Set an `auto` content height, limited by `min-height` / `max-height`

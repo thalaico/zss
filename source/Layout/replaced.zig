@@ -144,6 +144,7 @@ pub fn applyNaturalSize(env: *const zss.Environment, node: NodeId, sizes: *Block
     if (height_auto) {
         sizes.setValue(.block_size, zss.math.unitsFromFloat(@round(h)));
         sizes.intrinsic.height_auto = false;
+        sizes.intrinsic.height_percentage = null;
     }
 }
 
