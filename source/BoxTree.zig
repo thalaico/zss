@@ -342,7 +342,33 @@ pub const Ratio = struct {
 };
 
 pub const IntrinsicFlags = struct {
-        width: enum(u2) { auto, fixed, percentage } = .auto,
+        /// What `width` is. With a `<box-size>` keyword (CSS Sizing 3 §3.2) the box
+        /// has the width the keyword gave it against the available space it was
+        /// last sized in (`Layout/sizing.zig`): a box that is sized again takes it
+        /// anew, any other reader finds a width that is not `auto`.
+        width: Width = .auto,
+        /// The keyword of `min-width` / `max-width`, when there is one: the stored
+        /// `min_inline_size` / `max_inline_size` are what it came to the last time
+        /// the box was sized (`sizing.updateInlineLimits`).
+        min_width_keyword: values.types.SizeKeyword = .none,
+        max_width_keyword: values.types.SizeKeyword = .none,
+        /// `min-width` / `max-width` when they are percentages: resolved against
+        /// the containing block the box is sized in, each time
+        /// (`sizing.updateInlineLimits`), and nothing as limits of the box's
+        /// intrinsic contributions (CSS Sizing 3 §5.2.1).
+        min_width_percentage: ?values.types.Percentage = null,
+        max_width_percentage: ?values.types.Percentage = null,
+        /// The keyword of `height`. A content keyword sizes the block axis as
+        /// `auto` does (§3.2: "equivalent to its automatic size") — `height_auto`
+        /// is set — but the height is not `auto`: nothing stretches it
+        /// (`stretchesBlock`). `stretch` is a definite height where the containing
+        /// block's is (§4.2) and `auto` elsewhere.
+        height_keyword: values.types.SizeKeyword = .none,
+        /// The keyword of `min-height` / `max-height`: the stored `min_block_size`
+        /// / `max_block_size` are the content's height, set wherever the content is
+        /// laid out (`sizing.updateBlockLimits`).
+        min_height_keyword: values.types.SizeKeyword = .none,
+        max_height_keyword: values.types.SizeKeyword = .none,
         margin_start_auto: bool = false,
         margin_end_auto: bool = false,
         height_auto: bool = true,
@@ -385,6 +411,52 @@ pub const IntrinsicFlags = struct {
         /// of a box without content — `inline_size`: its min- / max-content inline
         /// sizes; `size`: its `auto` block size too.
         contain: values.types.ContainerType = .normal,
+
+        pub const Width = enum(u3) {
+            auto,
+            fixed,
+            percentage,
+            min_content,
+            max_content,
+            fit_content,
+            stretch,
+
+            pub fn keyword(self: Width) values.types.SizeKeyword {
+                return switch (self) {
+                    .auto, .fixed, .percentage => .none,
+                    .min_content => .min_content,
+                    .max_content => .max_content,
+                    .fit_content => .fit_content,
+                    .stretch => .stretch,
+                };
+            }
+
+            /// A length known without the content or the available space.
+            pub fn definite(self: Width) bool {
+                return self == .fixed;
+            }
+        };
+
+        /// The specified `height` is `auto`: a flex or grid container may stretch
+        /// the box (CSS Flexbox §9.4 step 11, Box Alignment 3 §6.1), and an
+        /// absolutely positioned box takes the height its insets leave (CSS 2.1
+        /// §10.6.4). A content keyword is sized like `auto` and never stretched.
+        pub fn stretchesBlock(self: IntrinsicFlags) bool {
+            return self.height_auto and !self.height_keyword.intrinsic();
+        }
+
+        /// Any sizing property of the inline axis holds a `<box-size>` keyword.
+        pub fn hasInlineKeyword(self: IntrinsicFlags) bool {
+            return self.width.keyword() != .none or self.min_width_keyword != .none or self.max_width_keyword != .none;
+        }
+
+        /// `min-width` or `max-width` depends on the containing block or on the
+        /// content: the stored limits are brought up to date where the box is
+        /// sized, and a specified width is limited by them anew.
+        pub fn inlineLimitsVary(self: IntrinsicFlags) bool {
+            return self.min_width_keyword != .none or self.max_width_keyword != .none or
+                self.min_width_percentage != null or self.max_width_percentage != null;
+        }
     };
 
     pub const Block = struct {

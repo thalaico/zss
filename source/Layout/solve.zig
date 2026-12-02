@@ -241,7 +241,7 @@ pub fn boxStyle(specified: SpecifiedValues(.box_style), comptime is_root: zss.La
 
     const used: BoxTree.BoxStyle = .{
         .outer = switch (computed.display) {
-            .block, .list_item => .{ .block = .flow },
+            .block, .list_item, .flow_root => .{ .block = .flow },
             .@"inline" => .{ .@"inline" = .@"inline" },
             .inline_block => .{ .@"inline" = .{ .block = .flow } },
             .table => .{ .block = .flow },
@@ -269,6 +269,7 @@ fn blockify(display: types.Display) types.Display {
     // TODO: There should be a slightly different version of this switch table for the root element. (See rule 4 of secion 9.7)
     return switch (display) {
         .block, .list_item => .block,
+        .flow_root => .flow_root,
         .@"inline", .inline_block => .block,
         .table => .table,
         .table_row, .table_cell, .table_caption, .table_column, .table_column_group => .block,
@@ -283,7 +284,7 @@ fn blockify(display: types.Display) types.Display {
 
 fn innerBlockType(computed_display: types.Display) BoxTree.BoxStyle.InnerBlock {
     return switch (computed_display) {
-        .block, .list_item => .flow,
+        .block, .list_item, .flow_root => .flow,
         .table => .flow,
         .table_row => .flow,
         .table_cell, .table_caption, .table_column, .table_column_group => .flow,

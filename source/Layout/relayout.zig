@@ -41,6 +41,7 @@ const table = @import("./table.zig");
 const bfc = @import("./bfc.zig");
 const inline_layout = @import("./inline.zig");
 const replaced = @import("./replaced.zig");
+const sizing = @import("./sizing.zig");
 
 /// Used inline size and inline margins of a block-level box.
 pub const InlineSize = struct {
@@ -53,7 +54,14 @@ pub const InlineSize = struct {
 /// of inline size `cb_width`, per CSS 2.1 §10.3.3 (block-level, non-replaced,
 /// in normal flow). Grid items with `justify-self: normal` resolve the same
 /// way against their grid area (CSS Grid 1 §6.2, CSS Box Alignment 3 §6.1).
-pub fn usedInlineSize(env: *const zss.Environment, subtree: Subtree.View, index: Subtree.Size, cb_width: Unit) InlineSize {
+///
+/// A `<box-size>` keyword of `width` (CSS Sizing 3 §3.2) is its length in this
+/// containing block, and the width is then not `auto`: the auto margins take the
+/// rest. Keywords of `min-width` / `max-width` become lengths first.
+pub fn usedInlineSize(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id, index: Subtree.Size, cb_width: Unit) InlineSize {
+    const env = layout.inputs.env;
+    sizing.resolvePercentLimits(subtree, index, cb_width);
+    const keyword_w = sizing.keywordInlineSize(layout, subtree, subtree_id, index, cb_width);
     const bo = subtree.items(.box_offsets)[index];
     const margins = subtree.items(.margins)[index];
     const flags = subtree.items(.intrinsic)[index];
@@ -66,7 +74,9 @@ pub fn usedInlineSize(env: *const zss.Environment, subtree: Subtree.View, index:
     var margin_left: Unit = if (flags.margin_start_auto) 0 else if (specified[0] != 0) specified[0] else margins.left;
     var margin_right: Unit = if (flags.margin_end_auto) 0 else if (specified[1] != 0) specified[1] else if (flags.width == .auto) margins.right else 0;
     var content_w: Unit = switch (flags.width) {
-        .fixed => bo.content_size.w,
+        // (Limits that depend on the containing block or the content limit the
+        // specified width anew: the width the box has was limited by the last.)
+        .fixed => if (flags.inlineLimitsVary() and flags.specified_inline_size >= 0) flags.specified_inline_size else bo.content_size.w,
         .percentage => blk: {
             const resolved: Unit = switch (subtree.items(.percent_width)[index]) {
                 .percentage => |p| solve.percentage(p, cb_width),
@@ -75,6 +85,7 @@ pub fn usedInlineSize(env: *const zss.Environment, subtree: Subtree.View, index:
             break :blk @max(0, if (flags.border_box) resolved -| edges else resolved);
         },
         .auto => @max(0, cb_width -| edges -| margin_left -| margin_right),
+        .min_content, .max_content, .fit_content, .stretch => keyword_w.?,
     };
     // CSS 2.1 §10.4: a width outside min/max-width is computed again with
     // the limit as the specified width — auto margins included.
@@ -102,7 +113,7 @@ pub fn usedInlineSize(env: *const zss.Environment, subtree: Subtree.View, index:
 /// out again when the content box width changed (it depends on nothing
 /// else that a relayout can change).
 pub fn relayoutBlock(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id, index: Subtree.Size, cb_width: Unit) void {
-    const used = usedInlineSize(layout.inputs.env, subtree, index, cb_width);
+    const used = usedInlineSize(layout, subtree, subtree_id, index, cb_width);
     const bo = &subtree.items(.box_offsets)[index];
     const margins = &subtree.items(.margins)[index];
     const edges = bo.border_size.w -| bo.content_size.w;
@@ -122,7 +133,7 @@ pub fn relayoutBlock(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree
 pub fn relayoutChild(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id, index: Subtree.Size, cb_width: Unit) void {
     switch (subtree.items(.type)[index]) {
         .block => relayoutBlock(layout, subtree, subtree_id, index, cb_width),
-        .ifc_container => |ifc_id| relayoutIfc(layout, subtree, index, ifc_id, cb_width),
+        .ifc_container => |ifc_id| relayoutIfc(layout, subtree, subtree_id, index, ifc_id, cb_width),
         .subtree_proxy => |child_id| {
             // The root of the child subtree is a block or, for the lines of
             // a shrink-to-fit block, an inline formatting context.
@@ -148,7 +159,7 @@ pub fn resizeItem(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id
         },
         .ifc_container => |ifc_id| {
             if (subtree.items(.box_offsets)[index].border_size.w == border_w) return;
-            relayoutIfc(layout, subtree, index, ifc_id, border_w);
+            relayoutIfc(layout, subtree, subtree_id, index, ifc_id, border_w);
         },
         .subtree_proxy => |child_id| {
             const child_subtree = layout.box_tree.ptr.getSubtree(child_id).view();
@@ -160,8 +171,10 @@ pub fn resizeItem(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id
 
 /// Re-split the lines of the inline formatting context at child `index` for
 /// a content width of `width`.
-fn relayoutIfc(layout: *Layout, subtree: Subtree.View, index: Subtree.Size, ifc_id: BoxTree.InlineFormattingContext.Id, width: Unit) void {
+fn relayoutIfc(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id, index: Subtree.Size, ifc_id: BoxTree.InlineFormattingContext.Id, width: Unit) void {
     const ifc = layout.box_tree.ptr.getIfc(ifc_id);
+    // The atomic inlines were sized in the width the lines had (CSS 2.1 §10.3.9).
+    if (subtree.items(.box_offsets)[index].content_size.w != width) inline_layout.resizeInlineBlocks(layout, subtree, subtree_id, ifc, width);
     ifc.line_boxes.clearRetainingCapacity();
     const result = inline_layout.splitIntoLineBoxes(layout, subtree, ifc, width, null) catch return;
     // CSS 2.1 §9.2.2.1: an IFC with no visible content (inter-element white
@@ -221,6 +234,10 @@ fn relayoutContentAuto(layout: *Layout, subtree: Subtree.View, subtree_id: Subtr
         }
         return;
     }
+    // (One of a height of its own: nothing follows the width.)
+    if (subtree.items(.node)[index]) |node| {
+        if (layout.inputs.env.getNodeProperty(.replaced, node) == .object) return;
+    }
 
     if (table.relayoutTable(layout, subtree, subtree_id, index, content_w)) |height| {
         setContentHeight(subtree, index, height);
@@ -230,6 +247,7 @@ fn relayoutContentAuto(layout: *Layout, subtree: Subtree.View, subtree_id: Subtr
     if (layout.box_gen.grid_containers.getPtr(.{ .subtree_id = subtree_id, .block_idx = index })) |info| {
         const container_height: ?Unit = if (subtree.items(.intrinsic)[index].height_auto) null else bo.content_size.h;
         const height = grid.layoutGrid(layout, subtree, subtree_id, index, skip, content_w, container_height, info);
+        contentLaidOut(subtree, index, height);
         if (subtree.items(.intrinsic)[index].height_auto) setAutoHeight(subtree, index, height);
         return;
     }
@@ -239,6 +257,7 @@ fn relayoutContentAuto(layout: *Layout, subtree: Subtree.View, subtree_id: Subtr
         // the size it was given (`resizeItem`).
         const container_height: ?Unit = if (subtree.items(.intrinsic)[index].height_auto) null else bo.content_size.h;
         const height = flex.layoutFlex(layout, subtree, subtree_id, index, skip, content_w, container_height, subtree.items(.min_block_size)[index], subtree.items(.max_block_size)[index], info);
+        contentLaidOut(subtree, index, height);
         if (subtree.items(.intrinsic)[index].height_auto) setAutoHeight(subtree, index, height);
         return;
     }
@@ -246,6 +265,7 @@ fn relayoutContentAuto(layout: *Layout, subtree: Subtree.View, subtree_id: Subtr
     // A formatting context with floats is laid out top-down (bfc.zig).
     if (subtree.items(.bfc_floats)[index]) {
         const height = bfc.layoutBfc(layout, subtree, subtree_id, index, skip, content_w);
+        contentLaidOut(subtree, index, height);
         if (subtree.items(.intrinsic)[index].height_auto) setContentHeight(subtree, index, height);
         return;
     }
@@ -262,6 +282,7 @@ fn relayoutContentAuto(layout: *Layout, subtree: Subtree.View, subtree_id: Subtr
     const parent_edge = positioningEdge(subtree, index);
     const bfc_root = subtree.items(.is_bfc)[index] or subtree.items(.out_of_flow)[index];
     const result = flow.offsetChildBlocks(subtree, index, skip, content_w, parent_edge, box_tree);
+    contentLaidOut(subtree, index, result.auto_height);
     if (!subtree.items(.intrinsic)[index].height_auto) return;
     // The last child's bottom margin collapses with this block's (§8.3.1).
     const end_edges = bo.border_size.h -| bo.content_pos.y -| bo.content_size.h;
@@ -271,6 +292,18 @@ fn relayoutContentAuto(layout: *Layout, subtree: Subtree.View, subtree_id: Subtr
         return;
     }
     setAutoHeight(subtree, index, result.auto_height);
+}
+
+/// The content of block `index` was laid out and is `content_height` high: the
+/// content keywords of `min-height` / `max-height` (CSS Sizing 3 §3.2) are that
+/// height, and a specified height is limited by them anew.
+fn contentLaidOut(subtree: Subtree.View, index: Subtree.Size, content_height: Unit) void {
+    const flags = subtree.items(.intrinsic)[index];
+    if (!flags.min_height_keyword.intrinsic() and !flags.max_height_keyword.intrinsic()) return;
+    sizing.updateBlockLimits(subtree, index, content_height);
+    if (!flags.height_auto and flags.specified_block_size >= 0) {
+        setContentHeight(subtree, index, solve.clampSize(flags.specified_block_size, subtree.items(.min_block_size)[index], subtree.items(.max_block_size)[index]));
+    }
 }
 
 /// Whether the children of block `index` are laid out by an algorithm of their own

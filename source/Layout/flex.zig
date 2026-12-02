@@ -43,6 +43,7 @@ const Subtree = BoxTree.Subtree;
 const BoxGen = @import("./BoxGen.zig");
 const FlexContainerInfo = BoxGen.FlexContainerInfo;
 const intrinsic = @import("./intrinsic.zig");
+const sizing = @import("./sizing.zig");
 const relayout = @import("./relayout.zig");
 const replaced_layout = @import("./replaced.zig");
 const solve = @import("./solve.zig");
@@ -277,7 +278,10 @@ fn layoutInner(f: *Flex, skip: Subtree.Size) !Unit {
 
     // §9.4 step 11: the used cross size of each item.
     for (lines.items) |line| {
-        for (items[line.start..line.end]) |*item| stretchItem(f, item, line.cross);
+        for (items[line.start..line.end]) |*item| {
+            if (f.height == null) crossStretch(f, item, line.cross);
+            stretchItem(f, item, line.cross);
+        }
     }
 
     // §9.5: main-axis alignment.
@@ -348,6 +352,9 @@ fn collectItems(f: *Flex, skip: Subtree.Size) !void {
         // §9.6 step 13); an earlier layout may have left its share in it.
         if (item.is_block) {
             const flags = subtree.items(.intrinsic)[child];
+            // CSS Sizing 3 §3.2: keywords of `min-width` / `max-width` in the space
+            // the item has, the container's content box.
+            sizing.updateInlineLimits(f.layout, subtree, f.subtree_id, child, f.width);
             const m = subtree.items(.margins)[child];
             const horizontal: [2]bool = .{ flags.margin_start_auto, flags.margin_end_auto };
             const vertical: [2]bool = .{ flags.margin_top_auto, flags.margin_bottom_auto };
@@ -438,14 +445,24 @@ fn settleColumnItemWidths(f: *Flex) void {
         const bo = subtree.items(.box_offsets)[box];
         const available = @max(0, f.width -| item.marginsCross());
         const width_kind: @TypeOf(flags.width) = if (autoWidth(f, box)) .auto else flags.width;
+        // `min-width` / `max-width` against the container's content box: a
+        // percentage (CSS 2.1 §10.4), a keyword (CSS Sizing 3 §3.2).
+        sizing.resolvePercentLimits(subtree, box, f.width);
+        sizing.updateInlineLimits(layout, subtree, f.subtree_id, box, f.width);
         const border_w = switch (width_kind) {
             .auto => blk: {
                 const stretch = item.alignment == .stretch and !f.multi_line and !item.auto_cross[0] and !item.auto_cross[1];
                 const w = if (stretch) available else @min(available, intrinsic.blockBorderBoxSizes(layout, subtree, f.subtree_id, box).max);
                 break :blk relayout.clampBorderInlineSize(subtree, box, w);
             },
-            .fixed => bo.border_size.w,
-            .percentage => relayout.usedInlineSize(layout.inputs.env, subtree, box, f.width).content_w +| (bo.border_size.w -| bo.content_size.w),
+            .fixed => if (flags.inlineLimitsVary() and flags.specified_inline_size >= 0)
+                relayout.clampBorderInlineSize(subtree, box, flags.specified_inline_size +| (bo.border_size.w -| bo.content_size.w))
+            else
+                bo.border_size.w,
+            .percentage => relayout.usedInlineSize(layout, subtree, f.subtree_id, box, f.width).content_w +| (bo.border_size.w -| bo.content_size.w),
+            // CSS Sizing 3 §3.2: a keyword in the container's content box. The
+            // width is not `auto`: `align-self: stretch` does not apply.
+            .min_content, .max_content, .fit_content, .stretch => sizing.borderBoxInlineSize(layout, subtree, f.subtree_id, box, f.width),
         };
         // An earlier flex layout may have changed the height: the item's own is the
         // natural one again before it is measured.
@@ -460,7 +477,7 @@ fn settleColumnItemWidths(f: *Flex) void {
             relayout.relayoutContent(layout, subtree, f.subtree_id, box, bo.content_size.w);
             subtree.items(.intrinsic)[box].flexed_block = false;
         } else if (!flags.height_auto and flags.specified_block_size >= 0) {
-            relayout.setContentHeight(subtree, box, flags.specified_block_size);
+            relayout.setContentHeight(subtree, box, solve.clampSize(flags.specified_block_size, subtree.items(.min_block_size)[box], subtree.items(.max_block_size)[box]));
             relayout.resolvePercentHeights(layout, subtree, f.subtree_id, box);
         }
         relayout.resizeItem(layout, subtree, f.subtree_id, box, border_w);
@@ -519,6 +536,10 @@ fn flexBaseSize(f: *Flex, item: *Item) Unit {
     const main = f.mainSize();
     const specified: ?Unit = switch (basis) {
         .auto, .content => null,
+        // A content keyword is indefinite (CSS Sizing 3 §2); `stretch` is a
+        // length where the container's main size is definite (§4.2).
+        .min_content, .max_content, .fit_content => null,
+        .stretch => if (main) |m| sizing.stretchFit(m, item.edges, item.marginsMain()) +| (if (flags.border_box) item.edges else 0) else null,
         .px => |v| solve.length(.px, v),
         .em => |v| solve.length(.px, v * layout.computer.resolvedFontSizePxForNode(.box_gen, node.?)),
         .rem => |v| solve.length(.px, v * f.info.root_font_size_px),
@@ -551,11 +572,22 @@ fn flexBaseSize(f: *Flex, item: *Item) Unit {
             },
             .percentage => {
                 item.basis_definite = true;
-                return relayout.usedInlineSize(env, subtree, box, f.width).content_w +| item.edges;
+                return relayout.usedInlineSize(layout, subtree, f.subtree_id, box, f.width).content_w +| item.edges;
             },
+            // §9.2 step 3E: sized into the available space with its main size
+            // property, a `<box-size>` keyword (CSS Sizing 3 §3.2).
+            .min_content, .max_content, .fit_content, .stretch => return sizing.borderBoxInlineSize(layout, subtree, f.subtree_id, box, f.width),
         }
     }
-    return contentMainSize(f, item, basis == .content);
+    // `flex-basis: min-content | max-content | fit-content` (CSS Sizing 3 §3.2):
+    // the item's intrinsic sizes in a row; in a column a content keyword is the
+    // automatic size (`content`).
+    if (!f.column and item.is_block and basis.keyword() != .none) {
+        const content = sizing.contentSizes(layout, subtree, f.subtree_id, box);
+        const stretch = sizing.stretchFit(main orelse f.width, item.edges, item.marginsMain());
+        return sizing.keywordSize(basis.keyword(), content, stretch) +| item.edges;
+    }
+    return contentMainSize(f, item, basis == .content or basis.keyword() != .none);
 }
 
 /// §9.2 step 3 B-E: the flex base size of an item whose used flex basis is
@@ -591,7 +623,7 @@ fn ratioBaseSize(f: *Flex, item: *const Item) ?Unit {
     const cross = f.height orelse return null;
     const subtree = f.subtree;
     const flags = subtree.items(.intrinsic)[item.box];
-    if (flags.ratio.value == 0 or flags.width != .auto or !flags.height_auto) return null;
+    if (flags.ratio.value == 0 or flags.width != .auto or !flags.stretchesBlock()) return null;
     if (item.alignment != .stretch or item.auto_cross[0] or item.auto_cross[1]) return null;
     const bo = subtree.items(.box_offsets)[item.box];
     const edges_w = bo.border_size.w -| bo.content_size.w;
@@ -715,7 +747,11 @@ fn mainLimits(f: *Flex, item: *Item) void {
         .fixed => if (flags.specified_inline_size >= 0) {
             minimum = @min(minimum, flags.specified_inline_size +| item.edges);
         },
-        .percentage => minimum = @min(minimum, relayout.usedInlineSize(layout.inputs.env, subtree, box, f.width).content_w +| item.edges),
+        .percentage => minimum = @min(minimum, relayout.usedInlineSize(layout, subtree, f.subtree_id, box, f.width).content_w +| item.edges),
+        // A content keyword is not a definite size: no specified size suggestion.
+        .min_content, .max_content, .fit_content => {},
+        // `stretch` is one: the container's main size is definite here (CSS Sizing 3 §4.2).
+        .stretch => minimum = @min(minimum, sizing.stretchFit(f.width, item.edges, item.marginsMain()) +| item.edges),
     }
     item.min = @min(minimum, item.max);
 }
@@ -893,6 +929,8 @@ fn applyMainSize(f: *Flex, item: *Item) void {
     const subtree = f.subtree;
     const box = item.box;
     if (!f.column) {
+        // The hypothetical cross size: a `stretch` in the cross axis fills nothing yet.
+        crossStretch(f, item, null);
         const unchanged = subtree.items(.box_offsets)[box].border_size.w == item.target;
         // A stretched height of an earlier layout is not the item's own.
         const restore = item.is_block and subtree.items(.intrinsic)[box].flexed_block;
@@ -902,6 +940,7 @@ fn applyMainSize(f: *Flex, item: *Item) void {
             if (unchanged) relayout.relayoutContent(layout, subtree, f.subtree_id, box, subtree.items(.box_offsets)[box].content_size.w);
             subtree.items(.intrinsic)[box].flexed_block = false;
         }
+        if (f.height) |height| crossStretch(f, item, height);
         item.cross = subtree.items(.box_offsets)[box].border_size.h;
         return;
     }
@@ -972,6 +1011,59 @@ fn firstBaseline(layout: *Layout, subtree: Subtree.View, index: Subtree.Size) ?U
     }
 }
 
+/// CSS Sizing 3 §4.2 in the cross axis of a row container: `stretch` in the
+/// `height`, `min-height` or `max-height` of an item fills `available` — the
+/// container's cross size when that is definite, else the cross size of the item's
+/// line, whatever its `align-self` (as Blink: measured). While that is not known
+/// (`available` null: the hypothetical cross size, §9.4 step 7) the three behave as
+/// `auto`, 0 and `none`.
+fn crossStretch(f: *Flex, item: *Item, available: ?Unit) void {
+    if (f.column or !item.is_block) return;
+    const layout = f.layout;
+    const subtree = f.subtree;
+    const box = item.box;
+    const flags = subtree.items(.intrinsic)[box];
+    const min_stretch = flags.min_height_keyword == .stretch;
+    const max_stretch = flags.max_height_keyword == .stretch;
+    if (!min_stretch and !max_stretch and flags.height_keyword != .stretch) return;
+    const bo = subtree.items(.box_offsets)[box];
+    const edges = bo.border_size.h -| bo.content_size.h;
+    const fit: ?Unit = if (available) |space| sizing.stretchFit(space, edges, item.marginsCross()) else null;
+    const old_min = subtree.items(.min_block_size)[box];
+    const old_max = subtree.items(.max_block_size)[box];
+    if (min_stretch) subtree.items(.min_block_size)[box] = fit orelse 0;
+    if (max_stretch) subtree.items(.max_block_size)[box] = fit orelse infinity;
+    const min = subtree.items(.min_block_size)[box];
+    const max = subtree.items(.max_block_size)[box];
+
+    if (flags.height_keyword == .stretch) {
+        // The height the content gives comes back with the next layout (`flexed_block`).
+        const height = solve.clampSize(fit orelse return, min, max);
+        subtree.items(.intrinsic)[box].flexed_block = flags.height_auto;
+        if (height != bo.content_size.h) {
+            relayout.setContentHeight(subtree, box, height);
+            relayout.contentHeightBecameDefinite(layout, subtree, f.subtree_id, box);
+        } else relayout.resolvePercentHeights(layout, subtree, f.subtree_id, box);
+    } else if (!flags.height_auto and flags.specified_block_size >= 0) {
+        const height = solve.clampSize(flags.specified_block_size, min, max);
+        if (height != bo.content_size.h) {
+            relayout.setContentHeight(subtree, box, height);
+            relayout.contentHeightBecameDefinite(layout, subtree, f.subtree_id, box);
+        }
+    } else if (fit == null) {
+        // An automatic height: the content's, within the new limits (`applyMainSize`
+        // lays the content out again).
+        if (min != old_min or max != old_max) subtree.items(.intrinsic)[box].flexed_block = true;
+    } else {
+        const height = solve.clampSize(bo.content_size.h, min, max);
+        if (height != bo.content_size.h) {
+            relayout.setContentHeight(subtree, box, height);
+            subtree.items(.intrinsic)[box].flexed_block = true;
+        }
+    }
+    item.cross = subtree.items(.box_offsets)[box].border_size.h;
+}
+
 /// §9.4 step 11: a stretched item (an `auto` cross size, no auto cross margin)
 /// takes its line's cross size, within its min and max cross sizes; its contents
 /// are laid out again with that size as definite.
@@ -994,7 +1086,9 @@ fn stretchItem(f: *Flex, item: *Item, line_cross: Unit) void {
         item.cross = width;
         return;
     }
-    if (!flags.height_auto) return;
+    // A content keyword of `height` is sized as `auto` but is not `auto`: the
+    // item is not stretched (§9.4 step 11, CSS Sizing 3 §3.2).
+    if (!flags.stretchesBlock()) return;
     const edges = bo.border_size.h -| bo.content_size.h;
     const content = solve.clampSize(@max(0, outer -| edges), subtree.items(.min_block_size)[box], subtree.items(.max_block_size)[box]);
     item.cross = content +| edges;
@@ -1162,6 +1256,39 @@ fn alignLines(f: *Flex, lines: []Line, inner_cross: Unit, lines_extent: Unit, ga
 // ---------------------------------------------------------------------------
 // §4.1 The static position of an absolutely positioned child
 // ---------------------------------------------------------------------------
+
+/// CSS Position 3 §3.5.1: how the static-position rectangle of an absolutely
+/// positioned child of a flex container (the container's content box) aligns the
+/// child, per physical axis (x, then y): `justify-content` in the main axis, the
+/// child's `align-self` in the cross axis.
+pub const StaticEdge = enum { start, center, end };
+
+pub fn staticAlignment(info: *const FlexContainerInfo, align_self: types.AlignSelf) [2]StaticEdge {
+    const column = info.isColumn();
+    const wrap_reverse = info.wrap == .wrap_reverse;
+    const main_logical: StaticEdge = switch (justification(info.justify_content, column, info.isReverse())) {
+        .flex_start, .space_between => .start,
+        .flex_end => .end,
+        .center, .space_around, .space_evenly => .center,
+    };
+    const cross_logical: StaticEdge = switch (itemAlignment(align_self, info.align_items, wrap_reverse)) {
+        .flex_start, .stretch => .start,
+        .flex_end => .end,
+        .center => .center,
+        .baseline => if (wrap_reverse) .end else .start,
+    };
+    const main = if (info.isReverse()) flipEdge(main_logical) else main_logical;
+    const cross = if (wrap_reverse) flipEdge(cross_logical) else cross_logical;
+    return if (column) .{ cross, main } else .{ main, cross };
+}
+
+fn flipEdge(edge: StaticEdge) StaticEdge {
+    return switch (edge) {
+        .start => .end,
+        .center => .center,
+        .end => .start,
+    };
+}
 
 /// Where the margin box of an absolutely positioned child of a flex container
 /// starts, from the container's content box: as the sole flex item of the

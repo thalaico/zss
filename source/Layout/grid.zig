@@ -29,6 +29,7 @@ const BoxGen = @import("./BoxGen.zig");
 const GridContainerInfo = BoxGen.GridContainerInfo;
 const intrinsic = @import("./intrinsic.zig");
 const relayout = @import("./relayout.zig");
+const sizing = @import("./sizing.zig");
 const solve = @import("./solve.zig");
 
 const infinity: Unit = std.math.maxInt(Unit);
@@ -323,6 +324,14 @@ fn layoutGridInner(
                 subtree.items(.max_block_size)[box] = @max(0, resolved -| box_edges);
                 limits_changed = true;
             }
+            // CSS Sizing 3 §4.2: `stretch` is the height at which the margin box
+            // fills the area.
+            if (item_flags.min_height_keyword == .stretch or item_flags.max_height_keyword == .stretch) {
+                const fit = sizing.stretchFit(area.size, edges_h, before.border_pos.y +| subtree.items(.margins)[box].bottom);
+                if (item_flags.min_height_keyword == .stretch) subtree.items(.min_block_size)[box] = fit;
+                if (item_flags.max_height_keyword == .stretch) subtree.items(.max_block_size)[box] = fit;
+                limits_changed = true;
+            }
             const min_h = subtree.items(.min_block_size)[box];
             const max_h = subtree.items(.max_block_size)[box];
             if (areaDependentSize(&g, node, heights.height, area.size)) |resolved| {
@@ -357,13 +366,17 @@ fn layoutGridInner(
         // against Chromium, WPT grid-item-aspect-ratio-justify-self-001).
         const ratio_from_height = subtree.items(.type)[box] == .block and blk: {
             const f = subtree.items(.intrinsic)[box];
-            if (f.ratio.value == 0 or f.width != .auto or !f.height_auto) break :blk false;
+            if (f.ratio.value == 0 or f.width != .auto or !f.stretchesBlock()) break :blk false;
             break :blk f.margin_start_auto or f.margin_end_auto or
                 selfAlignment(layout, subtree, box, f.justify_self.resolve(info.justify_items), .inline_axis) != .stretch;
         };
         if (ratio_from_height and align_value == .normal) self_align = .stretch;
+        // CSS Sizing 3 §4.2: `height: stretch` fills the grid area, the item's
+        // containing block, whatever its alignment, auto margins taken as zero.
+        const fills = subtree.items(.type)[box] == .block and subtree.items(.intrinsic)[box].height_keyword == .stretch;
+        if (fills) self_align = .stretch;
         const free = area.size -| bo.border_pos.y -| bo.border_size.h -| subtree.items(.margins)[box].bottom;
-        if (subtree.items(.type)[box] == .block) {
+        if (subtree.items(.type)[box] == .block and !fills) {
             // §10.2: an auto margin takes the positive free space, and the item is
             // not stretched (Box Alignment 3 §6.1 "stretch").
             const flags = subtree.items(.intrinsic)[box];
@@ -383,7 +396,8 @@ fn layoutGridInner(
         }
         // `normal` behaves as `stretch` for a non-replaced item with an auto height:
         // the area's height minus the item's margins.
-        if (subtree.items(.type)[box] != .block or !subtree.items(.intrinsic)[box].height_auto) continue;
+        // (A content keyword of `height` is sized as `auto` and is not stretched.)
+        if (subtree.items(.type)[box] != .block or !subtree.items(.intrinsic)[box].stretchesBlock()) continue;
         const target = area.size -| bo.border_pos.y -| subtree.items(.margins)[box].bottom -| (bo.border_size.h -| bo.content_size.h);
         relayout.setContentHeight(subtree, box, solve.clampSize(@max(0, target), subtree.items(.min_block_size)[box], subtree.items(.max_block_size)[box]));
         // The stretched height is definite (§6.2): percentage heights in the item

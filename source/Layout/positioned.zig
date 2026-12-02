@@ -33,6 +33,7 @@ const types = zss.values.types;
 const flex = @import("./flex.zig");
 const solve = @import("./solve.zig");
 const intrinsic = @import("./intrinsic.zig");
+const sizing = @import("./sizing.zig");
 const relayout = @import("./relayout.zig");
 
 const Cb = struct {
@@ -138,16 +139,53 @@ fn place(
     // height takes its height from its width; when only the insets give a size
     // in the block axis (top and bottom, no width and not both left and right),
     // the width is that height through the ratio.
-    const width_from_ratio = flags.ratio.value != 0 and flags.height_auto and flags.width == .auto and
+    const width_from_ratio = flags.ratio.value != 0 and flags.stretchesBlock() and flags.width == .auto and
         top != null and bottom != null and !(left != null and right != null);
 
+    // The static-position rectangle (CSS Position 3 §3.5.1), from the containing
+    // block's origin: the content box of a flex container parent (Flexbox §4.1),
+    // else the point where the margin box was laid out in flow, start-aligned.
+    const flow_offset = view.items(.offset)[index];
+    var static_x: StaticRange = .{ .lo = parent_content.x +| flow_offset.x -| cb.origin.x };
+    var static_y: StaticRange = .{ .lo = parent_content.y +| flow_offset.y -| cb.origin.y };
+    static_x.hi = static_x.lo;
+    static_y.hi = static_y.lo;
+    if (parent) |p| if (layout.box_gen.flex_containers.getPtr(.{ .subtree_id = subtree_id, .block_idx = p })) |info| {
+        const container = view.items(.box_offsets)[p].content_size;
+        const edges = flex.staticAlignment(info, view.items(.align_self)[index]);
+        static_x.hi = static_x.lo +| container.w;
+        static_x.edge = edges[0];
+        static_y.hi = static_y.lo +| container.h;
+        static_y.edge = edges[1];
+    };
+    // The inset-modified containing block (§3.1, §3.5.1): what the insets leave of
+    // the containing block, an axis with both `auto` taken from the static position.
+    const available_w = insetModified(cb.size.w, left, right, static_x);
+    const available_h = insetModified(cb.size.h, top, bottom, static_y);
+
     // Width.
-    if (flags.width == .percentage) {
+    // CSS Sizing 3 §3.2, §4.2: a `<box-size>` keyword of `width`, `min-width` or
+    // `max-width` is sized in the inset-modified containing block — `stretch`
+    // fills it, `fit-content` is the shrink-to-fit width of §10.3.7. A percentage
+    // limit is of the containing block (CSS 2.1 §10.4).
+    sizing.resolvePercentLimits(view, index, cb.size.w);
+    if (flags.width.keyword() != .none) {
+        relayout.resizeItem(layout, view, subtree_id, index, sizing.borderBoxInlineSize(layout, view, subtree_id, index, available_w));
+    } else sizing.updateInlineLimits(layout, view, subtree_id, index, available_w);
+    if (flags.width.keyword() != .none) {
+        // Sized above.
+    } else if (flags.width == .fixed) {
+        // A specified width within limits that follow the space.
+        if (flags.inlineLimitsVary() and flags.specified_inline_size >= 0) {
+            const bo_w = view.items(.box_offsets)[index];
+            relayout.resizeItem(layout, view, subtree_id, index, relayout.clampBorderInlineSize(view, index, flags.specified_inline_size +| (bo_w.border_size.w -| bo_w.content_size.w)));
+        }
+    } else if (flags.width == .percentage) {
         // A percentage is of the containing block's padding box (CSS 2.1 §10.2,
         // §10.1 rule 4) as it is now: box generation resolved it against what was
         // known then (a flex item's width is not, before its container's layout).
         const bo_w = view.items(.box_offsets)[index];
-        const content_w = relayout.usedInlineSize(env, view, index, cb.size.w).content_w;
+        const content_w = relayout.usedInlineSize(layout, view, subtree_id, index, cb.size.w).content_w;
         relayout.resizeItem(layout, view, subtree_id, index, content_w +| (bo_w.border_size.w -| bo_w.content_size.w));
     } else if (width_from_ratio) {
         const bo_r = view.items(.box_offsets)[index];
@@ -159,7 +197,7 @@ fn place(
         const border_w = if (left != null and right != null)
             @max(0, cb.size.w -| left.? - right.? - ml -| mr)
         else blk: {
-            const available = @max(0, cb.size.w -| (left orelse 0) -| (right orelse 0) -| ml -| mr);
+            const available = @max(0, available_w -| ml -| mr);
             const sizes = intrinsic.blockBorderBoxSizes(layout, view, subtree_id, index);
             break :blk @min(@max(sizes.min, available), sizes.max);
         };
@@ -168,7 +206,19 @@ fn place(
     }
     // Height.
     const bo = &view.items(.box_offsets)[index];
-    if (!flags.height_auto) {
+    // CSS Sizing 3 §4.2: `stretch` fills the inset-modified containing block, whose
+    // height is definite for an absolutely positioned box.
+    const stretch_h = sizing.stretchFit(available_h, bo.border_size.h -| bo.content_size.h, mt +| mb);
+    const block_limits_stretch = flags.min_height_keyword == .stretch or flags.max_height_keyword == .stretch;
+    if (flags.min_height_keyword == .stretch) view.items(.min_block_size)[index] = stretch_h;
+    if (flags.max_height_keyword == .stretch) view.items(.max_block_size)[index] = stretch_h;
+    if (flags.height_keyword == .stretch and (flags.ratio.value == 0 or width_from_ratio)) {
+        const border_h = @max(0, available_h -| mt -| mb);
+        const edges = bo.border_size.h -| bo.content_size.h;
+        const content_h = solve.clampSize(@max(0, border_h -| edges), view.items(.min_block_size)[index], view.items(.max_block_size)[index]);
+        bo.border_size.h = content_h +| edges;
+        bo.content_size.h = content_h;
+    } else if (!flags.height_auto) {
         // A percentage height, likewise against the final containing block
         // (§10.5: it has a height here even when the block's own is auto).
         if (computer.committedValue(.box_gen, .content_height, node)) |ch| {
@@ -179,20 +229,22 @@ fn place(
             };
             if (percent) |resolved| {
                 const edges = bo.border_size.h -| bo.content_size.h;
+                // `box-sizing: border-box` sizes (and their limits) are of the border box.
+                const box_edges: Unit = if (flags.border_box) edges else 0;
                 const min_h: Unit = switch (ch.min_height) {
                     .px => |v| solve.positiveLength(.px, v),
                     .percentage => |p| solve.positivePercentage(p, cb.size.h),
                     .calc => |c| solve.positiveCalc(env, c, cb.size.h) orelse 0,
+                    .stretch => stretch_h +| box_edges,
                     else => 0,
                 };
                 const max_h: Unit = switch (ch.max_height) {
                     .px => |v| solve.positiveLength(.px, v),
                     .percentage => |p| solve.positivePercentage(p, cb.size.h),
                     .calc => |c| solve.positiveCalc(env, c, cb.size.h) orelse std.math.maxInt(Unit),
+                    .stretch => stretch_h +| box_edges,
                     else => std.math.maxInt(Unit),
                 };
-                // `box-sizing: border-box` sizes (and their limits) are of the border box.
-                const box_edges: Unit = if (flags.border_box) edges else 0;
                 const content_h = solve.clampSize(
                     @max(0, resolved -| box_edges),
                     @max(0, min_h -| box_edges),
@@ -200,15 +252,21 @@ fn place(
                 );
                 bo.content_size.h = content_h;
                 bo.border_size.h = content_h +| edges;
+            } else if (block_limits_stretch and flags.specified_block_size >= 0) {
+                // A specified height within limits that follow the space.
+                relayout.setContentHeight(view, index, solve.clampSize(flags.specified_block_size, view.items(.min_block_size)[index], view.items(.max_block_size)[index]));
             }
         }
-    } else if (top != null and bottom != null and (flags.ratio.value == 0 or width_from_ratio)) {
+    } else if (flags.stretchesBlock() and top != null and bottom != null and (flags.ratio.value == 0 or width_from_ratio)) {
         const border_h = @max(0, cb.size.h -| top.? - bottom.? - mt -| mb);
         const edges = bo.border_size.h -| bo.content_size.h;
         // §10.7: `min-height` / `max-height` limit the height §10.6.4 solved.
         const content_h = solve.clampSize(@max(0, border_h -| edges), view.items(.min_block_size)[index], view.items(.max_block_size)[index]);
         bo.border_size.h = content_h +| edges;
         bo.content_size.h = content_h;
+    } else if (block_limits_stretch and flags.height_auto) {
+        // The content's height (§10.6.4), within the limits as they are now.
+        relayout.relayoutContent(layout, view, subtree_id, index, bo.content_size.w);
     }
 
     margins.left = ml;
@@ -216,9 +274,8 @@ fn place(
     bo.border_pos = .{ .x = ml, .y = mt };
 
     // The static position: the margin box where it was laid out in flow.
-    const offset = view.items(.offset)[index];
-    var static_x = parent_content.x +| offset.x;
-    var static_y = parent_content.y +| offset.y;
+    var static_pos_x = parent_content.x +| flow_offset.x;
+    var static_pos_y = parent_content.y +| flow_offset.y;
     // Flexbox §4.1: in a flex container the static position is where the box would
     // be as the container's sole flex item, both boxes of their used size.
     if (parent) |p| if (layout.box_gen.flex_containers.getPtr(.{ .subtree_id = subtree_id, .block_idx = p })) |info| {
@@ -228,8 +285,8 @@ fn place(
             view.items(.box_offsets)[p].content_size,
             .{ .w = ml +| bo.border_size.w +| mr, .h = mt +| bo.border_size.h +| mb },
         );
-        static_x +|= position.x;
-        static_y +|= position.y;
+        static_pos_x +|= position.x;
+        static_pos_y +|= position.y;
     };
 
     const x: Unit = if (left) |l|
@@ -237,17 +294,43 @@ fn place(
     else if (right) |r|
         cb.origin.x +| cb.size.w -| r -| (ml +| bo.border_size.w +| mr)
     else
-        static_x;
+        static_pos_x;
     const y: Unit = if (top) |t|
         cb.origin.y +| t
     else if (bottom) |b|
         cb.origin.y +| cb.size.h -| b -| (mt +| bo.border_size.h +| mb)
     else
-        static_y;
+        static_pos_y;
 
     // The renderer places the box at renderer_cb.origin + offset + insets.
     view.items(.offset)[index] = .{ .x = 0, .y = 0 };
     view.items(.insets)[index] = .{ .x = x - renderer_cb.origin.x, .y = y - renderer_cb.origin.y };
+}
+
+/// The static-position rectangle in one axis, from the containing block's start
+/// edge, and the edge of it the box is aligned to.
+const StaticRange = struct {
+    lo: Unit,
+    hi: Unit = 0,
+    edge: flex.StaticEdge = .start,
+};
+
+/// CSS Position 3 §3.1, §3.5.1: the size of the inset-modified containing block in
+/// one axis of a containing block `size` long. One `auto` inset is zero. With both
+/// `auto` the box is aligned in its static-position rectangle: to its start (the
+/// space from there to the containing block's end), to its end (the space from the
+/// containing block's start to there), or to its centre (the largest space centred
+/// there that the containing block holds).
+fn insetModified(size: Unit, start: ?Unit, end: ?Unit, static: StaticRange) Unit {
+    if (start != null or end != null) return @max(0, size -| (start orelse 0) -| (end orelse 0));
+    return @max(0, switch (static.edge) {
+        .start => size -| static.lo,
+        .end => static.hi,
+        .center => blk: {
+            const centre = @divTrunc(static.lo +| static.hi, 2);
+            break :blk 2 *| @min(centre, size -| centre);
+        },
+    });
 }
 
 /// A used inset, or null for `auto`.

@@ -26,6 +26,7 @@ const initial = @import("initial.zig");
 const @"inline" = @import("inline.zig");
 const solve = @import("solve.zig");
 const stf = @import("shrink_to_fit.zig");
+const sizing = @import("sizing.zig");
 const positioned = @import("positioned.zig");
 const table = @import("table.zig");
 const reuse = @import("reuse.zig");
@@ -575,6 +576,12 @@ pub const BlockInfo = struct {
     /// it its shrink-to-fit width (CSS 2.1 §10.3.9) before running the
     /// flex or grid algorithm.
     fit_content_available: ?math.Unit = null,
+    /// An inline-block of automatic width, generated in shrink-to-fit mode: the
+    /// width available to it (CSS 2.1 §10.3.9), its limits not applied.
+    stf_available: ?math.Unit = null,
+    /// An inline-level box (an inline-block, an inline flex or grid container):
+    /// its inline margins are never the over-constrained ones of CSS 2.1 §10.3.3.
+    inline_level: bool = false,
     /// A flex container's style (CSS Flexbox 1 §5, §8).
     flex: FlexContainerInfo = .{},
     /// Grid layout container (display: grid)
@@ -807,7 +814,14 @@ fn fitContentWidth(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.I
     // (The box's flags reach the subtree when it is finished: inline-size
     // containment is read from `sizes`.)
     const content: intrinsic.Sizes = if (sizes.intrinsic.contain != .normal) .{} else intrinsic.contentBoxSizes(layout, subtree, subtree_id, index, skip);
-    sizes.setValue(.inline_size, @min(@max(content.min, available), content.max));
+    // CSS Sizing 3 §3.2: `min-content` / `max-content` take that size; `auto` and
+    // `fit-content` are the shrink-to-fit width. (`setValue` clamps: the limits
+    // that are keywords come with `sizing.settleInline`.)
+    sizes.setValue(.inline_size, switch (sizes.intrinsic.width) {
+        .min_content => content.min,
+        .max_content => content.max,
+        else => @min(@max(content.min, available), content.max),
+    });
 }
 
 pub fn popFlowBlock(
@@ -916,9 +930,36 @@ pub fn popFlowBlock(
     };
     const width = switch (auto_width) {
         .normal => block_info.sizes.get(.inline_size).?,
-        .stf => |aw| flow.solveUsedWidth(aw, block_info.sizes.min_inline_size, block_info.sizes.max_inline_size),
+        .stf => |aw| blk: {
+            // CSS 2.1 §10.3.9, the shrink-to-fit width: min(max(preferred minimum
+            // width, available width), preferred width) — from the content's
+            // intrinsic sizes, as a float's and an absolutely positioned box's
+            // are. (`aw`, what the shrink-to-fit mode measured, is the widest
+            // line of the content laid out in the available width: narrower than
+            // the available width whenever a line was wrapped.) `min-content` /
+            // `max-content` take that size (CSS Sizing 3 §3.2).
+            const available = block_info.stf_available orelse break :blk flow.solveUsedWidth(aw, block_info.sizes.min_inline_size, block_info.sizes.max_inline_size);
+            const content: intrinsic.Sizes = if (block_info.sizes.intrinsic.contain != .normal) .{} else intrinsic.contentBoxSizes(layout, subtree, box_gen.currentSubtree(), block.index, block.skip);
+            const fit = switch (block_info.sizes.intrinsic.width) {
+                .min_content => content.min,
+                .max_content => content.max,
+                else => @min(@max(content.min, available), content.max),
+            };
+            break :blk flow.solveUsedWidth(fit, block_info.sizes.min_inline_size, block_info.sizes.max_inline_size);
+        },
     };
-    const height = flow.solveUsedHeight(block_info.sizes, width, form_controls.lineIfEmpty(layout, block_info.node, auto_height));
+    // CSS Sizing 3 §3.2: on the block axis a content keyword of `min-height` /
+    // `max-height` is the content's height.
+    // (A replaced element has no content: `replaced.applyNaturalSize` gave it them.)
+    const natural_height = form_controls.lineIfEmpty(layout, block_info.node, auto_height);
+    const block_keywords = (block_info.sizes.intrinsic.min_height_keyword.intrinsic() or block_info.sizes.intrinsic.max_height_keyword.intrinsic()) and
+        layout.inputs.env.getNodeProperty(.replaced, block_info.node) != .object;
+    if (block_keywords) {
+        if (block_info.sizes.intrinsic.min_height_keyword.intrinsic()) block_info.sizes.min_block_size = natural_height;
+        if (block_info.sizes.intrinsic.max_height_keyword.intrinsic()) block_info.sizes.max_block_size = natural_height;
+        if (block_info.sizes.get(.block_size)) |specified_height| block_info.sizes.setValue(.block_size, specified_height);
+    }
+    const height = flow.solveUsedHeight(block_info.sizes, width, natural_height);
     const inner_block: BoxTree.BoxStyle.InnerBlock =
         if (block_info.is_flex_container) .flex else if (block_info.is_grid_container) .grid else .flow;
     setDataBlock(subtree, block.index, block_info.sizes, block.skip, width, height, block_info.stacking_context_id, block_info.node, block_info.out_of_flow, inner_block);
@@ -950,6 +991,21 @@ pub fn popFlowBlock(
         .stf => relayoutAtUsedWidth(layout, subtree, box_gen.currentSubtree(), block.index, width, block_info.sizes, block_info.node),
     }
     const cb = box_gen.stacks.containing_block_size.top orelse ContainingBlockSize{ .width = 0, .height = null };
+    // CSS Sizing 3 §3.2: the box was generated with the width `auto` gives it and
+    // limits that limit nothing; its content is there now, and the keywords of
+    // its inline-axis sizing properties become lengths. A block-level box of a
+    // block formatting context is sized as CSS 2.1 §10.3.3 has it; any other box
+    // gets its width here and its place from its formatting context, which sizes
+    // it again if the space it has there is another (`sizing.zig`). A table and
+    // its parts are sized by the table's layout.
+    if (block_info.sizes.intrinsic.hasInlineKeyword() and block_info.table_role == .none) {
+        const atomic = block_info.inline_level or block_info.out_of_flow or block_info.float_side != .none or parent_was_flex_or_grid or
+            switch (auto_width) {
+                .normal => false,
+                .stf => true,
+            };
+        sizing.settleInline(layout, subtree, box_gen.currentSubtree(), block.index, cb.width, if (atomic) .atomic else .block);
+    }
     writeBlockCosmetic(layout, subtree, block.index, block_info.node, cb.width, cb.height, block_info.position) catch {};
     if (block_info.table_role == .table) table.afterTableCosmetic(box_gen, subtree, box_gen.currentSubtree(), block.index);
 

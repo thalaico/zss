@@ -270,7 +270,7 @@ const Pass = struct {
     fn block(pass: *Pass, index: Subtree.Size, x0: Unit, width: Unit) !void {
         const subtree = pass.subtree;
         const bo = &subtree.items(.box_offsets)[index];
-        const used = relayout.usedInlineSize(pass.layout.inputs.env, subtree, index, width);
+        const used = relayout.usedInlineSize(pass.layout, subtree, pass.subtree_id, index, width);
         const edges_w = bo.border_size.w -| bo.content_size.w;
         const margins = &subtree.items(.margins)[index];
         margins.left = used.margin_left;
@@ -352,7 +352,12 @@ const Pass = struct {
         const is_table = table.isTable(pass.layout, pass.subtree_id, index);
         const auto_width = subtree.items(.intrinsic)[index].width == .auto and !is_table;
         const specified = subtree.items(.specified_margins)[index];
+        const flags = subtree.items(.intrinsic)[index];
+        // The inline margins that are lengths; an `auto` one is what is left.
+        const margin_left: Unit = if (flags.margin_start_auto) 0 else specified[0];
+        const margin_right: Unit = if (flags.margin_end_auto) 0 else specified[1];
         var left = x0;
+        var beside_floats = false;
         var attempts: usize = 0;
         while (true) : (attempts +|= 1) {
             const bo = subtree.items(.box_offsets)[index];
@@ -362,17 +367,26 @@ const Pass = struct {
                 left = x0;
                 break;
             }
-            const available = opp.right -| opp.left;
+            // §9.5 says only that the border box does not overlap the floats' margin
+            // boxes, and leaves the placement open. As Blink (measured; WPT
+            // CSS2/normal-flow/auto-margins-used-values-with-floats): the margins are
+            // measured from the containing block's edges and may lie under the
+            // floats, so the border box has the space between the floats that the
+            // margins do not take, and §10.3.3 is solved in that space.
+            const band_left = @max(opp.left, x0 +| @max(0, margin_left));
+            const band_right = @min(opp.right, x0 +| width -| @max(0, margin_right));
+            const available = @max(0, band_right -| band_left);
             const fits = if (auto_width)
-                available >= intrinsic.blockContribution(pass.layout, subtree, pass.subtree_id, index).min
+                available >= intrinsic.blockBorderBoxSizes(pass.layout, subtree, pass.subtree_id, index).min
             else
-                bo.border_size.w +| specified[0] +| specified[1] <= available;
+                bo.border_size.w <= available;
             if (fits) {
-                if (!is_table) relayout.relayoutBlock(pass.layout, subtree, pass.subtree_id, index, available);
+                if (!is_table) relayout.relayoutBlock(pass.layout, subtree, pass.subtree_id, index, available +| margin_left +| margin_right);
                 // The relaid box may be taller: it must still fit there.
                 const again = pass.opportunity(y, subtree.items(.box_offsets)[index].border_size.h, x0, width);
-                if (again.right -| again.left >= available or again.left == opp.left and again.right == opp.right) {
-                    left = opp.left;
+                if (again.right -| again.left >= opp.right -| opp.left or again.left == opp.left and again.right == opp.right) {
+                    left = band_left -| margin_left;
+                    beside_floats = !is_table;
                     break;
                 }
             }
@@ -380,6 +394,18 @@ const Pass = struct {
                 left = x0;
                 break;
             };
+        }
+        if (beside_floats) {
+            // The used value of an `auto` margin is the distance to the containing
+            // block's edge, the part under the floats included.
+            const bo = &subtree.items(.box_offsets)[index];
+            const margins = &subtree.items(.margins)[index];
+            if (flags.margin_start_auto) {
+                margins.left +|= left - x0;
+                bo.border_pos.x = margins.left;
+                left = x0;
+            }
+            if (flags.margin_end_auto) margins.right = (x0 +| width) -| (left +| bo.border_pos.x +| bo.border_size.w);
         }
         subtree.items(.offset)[index].x = left - x0;
         pass.top(index).* = y;
@@ -406,6 +432,8 @@ const Pass = struct {
         {
             const bo = subtree.items(.box_offsets)[index];
             const edges = bo.border_size.w -| bo.content_size.w;
+            // Keywords of `min-width` / `max-width` in this space.
+            @import("./sizing.zig").updateInlineLimits(pass.layout, subtree, pass.subtree_id, index, width);
             // §10.3.5: an auto width is shrink-to-fit.
             const border_w = switch (flags.width) {
                 .auto => blk: {
@@ -413,7 +441,10 @@ const Pass = struct {
                     break :blk relayout.clampBorderInlineSize(subtree, index, @min(@max(sizes.min, available), sizes.max));
                 },
                 .fixed => bo.border_size.w,
-                .percentage => relayout.usedInlineSize(pass.layout.inputs.env, subtree, index, width).content_w + edges,
+                .percentage => relayout.usedInlineSize(pass.layout, subtree, pass.subtree_id, index, width).content_w + edges,
+                // CSS Sizing 3 §3.2: a keyword in the space the float has;
+                // `fit-content` is the shrink-to-fit width, `stretch` fills.
+                .min_content, .max_content, .fit_content, .stretch => @import("./sizing.zig").borderBoxInlineSize(pass.layout, subtree, pass.subtree_id, index, width),
             };
             relayout.resizeItem(pass.layout, subtree, pass.subtree_id, index, border_w);
         }

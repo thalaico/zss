@@ -198,6 +198,14 @@ pub fn dispatch(box_gen: *BoxGen, node: NodeId, box_style: BoxStyle) !bool {
     try flow.blockElement(box_gen, node, .flow, box_style.position);
     const info = &box_gen.stacks.block_info.top.?;
     info.table_role = role;
+    // Not done: the `<box-size>` keywords (CSS Sizing 3 §3.2) on a row group, a row
+    // or a cell. Their sizes come from the table's layout, which reads lengths and
+    // percentages: a keyword there is sized as `auto` (no minimum, no maximum).
+    if (role != .table) {
+        if (info.sizes.intrinsic.width.keyword() != .none) info.sizes.intrinsic.width = .auto;
+        info.sizes.intrinsic.min_width_keyword = .none;
+        info.sizes.intrinsic.max_width_keyword = .none;
+    }
     const block_index = box_gen.stacks.block.top.?.index;
     const specified_height = info.sizes.get(.block_size);
 
@@ -212,7 +220,12 @@ pub fn dispatch(box_gen: *BoxGen, node: NodeId, box_style: BoxStyle) !bool {
                 // §17.6.2: no spacing between cells in the collapsing model.
                 .spacing_h = if (font.border_collapse == .collapse) 0 else font.border_spacing.units()[0],
                 .spacing_v = if (font.border_collapse == .collapse) 0 else font.border_spacing.units()[1],
-                .specified_width = content_width.width != .auto,
+                // CSS Sizing 3 §3.2: a content keyword is no specified width — the
+                // table's width comes from its columns (`keywordAvailable`).
+                .specified_width = switch (content_width.width) {
+                    .auto, .min_content, .max_content, .fit_content => false,
+                    .px, .em, .rem, .percentage, .calc, .stretch => true,
+                },
                 .node = node,
                 .collapse = font.border_collapse == .collapse,
             };
@@ -277,7 +290,7 @@ pub fn layoutTable(box_gen: *BoxGen, subtree: Subtree.View, subtree_id: Subtree.
 
     // `sizes.inline_size` is the specified width, or for `auto` the width the
     // table would take as a plain block: the available space.
-    var available = sizes.get(.inline_size).?;
+    var available = keywordAvailable(sizes.intrinsic.width, sizes.get(.inline_size).?);
     if (t.collapse) {
         // §17.6.2: the table's box takes the outer halves of the collapsed
         // edges as its border, and has no padding.
@@ -323,13 +336,25 @@ pub fn layoutTable(box_gen: *BoxGen, subtree: Subtree.View, subtree_id: Subtree.
     return result.height;
 }
 
+/// The space the columns of a table of `auto` width are sized in (CSS 2.1
+/// §17.5.2): what its containing block offers — or, for `width: min-content` /
+/// `max-content` (CSS Sizing 3 §3.2, §5.1), a zero-sized or an infinitely-sized
+/// containing block.
+fn keywordAvailable(width: BoxTree.Subtree.IntrinsicFlags.Width, available: Unit) Unit {
+    return switch (width) {
+        .min_content => 0,
+        .max_content => std.math.maxInt(Unit),
+        else => available,
+    };
+}
+
 /// Rerun the table algorithm for a table block being relaid out with a
 /// content box `content_w` wide. Returns the new content height, or null if
 /// `index` is not a laid-out table.
 pub fn relayoutTable(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id, index: Subtree.Size, content_w: Unit) ?Unit {
     const t = layout.box_gen.table_context.finished.get(.{ .subtree_id = subtree_id, .block = index }) orelse return null;
     if (t.collapse) prepareCollapsed(layout, subtree, t);
-    const available = if (t.specified_width) subtree.items(.box_offsets)[index].content_size.w else content_w;
+    const available = if (t.specified_width) subtree.items(.box_offsets)[index].content_size.w else keywordAvailable(subtree.items(.intrinsic)[index].width, content_w);
     const result = layoutGrid(layout, subtree, t, available);
     const bo = &subtree.items(.box_offsets)[index];
     const edges = bo.border_size.w -| bo.content_size.w;

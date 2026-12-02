@@ -42,6 +42,15 @@ pub const Property = enum {
     height,
     @"min-height",
     @"max-height",
+    // The flow-relative sizing properties (CSS Logical Properties 1 §3), mapped as
+    // the other logical properties are: horizontal writing mode, so the inline
+    // size is the width.
+    @"inline-size",
+    @"min-inline-size",
+    @"max-inline-size",
+    @"block-size",
+    @"min-block-size",
+    @"max-block-size",
     @"padding-left",
     @"padding-right",
     @"padding-top",
@@ -233,6 +242,12 @@ pub const Property = enum {
                 .{.horizontal_edges, &.{.padding_left, .padding_right}},
                 .{.vertical_edges,   &.{.padding_top, .padding_bottom}},
             },
+            .@"inline-size"           => &.{.{.content_width   , &.{.width}         }},
+            .@"min-inline-size"       => &.{.{.content_width   , &.{.min_width}     }},
+            .@"max-inline-size"       => &.{.{.content_width   , &.{.max_width}     }},
+            .@"block-size"            => &.{.{.content_height  , &.{.height}        }},
+            .@"min-block-size"        => &.{.{.content_height  , &.{.min_height}    }},
+            .@"max-block-size"        => &.{.{.content_height  , &.{.max_height}    }},
             // Logical aliases — LTR maps inline-start→left, inline-end→right.
             .@"padding-inline-start"  => &.{.{.horizontal_edges, &.{.padding_left}  }},
             .@"padding-inline-end"    => &.{.{.horizontal_edges, &.{.padding_right} }},

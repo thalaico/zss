@@ -25,8 +25,10 @@
 //!   container behaves as a block container.
 //! - Grid container (CSS Grid 2 §5.2): its columns sized under a min-content /
 //!   max-content constraint (`grid.intrinsicInlineSizes`).
-//! - A box whose `width` is a fixed length contributes that border-box width
-//!   (already clamped by min/max-width at layout); `auto` and percentage
+//! - A box whose `width` is a fixed length, or `min-content` / `max-content`
+//!   (CSS Sizing 3 §3.2), contributes that border-box width
+//!   (already clamped by min/max-width at layout); `auto`, `fit-content`,
+//!   `stretch` and percentage
 //!   widths contribute their content size (CSS Sizing 3 §5.2.1: a cyclic
 //!   percentage behaves as `auto` for intrinsic contributions). `auto` inline
 //!   margins contribute zero.
@@ -42,6 +44,8 @@ const Ifc = BoxTree.InlineFormattingContext;
 const BoxTreeManaged = zss.Layout.BoxTreeManaged;
 const Layout = zss.Layout;
 const table = @import("./table.zig");
+const sizing = @import("./sizing.zig");
+const solve = @import("./solve.zig");
 
 pub const Sizes = struct {
     min: Unit = 0,
@@ -72,9 +76,34 @@ pub fn blockBorderBoxSizes(layout: *Layout, subtree: Subtree.View, subtree_id: S
     // A table's widths come from its columns (CSS 2.1 §17.5.2), not from
     // its rows as flow children.
     if (table.intrinsicSizes(layout, subtree, subtree_id, index)) |sizes| return sizes;
+    // A length, or the `min-content` / `max-content` keyword (CSS Sizing 3 §3.2):
+    // the box has that width whatever its containing block's (it was given the
+    // keyword's when it was finished, `sizing.settleInline`), and contributes it.
+    // `fit-content` and `stretch` depend on the available space like `auto`, and
+    // contribute the content's sizes (§5.2: stretch-fit sizing is definite only
+    // "when able to resolve extrinsically").
+    const edges = bo.border_size.w -| bo.content_size.w;
+    if (intrinsic.inlineLimitsVary() or intrinsic.width.keyword() != .none) {
+        // §5.2: the limits are those of the constraint the contribution is for
+        // (`sizing.contributionLimits`), not the ones the box was last laid out in.
+        const content = contentSizes(layout, subtree, subtree_id, index);
+        const limits = sizing.contributionLimits(subtree, index, content);
+        const preferred: Sizes = switch (intrinsic.width) {
+            .fixed => blk: {
+                const w = if (intrinsic.specified_inline_size >= 0) intrinsic.specified_inline_size else bo.content_size.w;
+                break :blk .{ .min = w, .max = w };
+            },
+            .min_content => .{ .min = content.min, .max = content.min },
+            .max_content => .{ .min = content.max, .max = content.max },
+            .auto, .percentage, .fit_content, .stretch => content,
+        };
+        return .{
+            .min = solve.clampSize(preferred.min, limits.min.min, limits.max.min) +| edges,
+            .max = solve.clampSize(preferred.max, limits.min.max, limits.max.max) +| edges,
+        };
+    }
     if (intrinsic.width == .fixed) return .{ .min = bo.border_size.w, .max = bo.border_size.w };
 
-    const edges = bo.border_size.w -| bo.content_size.w;
     // A replaced element with a percentage width (CSS Sizing 3 §5.2.1, §5.2.2): the
     // percentage behaves as `auto` for the max-content contribution, which is the
     // natural width, and the element is compressible: its min-content contribution
@@ -82,10 +111,12 @@ pub fn blockBorderBoxSizes(layout: *Layout, subtree: Subtree.View, subtree_id: S
     if (intrinsic.width == .percentage) if (subtree.items(.node)[index]) |node| {
         if (@import("./replaced.zig").naturalWidth(layout.inputs.env, node)) |natural| return .{ .min = edges, .max = natural +| edges };
     };
-    var content = contentSizes(layout, subtree, subtree_id, index);
-    content.min +|= edges;
-    content.max +|= edges;
-    return content;
+    // CSS 2.1 §10.4 / CSS Sizing 3 §5.2: `min-width` and `max-width` limit the
+    // contributions of a box of automatic width too.
+    const content = contentSizes(layout, subtree, subtree_id, index);
+    const min_w = subtree.items(.min_inline_size)[index];
+    const max_w = subtree.items(.max_inline_size)[index];
+    return .{ .min = solve.clampSize(content.min, min_w, max_w) +| edges, .max = solve.clampSize(content.max, min_w, max_w) +| edges };
 }
 
 /// Min/max-content border-box size of block `index` from its content alone,

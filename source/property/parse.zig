@@ -396,7 +396,7 @@ pub fn @"box-sizing"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@
 
 pub fn width(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.width) {
     ctx.initDecl(declaration_index);
-    const value = values.parse.nonNegativeLengthPercentageAuto(ctx, types.LengthPercentageAuto) orelse return null;
+    const value = values.parse.boxSize(ctx) orelse return null;
     if (!ctx.empty()) return null;
     return .{ .content_width = .{ .width = .{ .declared = value } } };
 }
@@ -485,35 +485,61 @@ pub fn container(ctx: *Context, declaration_index: Ast.Index, env: *Environment)
 
 pub fn @"min-width"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"min-width") {
     ctx.initDecl(declaration_index);
-    const value = values.parse.nonNegativeLengthPercentageAuto(ctx, types.MinSize) orelse return null;
+    const value = values.parse.boxSize(ctx) orelse return null;
     if (!ctx.empty()) return null;
     return .{ .content_width = .{ .min_width = .{ .declared = value } } };
 }
 
 pub fn @"max-width"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"max-width") {
     ctx.initDecl(declaration_index);
-    const value = values.parse.nonNegativeLengthPercentageNone(ctx, types.MaxSize) orelse return null;
+    const value = values.parse.maxBoxSize(ctx) orelse return null;
     if (!ctx.empty()) return null;
     return .{ .content_width = .{ .max_width = .{ .declared = value } } };
 }
 
+// The flow-relative sizing properties (CSS Logical Properties 1 §3): the physical
+// ones of a horizontal writing mode, the only one there is here.
+pub fn @"inline-size"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"inline-size") {
+    return width(ctx, declaration_index);
+}
+
+pub fn @"min-inline-size"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"min-inline-size") {
+    return @"min-width"(ctx, declaration_index);
+}
+
+pub fn @"max-inline-size"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"max-inline-size") {
+    return @"max-width"(ctx, declaration_index);
+}
+
+pub fn @"block-size"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"block-size") {
+    return height(ctx, declaration_index);
+}
+
+pub fn @"min-block-size"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"min-block-size") {
+    return @"min-height"(ctx, declaration_index);
+}
+
+pub fn @"max-block-size"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"max-block-size") {
+    return @"max-height"(ctx, declaration_index);
+}
+
 pub fn height(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.height) {
     ctx.initDecl(declaration_index);
-    const value = values.parse.nonNegativeLengthPercentageAuto(ctx, types.LengthPercentageAuto) orelse return null;
+    const value = values.parse.boxSize(ctx) orelse return null;
     if (!ctx.empty()) return null;
     return .{ .content_height = .{ .height = .{ .declared = value } } };
 }
 
 pub fn @"min-height"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"min-height") {
     ctx.initDecl(declaration_index);
-    const value = values.parse.nonNegativeLengthPercentageAuto(ctx, types.MinSize) orelse return null;
+    const value = values.parse.boxSize(ctx) orelse return null;
     if (!ctx.empty()) return null;
     return .{ .content_height = .{ .min_height = .{ .declared = value } } };
 }
 
 pub fn @"max-height"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"max-height") {
     ctx.initDecl(declaration_index);
-    const value = values.parse.nonNegativeLengthPercentageNone(ctx, types.MaxSize) orelse return null;
+    const value = values.parse.maxBoxSize(ctx) orelse return null;
     if (!ctx.empty()) return null;
     return .{ .content_height = .{ .max_height = .{ .declared = value } } };
 }

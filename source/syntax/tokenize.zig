@@ -674,16 +674,20 @@ pub fn ComptimePrefixTree(comptime Enum: type) type {
     return struct {
         const Index = std.math.IntFittingRange(0, nodes.len);
         const next_siblings = blk: {
+            // (One iteration per node: more than the default quota of 1000.)
+            @setEvalBranchQuota(nodes.len * 4 + 1000);
             var result: [nodes.len]Index = undefined;
             for (nodes, &result, 0..) |node, *out, index| out.* = index + node.skip;
             break :blk result;
         };
         const characters = blk: {
+            @setEvalBranchQuota(nodes.len * 4 + 1000);
             var result: [nodes.len]u8 = undefined;
             for (nodes, &result) |node, *out| out.* = node.character;
             break :blk result;
         };
         const leaves = blk: {
+            @setEvalBranchQuota(nodes.len * 4 + 1000);
             var result: [fields.len]Index = undefined;
             for (nodes, 0..) |node, i| {
                 if (node.field_index) |field_index| {

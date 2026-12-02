@@ -41,9 +41,6 @@ pub fn applyNaturalSize(env: *const zss.Environment, node: NodeId, sizes: *Block
         .no, .unsized_image => return,
         .object => {},
     }
-    const height_auto = sizes.get(.block_size) == null;
-    if (!width_auto and !height_auto) return;
-
     const upp: f32 = @floatFromInt(units_per_pixel);
     const natural_w: ?f32 = if (env.getNodeProperty(.natural_width, node)) |w| w * upp else null;
     const natural_h: ?f32 = if (env.getNodeProperty(.natural_height, node)) |h| h * upp else null;
@@ -55,6 +52,42 @@ pub fn applyNaturalSize(env: *const zss.Environment, node: NodeId, sizes: *Block
     const ratio: ?f32 = aspect.preferred(natural_ratio);
     // A ratio that is not the natural one: kept for a later width (`heightForWidth`).
     const replaced_ratio: ?f32 = if (ratio != null and (natural_ratio == null or ratio.? != natural_ratio.?)) ratio else null;
+
+    // CSS Sizing 3 §3.2, §5.1: a content keyword of `min-width` / `max-width` /
+    // `min-height` / `max-height` is the size `auto` gives the element in that
+    // axis — from a definite size in the other axis through the ratio, else the
+    // natural size, else the default object size. (Its min-content, max-content
+    // and fit-content sizes are one size: it has no content to wrap.) A size
+    // already set is limited anew. The axis with a definite size goes second: its
+    // limits come from the other one's used size.
+    const kw = sizes.intrinsic;
+    const inline_keywords = kw.min_width_keyword.intrinsic() or kw.max_width_keyword.intrinsic();
+    const block_keywords = kw.min_height_keyword.intrinsic() or kw.max_height_keyword.intrinsic();
+    const width_set = sizes.get(.inline_size) != null;
+    for ([2]bool{ !width_set, width_set }) |block_axis| {
+        if (block_axis and block_keywords) {
+            const content: f32 = if (width_set and ratio != null)
+                units(sizes.get(.inline_size).?) / ratio.?
+            else
+                natural_h orelse if (natural_w != null and ratio != null) natural_w.? / ratio.? else default_height_px * upp;
+            const size = zss.math.unitsFromFloat(@round(content));
+            if (kw.min_height_keyword.intrinsic()) sizes.min_block_size = size;
+            if (kw.max_height_keyword.intrinsic()) sizes.max_block_size = size;
+            if (sizes.get(.block_size)) |h| sizes.setValue(.block_size, h);
+        }
+        if (!block_axis and inline_keywords) {
+            const content: f32 = if (sizes.get(.block_size) != null and ratio != null)
+                units(sizes.get(.block_size).?) * ratio.?
+            else
+                natural_w orelse if (natural_h != null and ratio != null) natural_h.? * ratio.? else default_width_px * upp;
+            const size = zss.math.unitsFromFloat(@round(content));
+            if (kw.min_width_keyword.intrinsic()) sizes.min_inline_size = size;
+            if (kw.max_width_keyword.intrinsic()) sizes.max_inline_size = size;
+            if (sizes.get(.inline_size)) |w| sizes.setValue(.inline_size, w);
+        }
+    }
+    const height_auto = sizes.get(.block_size) == null;
+    if (!width_auto and !height_auto) return;
 
     const min_w: f32 = @floatFromInt(sizes.min_inline_size);
     const max_w: f32 = @max(min_w, units(sizes.max_inline_size));
@@ -169,6 +202,26 @@ pub fn heightForWidth(env: *const zss.Environment, node: NodeId, width: Unit, mi
     const w: f32 = @floatFromInt(width);
     const h = std.math.clamp(if (ratio) |r| w / r else natural_h orelse default_height_px * upp, min_h, max_h);
     return zss.math.unitsFromFloat(@round(h));
+}
+
+/// CSS Sizing 3 §5.1: the content size of replaced element `node` on the inline
+/// axis (its min-content and max-content sizes are one): from its definite content
+/// height `block_size` through its ratio (`preferred`, else the natural one); else
+/// the natural width; else the natural height through the ratio; else 300px.
+pub fn contentInlineSize(env: *const zss.Environment, node: NodeId, block_size: ?Unit, preferred: ?f32) Unit {
+    const upp: f32 = @floatFromInt(units_per_pixel);
+    const natural_w: ?f32 = if (env.getNodeProperty(.natural_width, node)) |w| w * upp else null;
+    const natural_h: ?f32 = if (env.getNodeProperty(.natural_height, node)) |h| h * upp else null;
+    const ratio: ?f32 = preferred orelse env.getNodeProperty(.natural_ratio, node) orelse blk: {
+        const w = natural_w orelse break :blk null;
+        const h = natural_h orelse break :blk null;
+        break :blk if (w > 0 and h > 0) w / h else null;
+    };
+    const size: f32 = if (block_size != null and ratio != null)
+        units(block_size.?) * ratio.?
+    else
+        natural_w orelse if (natural_h != null and ratio != null) natural_h.? * ratio.? else default_width_px * upp;
+    return zss.math.unitsFromFloat(@round(size));
 }
 
 /// The width replaced element `node` has when its width is `auto` and nothing else

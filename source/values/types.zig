@@ -38,6 +38,9 @@ pub const Display = enum {
     inline_grid,
     grid,
     list_item,
+    /// CSS Display 3 §2.1: a block container that always establishes a new block
+    /// formatting context for its contents.
+    flow_root,
     /// CSS Display 3 §2.5: the element generates no box; its children
     /// take its place (`Layout.skipContents`).
     contents,
@@ -185,7 +188,7 @@ pub const ContainerType = enum {
     pub fn containment(self: ContainerType, display: Display) ContainerType {
         return switch (display) {
             .table, .table_row, .table_cell, .table_row_group, .table_header_group, .table_footer_group, .table_column_group, .table_column, .@"inline", .contents, .none => .normal,
-            .block, .inline_block, .table_caption, .flex, .inline_flex, .inline_grid, .grid, .list_item => self,
+            .block, .inline_block, .table_caption, .flex, .inline_flex, .inline_grid, .grid, .list_item, .flow_root => self,
         };
     }
 };
@@ -318,6 +321,22 @@ pub const FlexBasis = union(enum) {
     em: f32,
     rem: f32,
     percentage: Percentage,
+    /// The `<box-size>` keywords of `<'width'>` (CSS Sizing 3 §3.2, note: "the
+    /// flex-basis property hereby also gains these new keywords").
+    min_content,
+    max_content,
+    fit_content,
+    stretch,
+
+    pub fn keyword(self: FlexBasis) SizeKeyword {
+        return switch (self) {
+            .min_content => .min_content,
+            .max_content => .max_content,
+            .fit_content => .fit_content,
+            .stretch => .stretch,
+            else => .none,
+        };
+    }
 };
 
 /// A <length> as specified: absolute units folded to px, font-relative ones kept until
@@ -552,7 +571,61 @@ pub const LengthPercentageAuto = union(enum) {
     }
 };
 
-pub const Size = LengthPercentageAuto;
+/// The keywords of `<box-size>` (CSS Sizing 3 §3.2) that size a box by its content
+/// or by its containing block.
+pub const SizeKeyword = enum(u3) {
+    /// A `<length-percentage>`, `auto` or `none`.
+    none,
+    min_content,
+    max_content,
+    fit_content,
+    stretch,
+
+    /// The value sizes the box by its content (§5.1): an indefinite size.
+    pub fn intrinsic(self: SizeKeyword) bool {
+        return switch (self) {
+            .min_content, .max_content, .fit_content => true,
+            .none, .stretch => false,
+        };
+    }
+};
+
+/// `width` / `height` and `min-width` / `min-height`: `auto | <box-size>` (CSS
+/// Sizing 3 §3.1.1, §3.1.2), `<box-size> = <length-percentage [0,∞]> | stretch |
+/// min-content | max-content | fit-content` (§3.2).
+pub const Size = union(enum) {
+    px: f32,
+    em: f32,
+    /// A multiple of the root element's font size (CSS Values 4 §6.1.1).
+    rem: f32,
+    percentage: Percentage,
+    /// A math function that did not fold (CSS Values 4 §10).
+    calc: Calc,
+    auto,
+    min_content,
+    max_content,
+    fit_content,
+    stretch,
+
+    pub fn resolveEm(self: Size, font_size_px: f32, root_font_size_px: f32) Size {
+        return switch (self) {
+            .em => |v| .{ .px = v * font_size_px },
+            .rem => |v| .{ .px = v * root_font_size_px },
+            .calc => |c| .{ .calc = .{ .id = c.id, .font_size = font_size_px, .root_font_size = root_font_size_px } },
+            else => self,
+        };
+    }
+
+    pub fn keyword(self: Size) SizeKeyword {
+        return switch (self) {
+            .min_content => .min_content,
+            .max_content => .max_content,
+            .fit_content => .fit_content,
+            .stretch => .stretch,
+            else => .none,
+        };
+    }
+};
 pub const Margin = LengthPercentageAuto;
 pub const Inset = LengthPercentageAuto;
 
@@ -578,7 +651,7 @@ pub const LengthPercentage = union(enum) {
 /// `min-width` / `min-height`: `auto` is the automatic minimum size (CSS Sizing 3
 /// §3.2.1): zero, except where a layout mode gives it a meaning (a box with a preferred
 /// aspect ratio, CSS Sizing 4 §4.3).
-pub const MinSize = LengthPercentageAuto;
+pub const MinSize = Size;
 pub const Padding = LengthPercentage;
 
 pub const MaxSize = union(enum) {
@@ -590,6 +663,10 @@ pub const MaxSize = union(enum) {
     /// A math function that did not fold (CSS Values 4 §10).
     calc: Calc,
     none,
+    min_content,
+    max_content,
+    fit_content,
+    stretch,
 
     pub fn resolveEm(self: MaxSize, font_size_px: f32, root_font_size_px: f32) MaxSize {
         return switch (self) {
@@ -597,6 +674,16 @@ pub const MaxSize = union(enum) {
             .rem => |v| .{ .px = v * root_font_size_px },
             .calc => |c| .{ .calc = .{ .id = c.id, .font_size = font_size_px, .root_font_size = root_font_size_px } },
             else => self,
+        };
+    }
+
+    pub fn keyword(self: MaxSize) SizeKeyword {
+        return switch (self) {
+            .min_content => .min_content,
+            .max_content => .max_content,
+            .fit_content => .fit_content,
+            .stretch => .stretch,
+            else => .none,
         };
     }
 };

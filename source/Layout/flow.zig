@@ -69,7 +69,26 @@ pub fn blockElement(box_gen: *BoxGen, node: NodeId, inner_block: BoxStyle.InnerB
             const parent_is_grid = position != .absolute and position != .fixed and
                 (if (box_gen.stacks.block_info.top) |parent_info| parent_info.is_grid_container else false);
             const containing_height: ?Unit = if (parent_is_grid) null else containing_block_size.height;
-            var sizes = solveAllSizes(computer, position, layout_width, containing_height, parent_is_flex_or_grid);
+            // CSS Sizing 3 §4.2, an in-flow block-level box whose containing block
+            // has no border or padding at a block edge and is no independent
+            // formatting context: its margin at that edge counts as zero in the
+            // stretch fit of its block size (it would collapse with the parent's).
+            const stretch_margins: StretchMargins = blk: {
+                if (position == .absolute or position == .fixed or parent_is_flex_or_grid or box_style_specified.float != .none) break :blk .{};
+                const stack = &box_gen.stacks.block_info;
+                const parent = stack.top orelse break :blk .{};
+                const grandparent: ?*const BoxGen.BlockInfo = if (stack.rest.items.len > 0) &stack.rest.items[stack.rest.items.len - 1] else null;
+                // (The root element and a flex or grid item are formatting context roots.)
+                const independent = parent.is_bfc or parent.out_of_flow or parent.float_side != .none or
+                    parent.is_flex_container or parent.is_grid_container or parent.table_role != .none or parent.inline_level or
+                    stack.rest.items.len <= 1 or (if (grandparent) |g| g.is_flex_container or g.is_grid_container else true);
+                if (independent) break :blk .{};
+                break :blk .{
+                    .start = parent.sizes.border_block_start == 0 and parent.sizes.padding_block_start == 0,
+                    .end = parent.sizes.border_block_end == 0 and parent.sizes.padding_block_end == 0,
+                };
+            };
+            var sizes = solveAllSizesIn(computer, position, layout_width, containing_height, parent_is_flex_or_grid, stretch_margins);
             form_controls.applyIntrinsicSizes(box_gen.getLayout(), node, &sizes);
             if (!parent_is_flex_or_grid and position != .absolute) {
                 if (box_gen.stacks.block_info.top) |parent| alignToParentTextAlign(&sizes, containing_block_size.width, parent.text_align);
@@ -120,6 +139,10 @@ pub fn blockElement(box_gen: *BoxGen, node: NodeId, inner_block: BoxStyle.InnerB
                 if (box_style_specified.overflow.scrollContainer()) {
                     info.is_bfc = true;
                 }
+                // CSS Display 3 §2.1: `flow-root` always does.
+                if (computer.getComputedValue(.box_gen, .box_style)) |computed_style| {
+                    if (computed_style.display == .flow_root) info.is_bfc = true;
+                } else if (box_style_specified.display == .flow_root) info.is_bfc = true;
                 // CSS Conditional 5 §5.1: a size query container establishes an
                 // independent formatting context.
                 if (sizes.intrinsic.contain != .normal) {
@@ -309,13 +332,33 @@ pub fn intrinsicFlags(env: *const zss.Environment, specified: BlockComputedSizes
             // A math function with a percentage is cyclic like one (CSS
             // Sizing 3 §5.2.1).
             .calc => |c| if (solve.calcHasPercentage(env, c)) .percentage else .fixed,
-            else => .fixed,
+            .px, .em, .rem => .fixed,
+            .min_content => .min_content,
+            .max_content => .max_content,
+            .fit_content => .fit_content,
+            .stretch => .stretch,
         },
+        .min_width_keyword = specified.content_width.min_width.keyword(),
+        .max_width_keyword = specified.content_width.max_width.keyword(),
+        .min_width_percentage = switch (specified.content_width.min_width) {
+            .percentage => |p| p,
+            else => null,
+        },
+        .max_width_percentage = switch (specified.content_width.max_width) {
+            .percentage => |p| p,
+            else => null,
+        },
+        .height_keyword = specified.content_height.height.keyword(),
+        .min_height_keyword = specified.content_height.min_height.keyword(),
+        .max_height_keyword = specified.content_height.max_height.keyword(),
         .margin_start_auto = specified.horizontal_edges.margin_left == .auto,
         .margin_end_auto = specified.horizontal_edges.margin_right == .auto,
         .margin_top_auto = specified.vertical_edges.margin_top == .auto,
         .margin_bottom_auto = specified.vertical_edges.margin_bottom == .auto,
-        .height_auto = specified.content_height.height == .auto,
+        // A content keyword is the automatic size on the block axis (CSS Sizing 3
+        // §3.2); `stretch` is `auto` until a definite containing block height
+        // gives it a length (`solveStretchBlockSize`).
+        .height_auto = specified.content_height.height == .auto or specified.content_height.height.keyword() != .none,
         .height_percentage = switch (specified.content_height.height) {
             .percentage => |v| v,
             else => null,
@@ -436,12 +479,26 @@ pub fn settleRatioBlockSize(sizes: *BlockUsedSizes) void {
     ));
 }
 
+/// The block margins that count as zero in a stretch fit (CSS Sizing 3 §4.2).
+pub const StretchMargins = struct { start: bool = false, end: bool = false };
+
 pub fn solveAllSizes(
     computer: *StyleComputer,
     position: BoxTree.BoxStyle.Position,
     containing_block_width: ContainingBlockWidth,
     containing_block_height: ?Unit,
     parent_is_flex_or_grid: bool,
+) BlockUsedSizes {
+    return solveAllSizesIn(computer, position, containing_block_width, containing_block_height, parent_is_flex_or_grid, .{});
+}
+
+pub fn solveAllSizesIn(
+    computer: *StyleComputer,
+    position: BoxTree.BoxStyle.Position,
+    containing_block_width: ContainingBlockWidth,
+    containing_block_height: ?Unit,
+    parent_is_flex_or_grid: bool,
+    stretch_margins: StretchMargins,
 ) BlockUsedSizes {
     const border_styles = computer.getSpecifiedValue(.box_gen, .border_styles);
     // Get element's computed font-size for em resolution.
@@ -489,6 +546,29 @@ pub fn solveAllSizes(
             sizes.setValue(.block_size, @max(0, h -| v_adjustment));
         }
     }
+    // CSS Sizing 3 §4.2: `stretch` in an axis where percentages resolve is the
+    // length that makes the margin box fill the containing block.
+    // The specified width before its limits (they can depend on the containing
+    // block or on the content, and then limit it anew at every sizing).
+    const specified_width: ?Unit = blk: {
+        const w: Unit = switch (computed_sizes.content_width.width) {
+            .px => |value| solve.positiveLength(.px, value),
+            .percentage => |value| switch (containing_block_width) {
+                .normal => |cbw| solve.positivePercentage(value, cbw),
+                .stf => break :blk null,
+            },
+            .calc => |value| solve.positiveCalc(env, value, cbwBase(containing_block_width)) orelse break :blk null,
+            else => break :blk null,
+        };
+        break :blk if (specified_sizes.content_width.box_sizing == .border_box)
+            @max(0, w -| (sizes.border_inline_start +| sizes.border_inline_end +| sizes.padding_inline_start +| sizes.padding_inline_end))
+        else
+            w;
+    };
+    solveStretchSizes(&sizes, switch (containing_block_width) {
+        .normal => |cbw| cbw,
+        .stf => null,
+    }, containing_block_height, stretch_margins);
     // A replaced element's auto sizes come from its natural size (CSS 2.1
     // §10.3.2, §10.6.2), before auto margins are resolved (§10.3.4).
     replaced.applyNaturalSize(computer.env, computer.current.node, &sizes, sizes.isAuto(.inline_size), switch (containing_block_width) {
@@ -546,9 +626,17 @@ pub fn solveAllSizes(
     }
     if (sizes.get(.block_size)) |block_size| {
         sizes.block_size_untagged = solve.clampSize(block_size, sizes.min_block_size, sizes.max_block_size);
-        sizes.intrinsic.specified_block_size = sizes.block_size_untagged;
+        // (Set already when `stretch` limits apply: `solveStretchSizes`.)
+        if (sizes.intrinsic.specified_block_size < 0) sizes.intrinsic.specified_block_size = sizes.block_size_untagged;
     } else settleRatioBlockSize(&sizes);
-    if (sizes.intrinsic.width != .auto and sizes.get(.inline_size) != null) sizes.intrinsic.specified_inline_size = sizes.inline_size_untagged;
+    // The specified size suggestion (Flexbox §4.5): a definite width only — a
+    // content keyword is not one (CSS Sizing 3 §2), and its box has the width
+    // `auto` gave it here.
+    const definite_width = switch (sizes.intrinsic.width) {
+        .fixed, .percentage, .stretch => true,
+        .auto, .min_content, .max_content, .fit_content => false,
+    };
+    if (definite_width and sizes.get(.inline_size) != null) sizes.intrinsic.specified_inline_size = specified_width orelse sizes.inline_size_untagged;
 
     computed_sizes.insets = solve.insets(specified_sizes.insets);
     solveInsets(computed_sizes.insets, position, &sizes);
@@ -603,6 +691,13 @@ fn solveWidthAndHorizontalMargins(
             computed.content_width.min_width = .{ .calc = value };
             sizes.min_inline_size = solve.positiveCalc(env, value, cbwBase(containing_block_width)) orelse 0;
         },
+        // A keyword (CSS Sizing 3 §3.2) is a length once the content is there:
+        // `sizing.updateInlineLimits`, when the box is finished. `stretch` gets
+        // its length from the containing block in `solveAllSizes`.
+        inline .min_content, .max_content, .fit_content, .stretch => |_, tag| {
+            computed.content_width.min_width = tag;
+            sizes.min_inline_size = 0;
+        },
         .em => unreachable,
         .rem => unreachable,
     }
@@ -624,6 +719,10 @@ fn solveWidthAndHorizontalMargins(
         },
         .none => {
             computed.content_width.max_width = .none;
+            sizes.max_inline_size = std.math.maxInt(Unit);
+        },
+        inline .min_content, .max_content, .fit_content, .stretch => |_, tag| {
+            computed.content_width.max_width = tag;
             sizes.max_inline_size = std.math.maxInt(Unit);
         },
         .em => unreachable,
@@ -651,6 +750,12 @@ fn solveWidthAndHorizontalMargins(
         },
         .auto => {
             computed.content_width.width = .auto;
+            sizes.setAuto(.inline_size);
+        },
+        // The box is generated with the width `auto` gives it and takes the
+        // keyword's when its content is there (`sizing.settleInline`).
+        inline .min_content, .max_content, .fit_content, .stretch => |_, tag| {
+            computed.content_width.width = tag;
             sizes.setAuto(.inline_size);
         },
         .em => unreachable,
@@ -819,6 +924,12 @@ fn solveHeight(
             computed.min_height = .{ .calc = value };
             sizes.min_block_size = solve.positiveCalc(env, value, containing_block_height) orelse 0;
         },
+        // A content keyword is the content's height, set where the content is
+        // laid out (`sizing.updateBlockLimits`); `stretch`: `solveAllSizes`.
+        inline .min_content, .max_content, .fit_content, .stretch => |_, tag| {
+            computed.min_height = tag;
+            sizes.min_block_size = 0;
+        },
         .em => unreachable,
         .rem => unreachable,
     }
@@ -840,6 +951,10 @@ fn solveHeight(
         },
         .none => {
             computed.max_height = .none;
+            sizes.max_block_size = std.math.maxInt(Unit);
+        },
+        inline .min_content, .max_content, .fit_content, .stretch => |_, tag| {
+            computed.max_height = tag;
             sizes.max_block_size = std.math.maxInt(Unit);
         },
         .em => unreachable,
@@ -866,6 +981,12 @@ fn solveHeight(
         },
         .auto => {
             computed.height = .auto;
+            sizes.setAuto(.block_size);
+        },
+        // CSS Sizing 3 §3.2: on the block axis a content keyword is the
+        // automatic size.
+        inline .min_content, .max_content, .fit_content, .stretch => |_, tag| {
+            computed.height = tag;
             sizes.setAuto(.block_size);
         },
         .em => unreachable,
@@ -1106,6 +1227,42 @@ pub fn solveStackingContext(computer: *StyleComputer, position: BoxTree.BoxStyle
             .integer => |integer| return .{ .parentable = integer },
             .auto => return .{ .non_parentable = 0 },
         },
+    }
+}
+
+/// Stretch-fit sizing (CSS Sizing 3 §4.2) for the sizing properties of `sizes` that
+/// hold `stretch`: the content-box size at which the margin box fills the containing
+/// block, auto margins taken as zero, never negative. Where the containing block's
+/// size is not definite (`null`) the preferred size stays `auto`, the minimum 0 and
+/// the maximum none. `sizes` has its edges and margins; its limits are content-box
+/// sizes already. `margins`: the block margins that count as zero.
+pub fn solveStretchSizes(sizes: *BlockUsedSizes, cb_width: ?Unit, cb_height: ?Unit, margins: StretchMargins) void {
+    if (cb_width) |cbw| {
+        const fit = stretchWidth(sizes.*, cbw);
+        if (sizes.intrinsic.min_width_keyword == .stretch) sizes.min_inline_size = fit;
+        if (sizes.intrinsic.max_width_keyword == .stretch) sizes.max_inline_size = fit;
+        // (`setValue` limits the size: a specified one is limited by the new limits.)
+        if (sizes.intrinsic.width == .stretch) sizes.setValue(.inline_size, fit) else if (sizes.get(.inline_size)) |w| sizes.setValue(.inline_size, w);
+    }
+    if (cb_height) |cbh| {
+        const margin_start: Unit = if (margins.start) 0 else sizes.margin_block_start;
+        const margin_end: Unit = if (margins.end) 0 else sizes.margin_block_end;
+        const fit = @max(0, cbh -| (sizes.border_block_start +| sizes.border_block_end +|
+            sizes.padding_block_start +| sizes.padding_block_end +| margin_start +| margin_end));
+        // A specified height is kept as it is without the `stretch` limits: they
+        // change with the space (a flex line's cross size, the inset-modified
+        // containing block of an absolutely positioned box).
+        const limits_stretch = sizes.intrinsic.min_height_keyword == .stretch or sizes.intrinsic.max_height_keyword == .stretch;
+        const specified = sizes.get(.block_size);
+        if (sizes.intrinsic.min_height_keyword == .stretch) sizes.min_block_size = fit;
+        if (sizes.intrinsic.max_height_keyword == .stretch) sizes.max_block_size = fit;
+        if (sizes.intrinsic.height_keyword == .stretch) {
+            sizes.setValue(.block_size, fit);
+            sizes.intrinsic.height_auto = false;
+        } else if (specified) |h| {
+            if (limits_stretch) sizes.intrinsic.specified_block_size = h;
+            sizes.setValue(.block_size, h);
+        }
     }
 }
 

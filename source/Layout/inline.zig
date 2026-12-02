@@ -25,6 +25,8 @@ const form_controls = @import("./form_controls.zig");
 const stf = @import("./shrink_to_fit.zig");
 const solve = @import("./solve.zig");
 const replaced = @import("./replaced.zig");
+const relayout = @import("./relayout.zig");
+const sizing = @import("./sizing.zig");
 
 const groups = zss.values.groups;
 const ComputedValues = groups.Tag.ComputedValues;
@@ -407,6 +409,7 @@ pub fn inlineElement(box_gen: *BoxGen, node: NodeId, inner_inline: BoxStyle.Inne
                     const ref = try box_gen.pushFlowBlock(box_style, sizes, .normal, stacking_context, node);
                     // An inline-block is a BFC root (CSS 2.1 §9.4.1).
                     box_gen.stacks.block_info.top.?.is_bfc = true;
+                    box_gen.stacks.block_info.top.?.inline_level = true;
                     if (auto_width) box_gen.stacks.block_info.top.?.fit_content_available = available;
                     flow.setupContainer(box_gen, block_inner, box_style_specified);
                     try layout.box_tree.setGeneratedBox(node, .{ .block_ref = ref });
@@ -421,6 +424,7 @@ pub fn inlineElement(box_gen: *BoxGen, node: NodeId, inner_inline: BoxStyle.Inne
                     const ref = try box_gen.pushFlowBlock(box_style, sizes, .normal, stacking_context, node);
                     // An inline-block is a BFC root (CSS 2.1 §9.4.1).
                     box_gen.stacks.block_info.top.?.is_bfc = true;
+                    box_gen.stacks.block_info.top.?.inline_level = true;
                     try layout.box_tree.setGeneratedBox(node, .{ .block_ref = ref });
                     // Inline-block is visible content for whitespace-only IFC discard.
                     ctx.ifc.top.?.has_visible_content = true;
@@ -438,6 +442,8 @@ pub fn inlineElement(box_gen: *BoxGen, node: NodeId, inner_inline: BoxStyle.Inne
                     const ref = try box_gen.pushFlowBlock(box_style, sizes, .{ .stf = available_width }, stacking_context, node);
                     // An inline-block is a BFC root (CSS 2.1 §9.4.1).
                     box_gen.stacks.block_info.top.?.is_bfc = true;
+                    box_gen.stacks.block_info.top.?.stf_available = @max(0, available_width_unclamped);
+                    box_gen.stacks.block_info.top.?.inline_level = true;
                     try layout.box_tree.setGeneratedBox(node, .{ .block_ref = ref });
                     // Inline-block is visible content for whitespace-only IFC discard.
                     ctx.ifc.top.?.has_visible_content = true;
@@ -1605,6 +1611,12 @@ fn inlineBlockSolveSizes(
             computed.content_width.min_width = .{ .calc = value };
             used.min_inline_size = solve.positiveCalc(env, value, containing_block_size.width).?;
         },
+        // CSS Sizing 3 §3.2 keywords: lengths when the box is finished
+        // (`sizing.settleInline`); `stretch` below (`flow.solveStretchSizes`).
+        inline .min_content, .max_content, .fit_content, .stretch => |_, tag| {
+            computed.content_width.min_width = tag;
+            used.min_inline_size = 0;
+        },
         .em => unreachable,
         .rem => unreachable,
     }
@@ -1623,6 +1635,10 @@ fn inlineBlockSolveSizes(
         },
         .none => {
             computed.content_width.max_width = .none;
+            used.max_inline_size = std.math.maxInt(Unit);
+        },
+        inline .min_content, .max_content, .fit_content, .stretch => |_, tag| {
+            computed.content_width.max_width = tag;
             used.max_inline_size = std.math.maxInt(Unit);
         },
         .em => unreachable,
@@ -1644,6 +1660,11 @@ fn inlineBlockSolveSizes(
         },
         .auto => {
             computed.content_width.width = .auto;
+            used.setAuto(.inline_size);
+        },
+        // Shrunk to fit like `auto`, then sized by the keyword.
+        inline .min_content, .max_content, .fit_content, .stretch => |_, tag| {
+            computed.content_width.width = tag;
             used.setAuto(.inline_size);
         },
         .em => unreachable,
@@ -1776,6 +1797,10 @@ fn inlineBlockSolveSizes(
             computed.content_height.min_height = .{ .calc = value };
             used.min_block_size = solve.positiveCalc(env, value, containing_block_size.height) orelse 0;
         },
+        inline .min_content, .max_content, .fit_content, .stretch => |_, tag| {
+            computed.content_height.min_height = tag;
+            used.min_block_size = 0;
+        },
         .em => unreachable,
         .rem => unreachable,
     }
@@ -1797,6 +1822,10 @@ fn inlineBlockSolveSizes(
         },
         .none => {
             computed.content_height.max_height = .none;
+            used.max_block_size = std.math.maxInt(Unit);
+        },
+        inline .min_content, .max_content, .fit_content, .stretch => |_, tag| {
+            computed.content_height.max_height = tag;
             used.max_block_size = std.math.maxInt(Unit);
         },
         .em => unreachable,
@@ -1823,6 +1852,11 @@ fn inlineBlockSolveSizes(
         },
         .auto => {
             computed.content_height.height = .auto;
+            used.setAuto(.block_size);
+        },
+        // The automatic size on the block axis (CSS Sizing 3 §3.2).
+        inline .min_content, .max_content, .fit_content, .stretch => |_, tag| {
+            computed.content_height.height = tag;
             used.setAuto(.block_size);
         },
         .em => unreachable,
@@ -1854,6 +1888,8 @@ fn inlineBlockSolveSizes(
             used.setValue(.block_size, @max(0, h -| v_adjustment));
         }
     }
+    // CSS Sizing 3 §4.2: `stretch` fills the containing block.
+    flow.solveStretchSizes(&used, containing_block_size.width, containing_block_size.height, .{});
     // An atomic inline replaced element (CSS 2.1 §10.3.2, §10.6.2).
     replaced.applyNaturalSize(env, computer.current.node, &used, used.isAuto(.inline_size), flow.stretchWidth(used, containing_block_size.width), specified.content_width.aspect_ratio);
     flow.applyAspectRatio(computer, specified, &used);
@@ -1954,6 +1990,30 @@ fn ifcSolveMetrics(ifc: *Ifc, subtree: Subtree.View, fonts: *const Fonts) void {
 
 /// Compute the max-content inline size of an IFC from its shaped glyphs.
 /// CSS Box Sizing §5: max-content = size if no soft wrap opportunities were taken.
+/// The lines of `ifc` are about to be split again, in a containing block `width`
+/// wide that is not the one its atomic inline-level boxes were sized in: each takes
+/// the width it has there (`sizing.atomicInlineSize`: a percentage, a shrink-to-fit
+/// width, a `<box-size>` keyword), its content is laid out at it, and its place in
+/// the line (the metrics of its glyph) follows.
+pub fn resizeInlineBlocks(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id, ifc: *Ifc, width: Unit) void {
+    if (!ifc.has_inline_blocks) return;
+    const glyphs = ifc.glyphs.slice();
+    const indices = glyphs.items(.index);
+    var i: usize = 0;
+    while (i + 1 < glyphs.len) : (i += 1) {
+        if (indices[i] != 0) continue;
+        const special = Ifc.Special.decode(indices[i + 1]);
+        if (special.kind == .InlineBlock) {
+            const block: Subtree.Size = special.data;
+            if (subtree.items(.type)[block] == .block) {
+                relayout.resizeItem(layout, subtree, subtree_id, block, sizing.atomicInlineSize(layout, subtree, subtree_id, block, width));
+                setMetricsInlineBlock(&glyphs.items(.metrics)[i], subtree, block);
+            }
+        }
+        i += 1;
+    }
+}
+
 /// This is the sum of all glyph advances — everything on one line.
 /// Includes inline-block/inline-flex element widths (InlineBlock specials).
 pub fn computeMaxContentWidth(ifc: *const Ifc, subtree: ?Subtree.View) Unit {

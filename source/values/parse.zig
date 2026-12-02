@@ -546,6 +546,37 @@ pub fn nonNegativeLengthPercentageNone(ctx: *Context, comptime Type: type) ?Type
     return nonNegativeLiteral(ctx, Type) orelse keyword(ctx, Type, &.{.{ "none", .none }});
 }
 
+/// The keywords of `<box-size>` (CSS Sizing 3 §3.2): `stretch | min-content |
+/// max-content | fit-content`. `fit-content()`, `contain` and `calc-size()` (CSS
+/// Sizing 4 §3.2) are not implemented: they do not parse.
+///
+/// The `-webkit-` names are no part of a specification: they are Blink's legacy
+/// names of the same keywords (`-webkit-fill-available` of `stretch`), parsed to
+/// them, and what style sheets written before the unprefixed ones still carry.
+fn boxSizeKeyword(ctx: *Context, comptime Type: type) ?Type {
+    return keyword(ctx, Type, &.{
+        .{ "min-content", .min_content },
+        .{ "max-content", .max_content },
+        .{ "fit-content", .fit_content },
+        .{ "stretch", .stretch },
+        .{ "-webkit-min-content", .min_content },
+        .{ "-webkit-max-content", .max_content },
+        .{ "-webkit-fit-content", .fit_content },
+        .{ "-webkit-fill-available", .stretch },
+    });
+}
+
+/// `auto | <box-size>`: `width`, `height`, `min-width`, `min-height` (CSS Sizing 3
+/// §3.1.1, §3.1.2).
+pub fn boxSize(ctx: *Context) ?types.Size {
+    return nonNegativeLengthPercentageAuto(ctx, types.Size) orelse boxSizeKeyword(ctx, types.Size);
+}
+
+/// `none | <box-size>`: `max-width`, `max-height` (CSS Sizing 3 §3.1.3).
+pub fn maxBoxSize(ctx: *Context) ?types.MaxSize {
+    return nonNegativeLengthPercentageNone(ctx, types.MaxSize) orelse boxSizeKeyword(ctx, types.MaxSize);
+}
+
 /// A math function folded to a plain length or percentage is its computed
 /// value: clamped to [0,∞] (CSS Values 4 §10.12). One left as `.calc` is
 /// clamped where layout resolves it.
@@ -889,6 +920,7 @@ pub fn display(ctx: *Context) ?types.Display {
         .{ "inline-flex", .inline_flex },
         .{ "grid", .grid },
         .{ "inline-grid", .inline_grid },
+        .{ "flow-root", .flow_root },
     });
 }
 
@@ -1035,6 +1067,8 @@ pub fn flexBasis(ctx: *Context) ?types.FlexBasis {
     if (keyword(ctx, enum { content }, &.{.{ "content", .content }})) |_| {
         return .content;
     }
+    // `<'width'>`: the `<box-size>` keywords (CSS Sizing 3 §3.2).
+    if (boxSizeKeyword(ctx, types.FlexBasis)) |value| return value;
     if (mathLengthPercentage(ctx, types.LengthPercentage)) |value| switch (value) {
         .px => |v| return .{ .px = v },
         .em => |v| return .{ .em = v },

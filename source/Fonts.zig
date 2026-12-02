@@ -94,11 +94,8 @@ pub fn doneFace(face: FT_Face) void {
 /// Chromium).
 pub const hb_units_per_px = 65536;
 
-/// Create a HarfBuzz font from a vendored FT_Face: HarfBuzz's own OpenType font
-/// functions (unhinted advances from `hmtx`, GPOS kerning, outline extents) — the
-/// advances Skia gives Blink with subpixel positioning — over the FreeType face's
-/// tables. Size it with `setFaceSize`.
-pub fn createHbFont(face: FT_Face) ?*hb.hb_font_t {
+/// A HarfBuzz font of a face with HarfBuzz's own OpenType functions, in font units.
+fn createOtFont(face: FT_Face) ?*hb.hb_font_t {
     const hb_face = hb.hb_ft_face_create_referenced(face) orelse return null;
     defer hb.hb_face_destroy(hb_face);
     const font = hb.hb_font_create(hb_face) orelse return null;
@@ -106,9 +103,67 @@ pub fn createHbFont(face: FT_Face) ?*hb.hb_font_t {
     return font;
 }
 
+var linear_funcs: ?*hb.hb_font_funcs_t = null;
+var linear_funcs_once = std.once(initLinearFuncs);
+
+fn initLinearFuncs() void {
+    const funcs = hb.hb_font_funcs_create() orelse return;
+    hb.hb_font_funcs_set_glyph_h_advance_func(funcs, linearAdvance, null, null);
+    hb.hb_font_funcs_make_immutable(funcs);
+    linear_funcs = funcs;
+}
+
+/// `a / b` rounded to the nearest integer, halves away from zero (FreeType's
+/// `FT_MulDiv` / `FT_DivFix`); `b` > 0.
+fn roundDiv(a: i64, b: i64) i64 {
+    return if (a >= 0) @divTrunc(a + @divTrunc(b, 2), b) else -@divTrunc(-a + @divTrunc(b, 2), b);
+}
+
+/// The advance of a glyph as Blink has it, in HarfBuzz positions (16.16): Skia's
+/// FreeType scaler sets the char size to the text size truncated to 26.6
+/// (`SkFixedToFDot6`), and the advance is FreeType's linear one for that size
+/// (`linearHoriAdvance`: the design advance × `x_scale` / 64, where `x_scale` is the
+/// 26.6 size ÷ units per em in 16.16). So a glyph of a 13.3333px font advances as in
+/// a 13.328125px (853/64) one — while what HarfBuzz itself positions (GPOS kerning)
+/// is scaled by the font's scale, the text size as it is. Measured: a space of
+/// 13.3333px Arial is 237/64 px in Chromium (238/64 at the size itself), and 45 of
+/// 50 texts at five such sizes in five families were up to 12/64 px wider here
+/// (`text-width-probe.cjs`).
+fn linearAdvance(font: ?*hb.hb_font_t, _: ?*anyopaque, glyph: hb.hb_codepoint_t, _: ?*anyopaque) callconv(.c) hb.hb_position_t {
+    const hb_font = font orelse return 0;
+    // The parent is in font units (and has the font's variation: `setWeightVariation`).
+    const parent = hb.hb_font_get_parent(hb_font) orelse return 0;
+    const upem: i64 = hb.hb_face_get_upem(hb.hb_font_get_face(hb_font));
+    if (upem <= 0) return 0;
+    var x_scale: c_int = 0;
+    hb.hb_font_get_scale(hb_font, &x_scale, null);
+    const size_26_6: i64 = @divTrunc(@as(i64, x_scale), hb_units_per_px / 64);
+    const ft_scale = roundDiv(size_26_6 << 16, upem);
+    const units: i64 = hb.hb_font_get_glyph_h_advance(parent, glyph);
+    return @intCast(std.math.clamp(roundDiv(units * ft_scale, 64), std.math.minInt(i32), std.math.maxInt(i32)));
+}
+
+/// Create a HarfBuzz font from a FreeType face: GSUB / GPOS and extents from
+/// HarfBuzz's OpenType functions on the font's tables, advances as Blink's
+/// (`linearAdvance`). Size it with `setFaceSize`.
+pub fn createHbFont(face: FT_Face) ?*hb.hb_font_t {
+    linear_funcs_once.call();
+    const funcs = linear_funcs orelse return null;
+    const parent = createOtFont(face) orelse return null;
+    defer hb.hb_font_destroy(parent);
+    const font = hb.hb_font_create_sub_font(parent) orelse return null;
+    if (hb.hb_font_is_immutable(font) != 0) {
+        hb.hb_font_destroy(font);
+        return null;
+    }
+    hb.hb_font_set_funcs(font, funcs, null, null);
+    return font;
+}
+
 /// Size a face for `size_px`: the FreeType size (ascent / descent metrics, glyph
 /// loading) and the HarfBuzz scale in 16.16 (Blink: the size × 65536 as an int,
-/// truncated; `ptem` the size).
+/// truncated; `ptem` the size). The advances of a `createHbFont` font follow the
+/// 26.6 size (`linearAdvance`).
 pub fn setFaceSize(ft_face: FT_Face, hb_font: *hb.hb_font_t, size_px: f32) void {
     const size_26_6: i32 = @intFromFloat(size_px * 64.0);
     _ = hb.FT_Set_Char_Size(ft_face, 0, size_26_6, 72, 72);
@@ -264,7 +319,7 @@ fn hintedAdvance(font: ?*hb.hb_font_t, font_data: ?*anyopaque, glyph: hb.hb_code
 pub fn createHintedHbFont(face: FT_Face, hinting: Hinting) ?*hb.hb_font_t {
     hinted_funcs_once.call();
     const funcs = hinted_funcs orelse return null;
-    const parent = createHbFont(face) orelse return null;
+    const parent = createOtFont(face) orelse return null;
     defer hb.hb_font_destroy(parent);
     const font = hb.hb_font_create_sub_font(parent) orelse return null;
     if (hb.hb_font_is_immutable(font) != 0) {
@@ -304,11 +359,10 @@ pub fn hasWeightAxis(font: *hb.hb_font_t) bool {
 /// Set the `wght` axis of a font to `wght` (0: the font's default instance). A face's
 /// HarfBuzz font is shared by every weight it serves: set it before each use.
 pub fn setWeightVariation(font: *hb.hb_font_t, wght: f32) void {
-    // A hinted web font takes everything but its advances from its parent font.
-    if (wholePixelAdvances(font)) {
-        if (hb.hb_font_get_parent(font)) |parent| {
-            if (hb.hb_font_is_immutable(parent) == 0) setVariation(parent, wght);
-        }
+    // A font takes everything but its advances from its parent font (`createHbFont`,
+    // `createHintedHbFont`), and its design advances too.
+    if (hb.hb_font_get_parent(font)) |parent| {
+        if (hb.hb_font_is_immutable(parent) == 0) setVariation(parent, wght);
     }
     setVariation(font, wght);
 }
