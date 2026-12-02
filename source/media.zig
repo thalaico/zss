@@ -255,6 +255,9 @@ const Parser = struct {
     arena: Allocator,
     ast: Ast,
     source: SourceCode,
+    /// Which features are known: media features, or the size features of a
+    /// container query (CSS Conditional 5 §5.4).
+    scope: enum { media, container } = .media,
 
     const invalid_query: Query = .{ .invalid = true };
 
@@ -365,7 +368,11 @@ const Parser = struct {
                 if (try p.feature(index)) |f| {
                     // A feature that is not known, or used in a way it does not
                     // allow, is <general-enclosed>.
-                    if (evaluateFeature(f, p.arena, .{ .width_px = 0, .height_px = 0 }) != .unknown) return .{ .feature = asTyped(f) };
+                    const known = switch (p.scope) {
+                        .media => evaluateFeature(f, p.arena, .{ .width_px = 0, .height_px = 0 }) != .unknown,
+                        .container => evaluateContainerFeature(f, p.arena, .{ .width_px = 0, .height_px = 0 }) != .unknown,
+                    };
+                    if (known) return .{ .feature = asTyped(f) };
                     return .{ .general_enclosed = try p.sourceText(index) };
                 }
                 var inner = index.children(p.ast);
@@ -749,7 +756,7 @@ fn evaluateFeature(feature: Feature, allocator: Allocator, device: Device) Truth
                 return .unknown;
             },
             else => {
-                const wanted = resolveValue(kind, value, allocator, device) orelse return .unknown;
+                const wanted = resolveValue(kind, value, allocator, .ofDevice(device)) orelse return .unknown;
                 return Truth.of((prefix orelse Comparison.eq).holds(numericValue(name, device), wanted));
             },
         },
@@ -758,11 +765,11 @@ fn evaluateFeature(feature: Feature, allocator: Allocator, device: Device) Truth
             const actual = numericValue(name, device);
             var result: Truth = .true;
             if (range.left) |left| {
-                const wanted = resolveValue(kind, left.value, allocator, device) orelse return .unknown;
+                const wanted = resolveValue(kind, left.value, allocator, .ofDevice(device)) orelse return .unknown;
                 result = result.andWith(Truth.of(left.op.holds(wanted, actual)));
             }
             if (range.right) |right| {
-                const wanted = resolveValue(kind, right.value, allocator, device) orelse return .unknown;
+                const wanted = resolveValue(kind, right.value, allocator, .ofDevice(device)) orelse return .unknown;
                 result = result.andWith(Truth.of(right.op.holds(actual, wanted)));
             }
             return result;
@@ -772,7 +779,7 @@ fn evaluateFeature(feature: Feature, allocator: Allocator, device: Device) Truth
 
 /// `value` as a number comparable with `numericValue` of a feature of `kind`;
 /// null if it is not a value of that type.
-fn resolveValue(kind: Kind, value: Value, allocator: Allocator, device: Device) ?f32 {
+fn resolveValue(kind: Kind, value: Value, allocator: Allocator, basis: LengthBasis) ?f32 {
     switch (kind) {
         .length => switch (value) {
             // A unitless zero is the only unitless <length>.
@@ -781,13 +788,12 @@ fn resolveValue(kind: Kind, value: Value, allocator: Allocator, device: Device) 
             .dimension => |d| {
                 const unit = d.unit orelse return null;
                 return switch (unit) {
-                    // §1.3: relative units are based on the initial value —
-                    // the initial font size, 16px.
-                    .em, .rem => d.number * 16,
-                    else => zss.values.calc.absoluteLengthPx(unit, d.number, device.width_px, device.height_px),
+                    .em => d.number * basis.em_px,
+                    .rem => d.number * basis.rem_px,
+                    else => zss.values.calc.absoluteLengthPx(unit, d.number, basis.viewport_width_px, basis.viewport_height_px),
                 };
             },
-            .math => |text| return mathLength(allocator, text, device),
+            .math => |text| return mathLength(allocator, text, basis),
             else => return null,
         },
         .ratio => switch (value) {
@@ -827,8 +833,22 @@ fn resolveValue(kind: Kind, value: Value, allocator: Allocator, device: Device) 
     }
 }
 
+/// What the relative lengths of a query's values resolve against.
+const LengthBasis = struct {
+    em_px: f32,
+    rem_px: f32,
+    viewport_width_px: f32,
+    viewport_height_px: f32,
+
+    /// Media Queries 4 §1.3: relative units are based on the initial value — the
+    /// initial font size, 16px.
+    fn ofDevice(device: Device) LengthBasis {
+        return .{ .em_px = 16, .rem_px = 16, .viewport_width_px = device.width_px, .viewport_height_px = device.height_px };
+    }
+};
+
 /// The px value of the math function `text` (CSS Values 4 §10) as a <length>.
-fn mathLength(allocator: Allocator, text: []const u8, device: Device) ?f32 {
+fn mathLength(allocator: Allocator, text: []const u8, basis: LengthBasis) ?f32 {
     const calc = zss.values.calc;
     const source = SourceCode.init(text) catch return null;
     var parser = zss.syntax.Parser.init(source, allocator);
@@ -841,14 +861,192 @@ fn mathLength(allocator: Allocator, text: []const u8, device: Device) ?f32 {
     defer table.deinit(allocator);
     const value = (calc.parseLength(ast, source, &table, allocator, function, .{
         .percentages = false,
-        .viewport_width_px = device.width_px,
-        .viewport_height_px = device.height_px,
+        .viewport_width_px = basis.viewport_width_px,
+        .viewport_height_px = basis.viewport_height_px,
     }) catch return null) orelse return null;
     return switch (value) {
-        // Media Queries 5 §2.4.3: relative units are based on the initial font size.
-        .linear => |linear| linear.eval(16, 16, null),
-        .node => |id| table.eval(id, 16, 16, null),
+        .linear => |linear| linear.eval(basis.em_px, basis.rem_px, null),
+        .node => |id| table.eval(id, basis.em_px, basis.rem_px, null),
     };
+}
+
+// --- Container queries (CSS Conditional 5 §5) ---
+
+/// What a query container offers a container size query: its content box, on the axes
+/// it has size containment on, and what relative lengths in the query resolve against
+/// (§5.4: "based on the computed values of the query container").
+pub const ContainerSize = struct {
+    /// CSS px; null on an axis the container answers no size query on, or when it has
+    /// no principal box that is a size containment box: features of that axis are
+    /// unknown.
+    width_px: ?f32 = null,
+    height_px: ?f32 = null,
+    font_size_px: f32 = 16,
+    root_font_size_px: f32 = 16,
+    viewport_width_px: f32 = 0,
+    viewport_height_px: f32 = 0,
+};
+
+/// The axes whose size the features of a container query read. The inline axis is the
+/// horizontal one (zss lays out horizontal writing modes only).
+pub const ContainerAxes = struct {
+    inline_axis: bool = false,
+    block_axis: bool = false,
+    /// The query holds a container feature this engine does not know or support (a
+    /// <general-enclosed>: `style()`, an unknown feature name, a value that does not
+    /// parse). §5.3: no query container is selected for such a condition — it is
+    /// false whatever its other terms say (`(width > 0px) or foo(bar)` too).
+    unknown: bool = false,
+};
+
+/// Parse `sequence` as a <container-query> (§5): the <media-condition> grammar over
+/// the container size features; `style()` and any other function are
+/// <general-enclosed> (unknown). Null if it does not match the grammar. The result
+/// is allocated with `arena`.
+pub fn parseContainerQuery(arena: Allocator, ast: Ast, source: SourceCode, sequence: Ast.Sequence) Allocator.Error!?Condition {
+    var parser: Parser = .{ .arena = arena, .ast = ast, .source = source, .scope = .container };
+    var seq = sequence;
+    return parser.condition(&seq, true);
+}
+
+/// The axes the size features of `cond` need of their query container.
+pub fn containerAxes(cond: Condition) ContainerAxes {
+    var axes: ContainerAxes = .{};
+    addContainerAxes(cond, &axes);
+    return axes;
+}
+
+fn addContainerAxes(cond: Condition, axes: *ContainerAxes) void {
+    switch (cond) {
+        .not, .in_parens => |operand| addContainerAxes(operand.*, axes),
+        .all, .any => |operands| for (operands) |operand| addContainerAxes(operand, axes),
+        .general_enclosed => axes.unknown = true,
+        .feature => |f| {
+            const name = containerFeatureName(f.name) orelse {
+                axes.unknown = true;
+                return;
+            };
+            switch (name[0]) {
+                .width, .@"inline-size" => axes.inline_axis = true,
+                .height, .@"block-size" => axes.block_axis = true,
+                .@"aspect-ratio", .orientation => {
+                    axes.inline_axis = true;
+                    axes.block_axis = true;
+                },
+            }
+        },
+    }
+}
+
+/// Whether the container query `cond` is true for a container of `size` (an unknown
+/// result is false, §5).
+pub fn containerQueryHolds(cond: Condition, allocator: Allocator, size: ContainerSize) bool {
+    return evaluateContainerCondition(cond, allocator, size) == .true;
+}
+
+fn evaluateContainerCondition(cond: Condition, allocator: Allocator, size: ContainerSize) Truth {
+    switch (cond) {
+        .not => |operand| return evaluateContainerCondition(operand.*, allocator, size).not(),
+        .all => |operands| {
+            var result: Truth = .true;
+            for (operands) |operand| result = result.andWith(evaluateContainerCondition(operand, allocator, size));
+            return result;
+        },
+        .any => |operands| {
+            var result: Truth = .false;
+            for (operands) |operand| result = result.orWith(evaluateContainerCondition(operand, allocator, size));
+            return result;
+        },
+        .in_parens => |inner| return evaluateContainerCondition(inner.*, allocator, size),
+        .feature => |f| return evaluateContainerFeature(f, allocator, size),
+        .general_enclosed => return .unknown,
+    }
+}
+
+/// The size features (§5.4).
+const ContainerFeature = enum { width, height, @"inline-size", @"block-size", @"aspect-ratio", orientation };
+
+/// The feature `name` names, and the comparison a `min-` / `max-` prefix stands for.
+fn containerFeatureName(name: []const u8) ?struct { ContainerFeature, ?Comparison } {
+    var bare = name;
+    var prefix: ?Comparison = null;
+    if (std.mem.startsWith(u8, bare, "min-")) {
+        bare = bare[4..];
+        prefix = .ge;
+    } else if (std.mem.startsWith(u8, bare, "max-")) {
+        bare = bare[4..];
+        prefix = .le;
+    }
+    const feature = std.meta.stringToEnum(ContainerFeature, bare) orelse return null;
+    return .{ feature, prefix };
+}
+
+fn evaluateContainerFeature(feature: Feature, allocator: Allocator, size: ContainerSize) Truth {
+    const name, const prefix = containerFeatureName(feature.name) orelse return .unknown;
+    const kind: Kind = switch (name) {
+        .width, .height, .@"inline-size", .@"block-size" => .length,
+        .@"aspect-ratio" => .ratio,
+        .orientation => .{ .discrete = &.{ "portrait", "landscape" } },
+    };
+    // The prefixes exist for range features, in the plain form only (MQ4 §2.4.3).
+    if (prefix != null and (!kind.isRange() or feature.form != .plain)) return .unknown;
+    const basis: LengthBasis = .{
+        .em_px = size.font_size_px,
+        .rem_px = size.root_font_size_px,
+        .viewport_width_px = size.viewport_width_px,
+        .viewport_height_px = size.viewport_height_px,
+    };
+    // A value that is not of the feature's type makes the feature unknown, whatever
+    // the container.
+    switch (feature.form) {
+        .boolean => {},
+        .plain => |value| switch (kind) {
+            .discrete => |keywords| {
+                if (value != .ident) return .unknown;
+                for (keywords) |keyword| {
+                    if (std.mem.eql(u8, keyword, value.ident)) break;
+                } else return .unknown;
+            },
+            else => if (resolveValue(kind, value, allocator, basis) == null) return .unknown,
+        },
+        .range => |range| {
+            if (!kind.isRange()) return .unknown;
+            if (range.left) |left| if (resolveValue(kind, left.value, allocator, basis) == null) return .unknown;
+            if (range.right) |right| if (resolveValue(kind, right.value, allocator, basis) == null) return .unknown;
+        },
+    }
+    // The container's value: unknown without the axis.
+    const actual: f32 = switch (name) {
+        .width, .@"inline-size" => size.width_px orelse return .unknown,
+        .height, .@"block-size" => size.height_px orelse return .unknown,
+        .@"aspect-ratio" => (size.width_px orelse return .unknown) / (size.height_px orelse return .unknown),
+        .orientation => blk: {
+            _ = size.width_px orelse return .unknown;
+            _ = size.height_px orelse return .unknown;
+            break :blk 0;
+        },
+    };
+    switch (feature.form) {
+        .boolean => switch (kind) {
+            // Neither keyword is `none`.
+            .discrete => return .true,
+            .ratio => return Truth.of(actual != 0 and !std.math.isNan(actual)),
+            else => return Truth.of(actual != 0),
+        },
+        .plain => |value| switch (kind) {
+            .discrete => {
+                const portrait = size.height_px.? >= size.width_px.?;
+                return Truth.of(std.mem.eql(u8, value.ident, if (portrait) "portrait" else "landscape"));
+            },
+            else => return Truth.of((prefix orelse Comparison.eq).holds(actual, resolveValue(kind, value, allocator, basis).?)),
+        },
+        .range => |range| {
+            var result: Truth = .true;
+            if (range.left) |left| result = result.andWith(Truth.of(left.op.holds(resolveValue(kind, left.value, allocator, basis).?, actual)));
+            if (range.right) |right| result = result.andWith(Truth.of(right.op.holds(actual, resolveValue(kind, right.value, allocator, basis).?)));
+            return result;
+        },
+    }
 }
 
 // --- Serialization (CSSOM §4.2) ---
@@ -942,6 +1140,94 @@ fn expectSerialized(expected: []const u8, text: []const u8) !void {
     const actual = try list.serialize(std.testing.allocator);
     defer std.testing.allocator.free(actual);
     try std.testing.expectEqualStrings(expected, actual);
+}
+
+/// A container query of `text` against a container of `size`: null = the condition
+/// is invalid; `.holds` false also when no container can answer it (`.axes`).
+const ContainerResult = struct { holds: bool, axes: ContainerAxes };
+
+fn containerQuery(text: []const u8, size: ContainerSize) !?ContainerResult {
+    const allocator = std.testing.allocator;
+    const source = try SourceCode.init(text);
+    var parser = zss.syntax.Parser.init(source, allocator);
+    defer parser.deinit();
+    var ast, const root = try parser.parseListOfComponentValues(allocator);
+    defer ast.deinit(allocator);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const cond = (try parseContainerQuery(arena.allocator(), ast, source, root.children(ast))) orelse return null;
+    const axes = containerAxes(cond);
+    return .{ .holds = !axes.unknown and containerQueryHolds(cond, allocator, size), .axes = axes };
+}
+
+fn expectContainer(expected: ?bool, text: []const u8, size: ContainerSize) !void {
+    const result = try containerQuery(text, size);
+    const actual: ?bool = if (result) |r| r.holds else null;
+    if (!std.meta.eql(actual, expected)) {
+        std.debug.print("container query \"{s}\": expected {?}, got {?}\n", .{ text, expected, actual });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "container queries: size features (CSS Conditional 5 §5)" {
+    const c: ContainerSize = .{ .width_px = 500, .height_px = 200, .font_size_px = 20, .root_font_size_px = 10, .viewport_width_px = 800, .viewport_height_px = 600 };
+    try expectContainer(true, "(min-width: 400px)", c);
+    try expectContainer(false, "(min-width: 501px)", c);
+    try expectContainer(true, "(width >= 500px)", c);
+    try expectContainer(true, "(400px < width <= 500px)", c);
+    try expectContainer(true, "(inline-size > 499px) and (block-size < 201px)", c);
+    try expectContainer(true, "(max-width: 1px) or (min-height: 200px)", c);
+    try expectContainer(false, "not (min-width: 400px)", c);
+    try expectContainer(true, "((min-width: 400px))", c);
+    try expectContainer(true, "(orientation: landscape)", c);
+    try expectContainer(true, "(aspect-ratio > 2)", c);
+    try expectContainer(true, "(aspect-ratio: 5 / 2)", c);
+    // A boolean context: a size that is not zero.
+    try expectContainer(true, "(width)", c);
+    // `em` is the container's font size, `rem` the root's, `vw` the viewport's.
+    try expectContainer(true, "(min-width: 25em)", c);
+    try expectContainer(false, "(min-width: 26em)", c);
+    try expectContainer(true, "(min-width: 50rem)", c);
+    try expectContainer(false, "(min-width: 51rem)", c);
+    try expectContainer(true, "(width < calc(100vw - 299px))", c);
+    try expectContainer(false, "(width < calc(100vw - 300px))", c);
+}
+
+test "container queries: unknown features and invalid conditions" {
+    const c: ContainerSize = .{ .width_px = 500, .height_px = 200, .font_size_px = 16, .root_font_size_px = 16, .viewport_width_px = 800, .viewport_height_px = 600 };
+    // §5.3: with an unknown or unsupported feature no container is selected, whatever
+    // the other terms say.
+    try expectContainer(false, "foo(bar)", c);
+    try expectContainer(false, "not foo(bar)", c);
+    try expectContainer(false, "(min-width: 400px) or foo(bar)", c);
+    try expectContainer(false, "(min-width: 400px) or (resolution: 1dppx)", c);
+    try expectContainer(false, "(min-width: 400px) or (width: red)", c);
+    try expectContainer(false, "style(--x: y)", c);
+    // Not a <container-query> at all: the rule is dropped.
+    try expectContainer(null, "screen", c);
+    try expectContainer(null, "(min-width: 400px) and", c);
+    try expectContainer(null, "(min-width: 400px) and (max-width: 600px) or (width: 1px)", c);
+    // An axis the container does not have: the size is unknown.
+    try expectContainer(false, "(min-height: 1px)", .{ .width_px = 500, .height_px = null, .font_size_px = 16, .root_font_size_px = 16, .viewport_width_px = 800, .viewport_height_px = 600 });
+    try expectContainer(false, "not (min-height: 1px)", .{ .width_px = 500, .height_px = null, .font_size_px = 16, .root_font_size_px = 16, .viewport_width_px = 800, .viewport_height_px = 600 });
+}
+
+test "container queries: the axes a query needs" {
+    const c: ContainerSize = .{ .width_px = 1, .height_px = 1, .font_size_px = 16, .root_font_size_px = 16, .viewport_width_px = 800, .viewport_height_px = 600 };
+    const Case = struct { []const u8, bool, bool };
+    for ([_]Case{
+        .{ "(min-width: 1px)", true, false },
+        .{ "(inline-size > 1px)", true, false },
+        .{ "(height < 9px)", false, true },
+        .{ "(width > 0px) and (block-size > 0px)", true, true },
+        .{ "(orientation: portrait)", true, true },
+        .{ "not (aspect-ratio: 1)", true, true },
+    }) |case| {
+        const result = (try containerQuery(case[0], c)).?;
+        try std.testing.expectEqual(case[1], result.axes.inline_axis);
+        try std.testing.expectEqual(case[2], result.axes.block_axis);
+        try std.testing.expect(!result.axes.unknown);
+    }
 }
 
 test "media types and keywords" {

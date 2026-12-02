@@ -327,7 +327,9 @@ fn positioningEdge(subtree: Subtree.View, index: Subtree.Size) Unit {
 
 /// Set an `auto` content height, limited by `min-height` / `max-height`
 /// (CSS 2.1 §10.7); a relayout recomputes the height from the content.
-fn setAutoHeight(subtree: Subtree.View, index: Subtree.Size, height: Unit) void {
+fn setAutoHeight(subtree: Subtree.View, index: Subtree.Size, content_height: Unit) void {
+    // Size containment on the block axis: the height of a box without content.
+    const height = if (subtree.items(.intrinsic)[index].contain == .size) 0 else content_height;
     setContentHeight(subtree, index, solve.clampSize(height, subtree.items(.min_block_size)[index], subtree.items(.max_block_size)[index]));
 }
 

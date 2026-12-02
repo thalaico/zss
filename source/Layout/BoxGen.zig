@@ -777,7 +777,9 @@ pub fn registerFloatLeaf(box_gen: *BoxGen) void {
 /// generated with an auto width: min(max(min-content, available),
 /// max-content), clamped by min/max-width.
 fn fitContentWidth(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id, index: Subtree.Size, skip: Subtree.Size, sizes: *BlockUsedSizes, available: math.Unit) void {
-    const content = intrinsic.contentBoxSizes(layout, subtree, subtree_id, index, skip);
+    // (The box's flags reach the subtree when it is finished: inline-size
+    // containment is read from `sizes`.)
+    const content: intrinsic.Sizes = if (sizes.intrinsic.contain != .normal) .{} else intrinsic.contentBoxSizes(layout, subtree, subtree_id, index, skip);
     sizes.setValue(.inline_size, @min(@max(content.min, available), content.max));
 }
 

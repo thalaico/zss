@@ -159,6 +159,42 @@ pub const BoxSizing = enum {
     border_box,
 };
 
+/// `container-type` (CSS Conditional 5 §5.1): `normal`, or the axes the element is a
+/// query container for container size queries on. `inline_size` and `size` apply size
+/// containment on those axes and make the box an independent formatting context.
+pub const ContainerType = enum {
+    normal,
+    inline_size,
+    size,
+
+    /// Whether the element answers size queries on the inline (horizontal) axis.
+    pub fn inlineAxis(self: ContainerType) bool {
+        return self != .normal;
+    }
+
+    /// ... and on the block (vertical) axis.
+    pub fn blockAxis(self: ContainerType) bool {
+        return self == .size;
+    }
+
+    /// The size containment this container type gives a box of computed `display`
+    /// (CSS Conditional 5 §5.1). CSS Contain 2 §3.1: size containment has no effect
+    /// on an element without a principal box, on a table (its inner display type),
+    /// on an internal table box or on a non-atomic inline-level box — `normal` then,
+    /// and the element's size features are unknown to a query.
+    pub fn containment(self: ContainerType, display: Display) ContainerType {
+        return switch (display) {
+            .table, .table_row, .table_cell, .table_row_group, .table_header_group, .table_footer_group, .table_column_group, .table_column, .@"inline", .contents, .none => .normal,
+            .block, .inline_block, .table_caption, .flex, .inline_flex, .inline_grid, .grid, .list_item => self,
+        };
+    }
+};
+
+/// The computed value of `container-name` (CSS Conditional 5 §5.2): `none`, or a list
+/// of names held as the id of the list interned in the Environment
+/// (`Environment.internContainerNames`).
+pub const ContainerNames = enum(u32) { none = 0, _ };
+
 pub const Float = enum {
     left,
     right,

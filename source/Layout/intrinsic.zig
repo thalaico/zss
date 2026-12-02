@@ -29,6 +29,8 @@
 //!   widths contribute their content size (CSS Sizing 3 §5.2.1: a cyclic
 //!   percentage behaves as `auto` for intrinsic contributions). `auto` inline
 //!   margins contribute zero.
+//! - A box with inline-size containment (a size query container, CSS Contain 2
+//!   §3.1) has the content sizes of an empty box.
 const std = @import("std");
 const zss = @import("../zss.zig");
 const math = zss.math;
@@ -107,6 +109,9 @@ fn contentSizes(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id, 
 fn contentSizesTo(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id, index: Subtree.Size, end: Subtree.Size) Sizes {
     const box_tree = layout.box_tree.ptr;
     var result: Sizes = .{};
+    // Inline-size containment (CSS Contain 2 §3.1, from `container-type`): the
+    // intrinsic sizes of a box without content.
+    if (subtree.items(.intrinsic)[index].contain != .normal) return result;
     const skips = subtree.items(.skip);
     const types = subtree.items(.type);
     if (layout.box_gen.grid_containers.get(.{ .subtree_id = subtree_id, .block_idx = index })) |info| {

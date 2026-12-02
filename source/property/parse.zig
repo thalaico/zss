@@ -383,6 +383,81 @@ pub fn @"aspect-ratio"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(
     return .{ .content_width = .{ .aspect_ratio = .{ .declared = value } } };
 }
 
+pub fn @"container-type"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"container-type") {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.containerType(ctx) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .box_style = .{ .container_type = .{ .declared = value } } };
+}
+
+/// <'container-name'> = none | <custom-ident>+ (CSS Conditional 5 §5.2), up to the end
+/// of the value or, for the shorthand, a `/` (left unread). The custom identifiers
+/// exclude the CSS-wide keywords, `default`, `none`, `and`, `or` and `not`.
+fn containerNameList(ctx: *Context, env: *Environment) !?values.types.ContainerNames {
+    var joined: std.ArrayListUnmanaged(u8) = .empty;
+    defer joined.deinit(env.allocator);
+    var count: usize = 0;
+    var none = false;
+    while (ctx.next()) |item| {
+        if (item.tag != .token_ident) {
+            ctx.resetPoint(item.index);
+            break;
+        }
+        const location = item.index.location(ctx.ast);
+        const Reserved = enum { none, reserved };
+        if (ctx.source_code.mapIdentifierValue(location, Reserved, &.{
+            .{ "none", .none },
+            .{ "initial", .reserved },
+            .{ "inherit", .reserved },
+            .{ "unset", .reserved },
+            .{ "revert", .reserved },
+            .{ "revert-layer", .reserved },
+            .{ "default", .reserved },
+            .{ "and", .reserved },
+            .{ "or", .reserved },
+            .{ "not", .reserved },
+        })) |reserved| switch (reserved) {
+            .none => {
+                if (count != 0 or none) return null;
+                none = true;
+                continue;
+            },
+            .reserved => return null,
+        };
+        if (none) return null;
+        const name = try ctx.source_code.copyIdentifier(location, .{ .allocator = env.allocator });
+        defer env.allocator.free(name);
+        if (count != 0) try joined.append(env.allocator, 0);
+        try joined.appendSlice(env.allocator, name);
+        count += 1;
+    }
+    if (none) return .none;
+    if (count == 0) return null;
+    return try env.internContainerNames(joined.items);
+}
+
+pub fn @"container-name"(ctx: *Context, declaration_index: Ast.Index, env: *Environment) !?ReturnType(.@"container-name") {
+    ctx.initDecl(declaration_index);
+    const value = (try containerNameList(ctx, env)) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .box_style = .{ .container_name = .{ .declared = value } } };
+}
+
+/// `container` (CSS Conditional 5 §5.3): <'container-name'> [ / <'container-type'> ]?;
+/// an omitted type is the initial one.
+pub fn container(ctx: *Context, declaration_index: Ast.Index, env: *Environment) !?ReturnType(.container) {
+    ctx.initDecl(declaration_index);
+    const names = (try containerNameList(ctx, env)) orelse return null;
+    var container_type: values.types.ContainerType = .normal;
+    if (ctx.next()) |sep| {
+        const is_slash = sep.tag == .token_delim and ctx.source_code.text[@intFromEnum(sep.index.location(ctx.ast))] == '/';
+        if (!is_slash) return null;
+        container_type = values.parse.containerType(ctx) orelse return null;
+    }
+    if (!ctx.empty()) return null;
+    return .{ .box_style = .{ .container_name = .{ .declared = names }, .container_type = .{ .declared = container_type } } };
+}
+
 pub fn @"min-width"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"min-width") {
     ctx.initDecl(declaration_index);
     const value = values.parse.nonNegativeLengthPercentageAuto(ctx, types.MinSize) orelse return null;

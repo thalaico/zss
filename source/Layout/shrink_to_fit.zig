@@ -165,7 +165,10 @@ pub const Context = struct {
 
         tree.items(.skip)[this.object_index] = this.object_skip;
         const data = &tree.items(.data)[this.object_index].flow_stf;
-        const width = flow.solveUsedWidth(this.auto_width, data.used.min_inline_size, data.used.max_inline_size);
+        // Inline-size containment (CSS Contain 2 §3.1): the fit-content width of a
+        // box without content.
+        const content_width = if (data.used.intrinsic.contain != .normal) 0 else this.auto_width;
+        const width = flow.solveUsedWidth(content_width, data.used.min_inline_size, data.used.max_inline_size);
         data.width_clamped = width;
 
         const depth = &ctx.main_object.top.?.depth;

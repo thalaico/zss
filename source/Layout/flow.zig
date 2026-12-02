@@ -147,6 +147,11 @@ pub fn blockElement(box_gen: *BoxGen, node: NodeId, inner_block: BoxStyle.InnerB
                 if (box_style_specified.overflow.scrollContainer()) {
                     info.is_bfc = true;
                 }
+                // CSS Conditional 5 §5.1: a size query container establishes an
+                // independent formatting context.
+                if (sizes.intrinsic.contain != .normal) {
+                    info.is_bfc = true;
+                }
             }
         },
     }
@@ -477,6 +482,7 @@ pub fn solveAllSizes(
     var sizes: BlockUsedSizes = undefined;
     sizes.was_auto_inline_size = false;
     sizes.intrinsic = intrinsicFlags(computer.env, specified_sizes);
+    sizes.intrinsic.contain = containment(computer);
     sizes.percent_width = percentWidth(computer.env, specified_sizes);
     sizes.specified_margins = specifiedMargins(computer.env, specified_sizes);
     const env = computer.env;
@@ -1141,7 +1147,19 @@ pub fn solveUsedWidth(width: Unit, min_width: Unit, max_width: Unit) Unit {
 
 /// `width`: the used content width (a ratio-dependent height follows it, CSS
 /// Sizing 4 §4.2).
-pub fn solveUsedHeight(sizes: BlockUsedSizes, width: Unit, auto_height: Unit) Unit {
+/// The size containment `container-type` gives the box of the current node (CSS
+/// Conditional 5 §5.1), by its computed `display` (`ContainerType.containment`).
+pub fn containment(computer: *const StyleComputer) zss.values.types.ContainerType {
+    const specified = computer.getSpecifiedValue(.box_gen, .box_style);
+    if (specified.container_type == .normal) return .normal;
+    const display = if (computer.getComputedValue(.box_gen, .box_style)) |computed| computed.display else specified.display;
+    return specified.container_type.containment(display);
+}
+
+pub fn solveUsedHeight(sizes: BlockUsedSizes, width: Unit, content_height: Unit) Unit {
+    // Size containment on the block axis (CSS Contain 2 §3.1): the height of a box
+    // without content.
+    const auto_height = if (sizes.intrinsic.contain == .size) 0 else content_height;
     if (sizes.intrinsic.ratio.value != 0) return sizes.intrinsic.ratio.usedBlockSize(
         width,
         sizes.border_inline_start +| sizes.border_inline_end +| sizes.padding_inline_start +| sizes.padding_inline_end,

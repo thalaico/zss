@@ -141,6 +141,8 @@ pub fn boxStyle(specified: SpecifiedValues(.box_style), comptime is_root: zss.La
         .flex_wrap = specified.flex_wrap,
         .grid_area = specified.grid_area,
         .vertical_align = specified.vertical_align,
+        .container_type = specified.container_type,
+        .container_name = specified.container_name,
     };
 
     if (specified.display == .none) {

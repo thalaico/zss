@@ -345,6 +345,11 @@ pub const IntrinsicFlags = struct {
         /// A column flex layout changed this auto-height item's height: its
         /// content is laid out again for the natural height before the next.
         flexed_block: bool = false,
+        /// Size containment from `container-type` (CSS Conditional 5 §5.1, CSS
+        /// Contain 2 §3.1): the box's intrinsic size on the contained axes is that
+        /// of a box without content — `inline_size`: its min- / max-content inline
+        /// sizes; `size`: its `auto` block size too.
+        contain: values.types.ContainerType = .normal,
     };
 
     pub const Block = struct {

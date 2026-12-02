@@ -60,6 +60,11 @@ pub const Source = struct {
     /// This list must be sorted such that selectors with higher cascade order appear earlier.
     selectors_normal: std.MultiArrayList(SelectorBlock) = .empty,
     selector_data: std.ArrayList(selectors.Data) = .empty,
+    /// The conditions of the source's `@container` rules (CSS Conditional 5 §5); a
+    /// `SelectorBlock.condition` is an index + 1. Their names and queries are in
+    /// `container_arena`.
+    container_conditions: std.ArrayListUnmanaged(zss.containers.Condition) = .empty,
+    container_arena: std.heap.ArenaAllocator.State = .{},
     /// The tree scope this source's selectors apply in (CSS Scoping 1): 0 is
     /// the document tree, another value a shadow tree's id (see
     /// `Environment.nodeScope`). `any_scope` (UA sheets, and every document
@@ -71,6 +76,10 @@ pub const Source = struct {
     pub const SelectorBlock = struct {
         selector: selectors.Data.ListIndex,
         block: Block,
+        /// The `@container` condition the rule stands under (0: none): the block
+        /// applies to an element the selector matches only if it holds for the
+        /// element (`zss.containers.holds`).
+        condition: zss.containers.Condition.Id = 0,
     };
 
     /// The user-action pseudo-classes any selector of this source observes
@@ -99,6 +108,10 @@ pub const Source = struct {
         source.selectors_important.deinit(allocator);
         source.selectors_normal.deinit(allocator);
         source.selector_data.deinit(allocator);
+        source.container_conditions.deinit(allocator);
+        var arena = source.container_arena.promote(allocator);
+        arena.deinit();
+        source.container_arena = .{};
     }
 };
 
@@ -514,6 +527,14 @@ const SelectorEntry = struct {
     importance: Importance,
     ancestor_hashes: ?AncestorHashes,
     alt_ancestor_hashes: ?[]const AncestorHashes = null,
+    /// The rule's `@container` condition (0: none), see `Source.SelectorBlock`.
+    condition: zss.containers.Condition.Id = 0,
+
+    /// Whether the entry's `@container` condition holds for `node`.
+    fn conditionHolds(entry: *const SelectorEntry, env: *const Environment, source: *const Source, node: Environment.NodeId, allocator: Allocator) bool {
+        if (entry.condition == 0) return true;
+        return zss.containers.holds(env, source.container_conditions.items, entry.condition, node, entry.pseudo == .before or entry.pseudo == .after, allocator);
+    }
 };
 
 const BLOOM_SIZE = 256;
@@ -1546,6 +1567,9 @@ const RuleIndex = struct {
     /// The attribute names some selector tests: the only attributes that
     /// can tell two siblings' verdicts apart (the L1 sharing key).
     tested_attributes: std.AutoHashMapUnmanaged(Environment.AttributeName, void) = .empty,
+    /// Whether some rule stands under an `@container` condition: an element's own
+    /// query container facts then tell its pseudo-elements' verdicts apart (L1 key).
+    container_conditions: bool = false,
 
     /// Build the index in `allocator` (an arena: nothing is freed).
     fn build(source: *const Source, importances: []const Importance, allocator: Allocator) !RuleIndex {
@@ -1558,8 +1582,9 @@ const RuleIndex = struct {
             };
             const sel_items = selector_list.items(.selector);
             const blk_items = selector_list.items(.block);
+            const cond_items = selector_list.items(.condition);
 
-            for (sel_items, blk_items, 0..) |selector, block, i| {
+            for (sel_items, blk_items, cond_items, 0..) |selector, block, condition, i| {
                 if (!canMatchStatic(data, selector)) continue;
                 const pe = selectors.extractPseudoElement(data, selector);
                 // ::slotted() rules apply to other elements than the one the
@@ -1581,7 +1606,9 @@ const RuleIndex = struct {
                     .importance = importance,
                     .ancestor_hashes = ah,
                     .alt_ancestor_hashes = if (ah == null) try extractAltAncestorHashes(data, selector, allocator) else null,
+                    .condition = condition,
                 };
+                if (condition != 0) index.container_conditions = true;
                 if (!entry.fast_match and rightmostCompoundIsPositional(data, selector)) index.positional_selectors = true;
                 if (rightmostCompoundHasElementState(data, selector)) index.state_selectors = true;
                 if (rightmostCompoundHasConstraintState(data, selector)) index.constraint_selectors = true;
@@ -1979,8 +2006,9 @@ pub fn restyle(indexes: *const RestyleIndexes, env: *Environment, nodes: []const
                 const in_scope = source.scope == Source.any_scope or env.nodeScope(node) == source.scope;
                 if (in_scope) {
                     try index.candidates(env, node, &candidates, allocator);
-                    for (candidates.items) |entry| {
+                    for (candidates.items) |*entry| {
                         if (!zss.selectors.matchElementInScope(data, entry.selector, env, node, allocator, source.scope)) continue;
+                        if (!entry.conditionHolds(env, source, node, allocator)) continue;
                         switch (entry.pseudo) {
                             .none => try ctx.appendDeclBlock(node, entry.block, entry.importance),
                             .before => try ctx.appendPseudoDeclBlock(node, .before, entry.block, entry.importance),
@@ -1996,20 +2024,22 @@ pub fn restyle(indexes: *const RestyleIndexes, env: *Environment, nodes: []const
                     };
                     // :host rules (§3.1), on the shadow host.
                     if (scope_host) |host| if (std.meta.eql(host, node)) {
-                        for (list.items(.selector), list.items(.block)) |sel, block| {
+                        for (list.items(.selector), list.items(.block), list.items(.condition)) |sel, block, condition| {
                             if (!rightmostCompoundHasHost(data, sel)) continue;
                             if (selectors.extractPseudoElement(data, sel) != null) continue;
                             if (!zss.selectors.matchElementInScope(data, sel, env, host, allocator, source.scope)) continue;
+                            if (condition != 0 and !zss.containers.holds(env, source.container_conditions.items, condition, host, false, allocator)) continue;
                             try ctx.appendDeclBlock(host, block, importance);
                         }
                     };
                     // ::slotted() rules (§3.2), on an element assigned to a slot of this tree.
                     for (assignments.items) |a| {
                         if (!std.meta.eql(a.node, node)) continue;
-                        for (list.items(.selector), list.items(.block)) |sel, block| {
+                        for (list.items(.selector), list.items(.block), list.items(.condition)) |sel, block, condition| {
                             if (selectors.extractPseudoElement(data, sel) != .slotted) continue;
                             if (!zss.selectors.matchElementInScope(data, sel, env, a.slot, allocator, source.scope)) continue;
                             if (!zss.selectors.matchSlottedArgument(data, sel, env, a.node, allocator)) continue;
+                            if (condition != 0 and !zss.containers.holds(env, source.container_conditions.items, condition, a.node, false, allocator)) continue;
                             try ctx.appendDeclBlock(a.node, block, importance);
                         }
                     }
@@ -2069,6 +2099,23 @@ pub fn restyle(indexes: *const RestyleIndexes, env: *Environment, nodes: []const
                 previous = null;
             }
         }
+    }
+}
+
+/// Whether some rule of the author sources of `list` stands under an `@container`
+/// condition: the document's styles then depend on its layout (`zss.containers`).
+pub fn listHasContainerConditions(list: *const List) bool {
+    for (list.author) |node| if (nodeHasContainerConditions(node)) return true;
+    return false;
+}
+
+fn nodeHasContainerConditions(node: *const Node) bool {
+    switch (node.*) {
+        .leaf => |source| return source.container_conditions.items.len != 0,
+        .inner => |children| {
+            for (children) |child| if (nodeHasContainerConditions(child)) return true;
+            return false;
+        },
     }
 }
 
@@ -2330,6 +2377,9 @@ fn applySourceImpl(ctx: *RunContext, source: *const Source, env: *const Environm
         }
         if (positional_selectors) full_key ^= positionalSignature(env, node);
         if (state_selectors) full_key ^= elementStateSignature(env, node, constraint_selectors);
+        // Siblings have one set of ancestors, so one query container — but for
+        // their pseudo-elements, whose container may be the element itself.
+        if (rule_index.container_conditions) full_key ^= zss.containers.ownSignature(env, node) *% 0x9e3779b97f4a7c15;
 
         if (!has_id) {
             // L1: same-parent full sharing (siblings skip all matching)
@@ -2351,7 +2401,7 @@ fn applySourceImpl(ctx: *RunContext, source: *const Source, env: *const Environm
             if (cross_cache.get(cross_key)) |cached| {
                 hit_merged.clearRetainingCapacity();
                 try hit_merged.appendSlice(allocator, cached.fast_entries);
-                for (cached.dependent_candidates) |entry| {
+                for (cached.dependent_candidates) |*entry| {
                     dep_match_count += 1;
                     const matched = blk: {
                         if (entry.ancestor_hashes) |ah| {
@@ -2375,9 +2425,10 @@ fn applySourceImpl(ctx: *RunContext, source: *const Source, env: *const Environm
                             dep_no_bloom += 1;
                         }
                         dep_match_elem += 1;
-                        break :blk zss.selectors.matchElementInScope(data, entry.selector, env, node, allocator, source.scope);
+                        break :blk zss.selectors.matchElementInScope(data, entry.selector, env, node, allocator, source.scope) and
+                            entry.conditionHolds(env, source, node, allocator);
                     };
-                    if (matched) try hit_merged.append(allocator, entry);
+                    if (matched) try hit_merged.append(allocator, entry.*);
                 }
                 // Same first-wins order as the full-miss path.
                 std.mem.sortUnstable(SelectorEntry, hit_merged.items, {}, entryLessThan);
@@ -2427,7 +2478,7 @@ fn applySourceImpl(ctx: *RunContext, source: *const Source, env: *const Environm
         dependent_collect.clearRetainingCapacity();
 
         for (merged.items) |entry| {
-            const matched = entry.fast_match or blk: {
+            const matched = (entry.fast_match or blk: {
                 if (entry.ancestor_hashes) |ah| {
                     if (!ah.mightMatchBloom(&bloom)) break :blk false;
                 } else if (entry.alt_ancestor_hashes) |alts| {
@@ -2441,14 +2492,16 @@ fn applySourceImpl(ctx: *RunContext, source: *const Source, env: *const Environm
                     if (!any_alt_match) break :blk false;
                 }
                 break :blk zss.selectors.matchElementInScope(data, entry.selector, env, node, allocator, source.scope);
-            };
+            }) and entry.conditionHolds(env, source, node, allocator);
             // Classify for cross_cache:
             // - fast_match / element_only matched → shared blocks (no re-eval on L2 hit)
             // - ancestor-dependent → dependent_candidates (re-eval per L2 hit)
             // An element-only selector is shareable across the L2 key (tag +
             // classes) only if nothing in it can tell two such elements apart
             // — attributes and the structural/state pseudo-classes can.
-            if (entry.fast_match or (isElementOnly(data, entry.selector) and rightmostCompoundIsSelfInvariant(data, entry.selector))) {
+            // A rule under `@container` depends on the element's ancestors (its query
+            // container) whatever its selector.
+            if (entry.condition == 0 and (entry.fast_match or (isElementOnly(data, entry.selector) and rightmostCompoundIsSelfInvariant(data, entry.selector)))) {
                 if (matched) try fast_entries_collect.append(allocator, entry);
             } else {
                 try dependent_collect.append(allocator, entry);
@@ -2503,10 +2556,11 @@ fn applySourceImpl(ctx: *RunContext, source: *const Source, env: *const Environm
                     .important => source.selectors_important,
                     .normal => source.selectors_normal,
                 };
-                for (list.items(.selector), list.items(.block)) |sel, block| {
+                for (list.items(.selector), list.items(.block), list.items(.condition)) |sel, block, condition| {
                     if (!rightmostCompoundHasHost(data, sel)) continue;
                     if (selectors.extractPseudoElement(data, sel) != null) continue;
                     if (!zss.selectors.matchElementInScope(data, sel, env, host, allocator, source.scope)) continue;
+                    if (condition != 0 and !zss.containers.holds(env, source.container_conditions.items, condition, host, false, allocator)) continue;
                     try ctx.appendDeclBlock(host, block, importance);
                 }
             }
@@ -2524,7 +2578,7 @@ fn applySourceImpl(ctx: *RunContext, source: *const Source, env: *const Environm
                     .important => source.selectors_important,
                     .normal => source.selectors_normal,
                 };
-                for (list.items(.selector), list.items(.block)) |sel, block| {
+                for (list.items(.selector), list.items(.block), list.items(.condition)) |sel, block, condition| {
                     if (selectors.extractPseudoElement(data, sel) != .slotted) continue;
                     var last_slot: ?Environment.NodeId = null;
                     var slot_matches = false;
@@ -2535,6 +2589,7 @@ fn applySourceImpl(ctx: *RunContext, source: *const Source, env: *const Environm
                         }
                         if (!slot_matches) continue;
                         if (!zss.selectors.matchSlottedArgument(data, sel, env, a.node, allocator)) continue;
+                        if (condition != 0 and !zss.containers.holds(env, source.container_conditions.items, condition, a.node, false, allocator)) continue;
                         try ctx.appendDeclBlock(a.node, block, importance);
                     }
                 }

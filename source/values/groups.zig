@@ -328,6 +328,8 @@ pub const BoxStyle = struct {
     /// Not inherited (CSS 2.1 §10.8.1) — it lived in the inherited font
     /// group until s106, so a cell's `middle` leaked into its content.
     vertical_align: types.VerticalAlign,
+    container_type: types.ContainerType,
+    container_name: types.ContainerNames,
 
     pub const initial_values = BoxStyle{
         .display = .@"inline",
@@ -349,6 +351,8 @@ pub const BoxStyle = struct {
         .flex_wrap = .nowrap,
         .grid_area = 0,
         .vertical_align = .baseline,
+        .container_type = .normal,
+        .container_name = .none,
     };
 };
 

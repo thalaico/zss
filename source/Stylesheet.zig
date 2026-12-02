@@ -399,6 +399,9 @@ const RuleProcessor = struct {
     layers: ?*Layers = null,
     /// The layer of the rules being processed (0: none).
     layer: Layers.Id = 0,
+    /// The `@container` condition the rules being processed stand under (0: none),
+    /// an id of `cascade_source.container_conditions`.
+    container: zss.containers.Condition.Id = 0,
     /// The style rules the rules being processed are nested in (CSS Nesting 1),
     /// outermost first.
     parents: std.ArrayListUnmanaged(ParentRule) = .empty,
@@ -526,6 +529,7 @@ const RuleProcessor = struct {
                     // Temporarily store the selector number; after sorting, this is replaced with the selector index.
                     .selector = selector_number,
                     .block = decl_block,
+                    .condition = ctx.container,
                 });
             }
 
@@ -660,6 +664,7 @@ const RuleProcessor = struct {
                 try ctx.handleSupportsRule(at_rule_index);
             },
             .layer => try ctx.handleLayerRule(at_rule_index),
+            .container => try ctx.handleContainerRule(at_rule_index),
             .@"font-face" => {
                 if (ctx.keyframes != null) return;
                 if (ctx.font_faces) |collector| try ctx.collectFontFace(collector, at_rule_index);
@@ -889,6 +894,49 @@ const RuleProcessor = struct {
             if (!queries.matches(ctx.allocator, device)) return;
         }
         try ctx.processBlock(nested_rule_list);
+    }
+
+    /// `@container <container-condition> { … }` (CSS Conditional 5 §5): the style
+    /// rules inside apply to an element only if the condition is true for the
+    /// element's query container, which the cascade finds per element
+    /// (`zss.containers.holds`) — the rules are kept, each with the condition. A
+    /// prelude that is not `[ <container-name> ]? <container-query>` makes the rule
+    /// invalid. The rules that define names for the whole style sheet (`@keyframes`,
+    /// `@font-face`, `@layer`) are not constrained by the condition (§5).
+    fn handleContainerRule(ctx: *RuleProcessor, at_rule_index: Ast.Index) !void {
+        var prelude, const rule_list = ctx.atRuleParts(at_rule_index);
+        const block = rule_list orelse return error.InvalidAtRule;
+        // A pass that collects `@font-face` / `@keyframes` rules, or evaluates a condition.
+        if (ctx.font_faces != null) return ctx.processBlock(block);
+
+        const source = &ctx.stylesheet.cascade_source;
+        var arena = source.container_arena.promote(ctx.allocator);
+        defer source.container_arena = arena.state;
+
+        // <container-name> = <custom-ident>, but `none`, `and`, `or` and `not`.
+        var name: ?[]const u8 = null;
+        var look = prelude;
+        if (look.nextSkipSpaces(ctx.ast)) |first| {
+            if (first.tag(ctx.ast) == .token_ident and !ctx.source_code.identifierEqlIgnoreCase(first.location(ctx.ast), "not")) {
+                inline for (.{ "none", "and", "or", "initial", "inherit", "unset", "revert", "revert-layer", "default" }) |keyword| {
+                    if (ctx.source_code.identifierEqlIgnoreCase(first.location(ctx.ast), keyword)) return error.InvalidAtRule;
+                }
+                name = try ctx.source_code.copyIdentifier(first.location(ctx.ast), .{ .allocator = arena.allocator() });
+                prelude = look;
+            }
+        }
+        const query = (try zss.media.parseContainerQuery(arena.allocator(), ctx.ast, ctx.source_code, prelude)) orelse return error.InvalidAtRule;
+
+        try source.container_conditions.append(ctx.allocator, .{
+            .parent = ctx.container,
+            .name = name,
+            .query = query,
+            .axes = zss.media.containerAxes(query),
+        });
+        const saved = ctx.container;
+        defer ctx.container = saved;
+        ctx.container = @intCast(source.container_conditions.items.len);
+        try ctx.processBlock(block);
     }
 
     /// @supports (CSS Conditional 3 §6): process the contained rules if the

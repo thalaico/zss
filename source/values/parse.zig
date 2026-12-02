@@ -1095,6 +1095,15 @@ pub fn aspectRatio(ctx: *Context) ?types.AspectRatio {
     return .{ .auto = auto, .ratio = ratio };
 }
 
+/// `container-type` (CSS Conditional 5 §5.1): normal | size | inline-size.
+pub fn containerType(ctx: *Context) ?types.ContainerType {
+    return keyword(ctx, types.ContainerType, &.{
+        .{ "normal", .normal },
+        .{ "size", .size },
+        .{ "inline-size", .inline_size },
+    });
+}
+
 pub fn boxSizing(ctx: *Context) ?types.BoxSizing {
     return keyword(ctx, types.BoxSizing, &.{
         .{ "content-box", .content_box },

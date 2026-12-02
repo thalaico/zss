@@ -110,6 +110,12 @@ font_family_lists: std.ArrayListUnmanaged([]const u8) = .empty,
 /// The serializations of the `animation-*` values in use; an `AnimationValue` is an index + 1.
 animation_values: std.ArrayListUnmanaged([]const u8) = .empty,
 animation_value_ids: std.StringHashMapUnmanaged(u32) = .empty,
+/// The distinct `container-name` lists in use, each as its names joined with a NUL
+/// (an identifier holds none); a `ContainerNames` is an index + 1.
+container_name_lists: std.ArrayListUnmanaged([]const u8) = .empty,
+container_name_list_ids: std.StringHashMapUnmanaged(u32) = .empty,
+/// The document's query containers as of its last layout (`zss.containers`).
+containers: zss.containers.Map = .{},
 font_family_list_ids: std.StringHashMapUnmanaged(u32) = .empty,
 /// The math-function values (calc(), min(), ...) that did not fold to a
 /// plain length or percentage at parse time.
@@ -280,6 +286,10 @@ pub fn deinit(env: *Environment) void {
     for (env.animation_values.items) |text| env.allocator.free(text);
     env.animation_values.deinit(env.allocator);
     env.animation_value_ids.deinit(env.allocator);
+    for (env.container_name_lists.items) |text| env.allocator.free(text);
+    env.container_name_lists.deinit(env.allocator);
+    env.container_name_list_ids.deinit(env.allocator);
+    env.containers.deinit(env.allocator);
     env.font_family_list_ids.deinit(env.allocator);
     env.calc.deinit(env.allocator);
     {
@@ -350,6 +360,33 @@ pub fn internAnimationValue(env: *Environment, text: []const u8) !zss.values.typ
         gop.value_ptr.* = @intCast(env.animation_values.items.len);
     }
     return @enumFromInt(gop.value_ptr.*);
+}
+
+/// Intern a `container-name` list: its names joined with a NUL.
+pub fn internContainerNames(env: *Environment, joined: []const u8) !zss.values.types.ContainerNames {
+    const gop = try env.container_name_list_ids.getOrPut(env.allocator, joined);
+    if (!gop.found_existing) {
+        errdefer _ = env.container_name_list_ids.remove(joined);
+        const owned = try env.allocator.dupe(u8, joined);
+        errdefer env.allocator.free(owned);
+        try env.container_name_lists.append(env.allocator, owned);
+        gop.key_ptr.* = owned;
+        gop.value_ptr.* = @intCast(env.container_name_lists.items.len);
+    }
+    return @enumFromInt(gop.value_ptr.*);
+}
+
+/// The names of a `container-name` value, joined with a NUL; empty for `none`.
+pub fn containerNames(env: *const Environment, names: zss.values.types.ContainerNames) []const u8 {
+    if (names == .none) return "";
+    return env.container_name_lists.items[@intFromEnum(names) - 1];
+}
+
+/// Whether the `container-name` value `names` holds `name`.
+pub fn containerNamesInclude(env: *const Environment, names: zss.values.types.ContainerNames, name: []const u8) bool {
+    var it = std.mem.splitScalar(u8, env.containerNames(names), 0);
+    while (it.next()) |one| if (one.len != 0 and std.mem.eql(u8, one, name)) return true;
+    return false;
 }
 
 /// The serialization of an `animation-*` value, or null for the initial value.

@@ -1476,6 +1476,7 @@ fn inlineBlockSolveSizes(
     var used: BlockUsedSizes = undefined;
     used.was_auto_inline_size = false;
     used.intrinsic = flow.intrinsicFlags(env, specified);
+    used.intrinsic.contain = flow.containment(computer);
     used.percent_width = flow.percentWidth(env, specified);
     used.specified_margins = flow.specifiedMargins(env, specified);
 
