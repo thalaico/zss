@@ -225,13 +225,111 @@ const Hinted = struct {
     hinting: Hinting,
     /// `head.flags` bit 3 of a TrueType font: its ppem is forced to an integer.
     integer_ppem: bool,
+    /// The advances FreeType was already asked for (`hintedAdvance`).
+    table: *AdvanceTable,
+    /// `table` is this font's alone (its file has no identity, or the process
+    /// has its fill of shared tables).
+    owns_table: bool,
 
     fn destroy(data: ?*anyopaque) callconv(.c) void {
         const hinted: *Hinted = @ptrCast(@alignCast(data orelse return));
         _ = FT_Done_Size(hinted.size);
+        if (hinted.owns_table) hinted.table.destroy();
         std.heap.c_allocator.destroy(hinted);
     }
 };
+
+/// The hinted advances of one font file at one hint style, by glyph, size and
+/// variation. To tell an advance FreeType loads and hints the glyph's outline, for a
+/// variable font after blending its masters: without a table every glyph of every
+/// shaped text paid that (nextjs.org: 14 % of the CPU of a load, half of its layout
+/// time). A table belongs to the font's content, not to a face: every layout of a
+/// document opens its web fonts anew, and the documents of a site share them
+/// (`sharedAdvanceTable`).
+const AdvanceTable = struct {
+    mutex: std.Thread.Mutex = .{},
+    advances: std.AutoHashMapUnmanaged(Key, hb.hb_position_t) = .empty,
+    /// The variation coordinates asked with; a `Key` names one by index.
+    variations: std.ArrayListUnmanaged(Variation) = .empty,
+
+    const Key = struct { glyph: hb.hb_codepoint_t, size_26_6: i32, variation: u32 };
+    /// Normalized coordinates (HarfBuzz's 2.14), as many as FreeType is given.
+    const Variation = struct {
+        len: u8 = 0,
+        coords: [16]c_int = @splat(0),
+
+        fn eql(a: *const Variation, b: *const Variation) bool {
+            return a.len == b.len and std.mem.eql(c_int, a.coords[0..a.len], b.coords[0..b.len]);
+        }
+    };
+    /// Past this many advances a table starts again (a page that shapes a font at
+    /// ever new sizes or weights: an animation of either).
+    const max_advances = 1 << 14;
+
+    fn create() ?*AdvanceTable {
+        const table = std.heap.c_allocator.create(AdvanceTable) catch return null;
+        table.* = .{};
+        return table;
+    }
+
+    fn destroy(table: *AdvanceTable) void {
+        table.advances.deinit(std.heap.c_allocator);
+        table.variations.deinit(std.heap.c_allocator);
+        std.heap.c_allocator.destroy(table);
+    }
+
+    /// The key of `glyph` at a size and variation, the variation entered if new
+    /// (null: out of memory). Locked.
+    fn key(table: *AdvanceTable, glyph: hb.hb_codepoint_t, size_26_6: i32, variation: *const Variation) ?Key {
+        // The last ones first: a run is shaped with one.
+        var i = table.variations.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (table.variations.items[i].eql(variation)) return .{ .glyph = glyph, .size_26_6 = size_26_6, .variation = @intCast(i) };
+        }
+        // (An index names its variation for good: the list only grows; 2^14
+        // advances cannot name more.)
+        table.variations.append(std.heap.c_allocator, variation.*) catch return null;
+        return .{ .glyph = glyph, .size_26_6 = size_26_6, .variation = @intCast(table.variations.items.len - 1) };
+    }
+};
+
+/// What a font file is to the shared advance tables: its bytes by two hashes and
+/// their length, the face in it, and the hint style the advances were asked with.
+const FontIdentity = struct { hash: [2]u64, len: usize, face_index: c_long, hinting: Hinting };
+
+var shared_tables_mutex: std.Thread.Mutex = .{};
+var shared_tables: std.AutoHashMapUnmanaged(FontIdentity, *AdvanceTable) = .empty;
+/// Tables the process keeps (never freed: a font of a site is opened again by its
+/// next document). 128 × `max_advances` advances at most; a font past that gets a
+/// table of its own.
+const max_shared_tables = 128;
+
+/// The process's advance table for the font `face` was opened from, if the face
+/// reads its file from memory (every web font does) and there is room for one.
+fn sharedAdvanceTable(face: hb.FT_Face, hinting: Hinting) ?*AdvanceTable {
+    const stream = face.*.stream orelse return null;
+    const base = stream.*.base orelse return null;
+    const len: usize = @intCast(stream.*.size);
+    if (len == 0) return null;
+    const bytes = base[0..len];
+    const identity: FontIdentity = .{
+        .hash = .{ std.hash.Wyhash.hash(0, bytes), std.hash.Wyhash.hash(0x9e3779b97f4a7c15, bytes) },
+        .len = len,
+        .face_index = face.*.face_index,
+        .hinting = hinting,
+    };
+    shared_tables_mutex.lock();
+    defer shared_tables_mutex.unlock();
+    if (shared_tables.get(identity)) |table| return table;
+    if (shared_tables.count() >= max_shared_tables) return null;
+    const table = AdvanceTable.create() orelse return null;
+    shared_tables.put(std.heap.c_allocator, identity, table) catch {
+        table.destroy();
+        return null;
+    };
+    return table;
+}
 
 var whole_px_key: hb.hb_user_data_key_t = undefined;
 var hinted_funcs: ?*hb.hb_font_funcs_t = null;
@@ -277,7 +375,7 @@ fn integerPpem(face: hb.FT_Face) bool {
 
 /// FreeType's hinted advance of a glyph (whole pixels), in HarfBuzz positions: the
 /// glyph is loaded at `hintedSize` of the font's size, with the font's variation
-/// coordinates.
+/// coordinates. Asked once per glyph, size and variation (`AdvanceTable`).
 fn hintedAdvance(font: ?*hb.hb_font_t, font_data: ?*anyopaque, glyph: hb.hb_codepoint_t, _: ?*anyopaque) callconv(.c) hb.hb_position_t {
     const hinted: *Hinted = @ptrCast(@alignCast(font_data orelse return 0));
     const hb_font = font orelse return 0;
@@ -287,6 +385,23 @@ fn hintedAdvance(font: ?*hb.hb_font_t, font_data: ?*anyopaque, glyph: hb.hb_code
     const size_px = hintedSize(hb_font, @as(f32, @floatFromInt(x_scale)) / @as(f32, hb_units_per_px));
     const size_26_6: i32 = @intFromFloat(std.math.clamp(size_px * 64.0, 0, 1 << 24));
 
+    const variable = ft.*.face_flags & hb.FT_FACE_FLAG_MULTIPLE_MASTERS != 0;
+    var variation: AdvanceTable.Variation = .{};
+    if (variable) {
+        var len: c_uint = 0;
+        const coords = hb.hb_font_get_var_coords_normalized(hb_font, &len);
+        variation.len = @intCast(@min(len, variation.coords.len));
+        for (0..variation.len) |i| variation.coords[i] = coords[i];
+    }
+    const table = hinted.table;
+    const key: ?AdvanceTable.Key = blk: {
+        table.mutex.lock();
+        defer table.mutex.unlock();
+        const k = table.key(glyph, size_26_6, &variation) orelse break :blk null;
+        if (table.advances.get(k)) |advance| return advance;
+        break :blk k;
+    };
+
     const exact_size = ft.*.size;
     if (FT_Activate_Size(hinted.size) != 0) return 0;
     defer _ = FT_Activate_Size(exact_size);
@@ -294,19 +409,24 @@ fn hintedAdvance(font: ?*hb.hb_font_t, font_data: ?*anyopaque, glyph: hb.hb_code
         if (hb.FT_Set_Char_Size(ft, 0, size_26_6, 72, 72) != 0) return 0;
         hinted.px = size_26_6;
     }
-    if (ft.*.face_flags & hb.FT_FACE_FLAG_MULTIPLE_MASTERS != 0) {
-        var len: c_uint = 0;
-        const coords = hb.hb_font_get_var_coords_normalized(hb_font, &len);
+    if (variable) {
         var fixed: [16]hb.FT_Fixed = undefined;
-        const n: usize = @min(len, fixed.len);
+        const n: usize = variation.len;
         // HarfBuzz normalized coordinates are 2.14, FreeType's blend coordinates 16.16.
-        for (0..n) |i| fixed[i] = @as(hb.FT_Fixed, coords[i]) << 2;
+        for (0..n) |i| fixed[i] = @as(hb.FT_Fixed, variation.coords[i]) << 2;
         _ = FT_Set_Var_Blend_Coordinates(ft, @intCast(n), if (n == 0) null else &fixed);
     }
     if (hb.FT_Load_Glyph(ft, glyph, hinted.hinting.loadFlags()) != 0) return 0;
     // 26.6, rounded to whole pixels (FreeType rounds a hinted advance itself).
     const px: i64 = (@as(i64, ft.*.glyph.*.advance.x) + 32) >> 6;
-    return @intCast(std.math.clamp(px * hb_units_per_px, std.math.minInt(i32), std.math.maxInt(i32)));
+    const advance: hb.hb_position_t = @intCast(std.math.clamp(px * hb_units_per_px, std.math.minInt(i32), std.math.maxInt(i32)));
+    if (key) |k| {
+        table.mutex.lock();
+        defer table.mutex.unlock();
+        if (table.advances.count() >= AdvanceTable.max_advances) table.advances.clearRetainingCapacity();
+        table.advances.put(std.heap.c_allocator, k, advance) catch {};
+    }
+    return advance;
 }
 
 /// A HarfBuzz font for a web font face as Blink draws one on Linux: its web font
@@ -337,7 +457,14 @@ pub fn createHintedHbFont(face: FT_Face, hinting: Hinting) ?*hb.hb_font_t {
         hb.hb_font_destroy(font);
         return null;
     }
-    hinted.* = .{ .face = face, .size = size, .hinting = hinting, .integer_ppem = integerPpem(face) };
+    const shared = sharedAdvanceTable(face, hinting);
+    const table = shared orelse AdvanceTable.create() orelse {
+        _ = FT_Done_Size(size);
+        std.heap.c_allocator.destroy(hinted);
+        hb.hb_font_destroy(font);
+        return null;
+    };
+    hinted.* = .{ .face = face, .size = size, .hinting = hinting, .integer_ppem = integerPpem(face), .table = table, .owns_table = shared == null };
     // The functions' data owns the state; the user data marks the font.
     hb.hb_font_set_funcs(font, funcs, hinted, Hinted.destroy);
     _ = hb.hb_font_set_user_data(font, &whole_px_key, hinted, null, 1);
