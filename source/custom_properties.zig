@@ -36,24 +36,88 @@ pub fn resolve(env: *Environment) !void {
     try resolveSubtree(&resolver, root, null);
 }
 
-/// `resolve` for the subtrees of `roots` only (the elements a restyle gave
-/// new cascaded values, `cascade.restyle`): their descendants inherit from
-/// them. Each subtree starts from its parent's computed custom properties;
-/// a root inside another root's subtree is covered by that one.
+/// `resolve` after `cascade.restyle` gave the elements `roots` new cascaded
+/// values (they kept the computed custom properties they had). Each of them is
+/// resolved against its parent's computed custom properties; its descendants
+/// inherit from it, so they are resolved again too — but only when its computed
+/// custom properties are not what they were: a var() in a descendant reads
+/// nothing else of it. (An ancestor in a selector with `:has()` is restyled for
+/// most changes below it and seldom changes: resolving the document under it each
+/// time was 12-24 ms of a relayout on nextjs.org.) A root inside a subtree that
+/// was resolved again is covered by that.
 pub fn resolveSubtrees(env: *Environment, roots: []const NodeId) !void {
     var resolver: Resolver = .{ .env = env, .arena = env.cascade_db.custom_arena.promote(env.allocator) };
     defer resolver.deinit();
-    var root_set: std.AutoHashMapUnmanaged(NodeId, void) = .empty;
-    defer root_set.deinit(env.allocator);
-    for (roots) |r| try root_set.put(env.allocator, r, {});
-    outer: for (roots) |r| {
+    // Ancestors first: a root's parent is resolved before it.
+    const Entry = struct { node: NodeId, depth: u32 };
+    var order: std.ArrayListUnmanaged(Entry) = .empty;
+    defer order.deinit(env.allocator);
+    for (roots) |r| {
         if (env.getNodeProperty(.category, r) != .element) continue;
+        var depth: u32 = 0;
         var ancestor = r.parent(env);
-        while (ancestor) |a| : (ancestor = a.parent(env)) {
-            if (root_set.contains(a)) continue :outer;
+        while (ancestor) |a| : (ancestor = a.parent(env)) depth += 1;
+        try order.append(env.allocator, .{ .node = r, .depth = depth });
+    }
+    std.mem.sort(Entry, order.items, {}, struct {
+        fn lessThan(_: void, a: Entry, b: Entry) bool {
+            return a.depth < b.depth;
+        }
+    }.lessThan);
+    var resolved_again: std.AutoHashMapUnmanaged(NodeId, void) = .empty;
+    defer resolved_again.deinit(env.allocator);
+    outer: for (order.items) |entry| {
+        const r = entry.node;
+        if (resolved_again.count() != 0) {
+            var ancestor = r.parent(env);
+            while (ancestor) |a| : (ancestor = a.parent(env)) {
+                if (resolved_again.contains(a)) continue :outer;
+            }
         }
         const parent_map: ?*const Map = if (r.parent(env)) |p| (if (env.cascade_db.getStorage(p)) |ps| ps.computed_custom else null) else null;
-        try resolveSubtree(&resolver, r, parent_map);
+        const storage = env.cascade_db.getStorage(r) orelse {
+            try resolveSubtree(&resolver, r, parent_map);
+            try resolved_again.put(env.allocator, r, {});
+            continue;
+        };
+        const before = storage.computed_custom;
+        const map = try resolver.element(storage, parent_map);
+        try resolvePseudoElements(&resolver, r, map);
+        if (mapsEqual(before, map)) {
+            // The descendants hold `before` (the ones without custom properties of
+            // their own): it stays the element's map.
+            storage.computed_custom = before;
+            continue;
+        }
+        var child = r.firstChild(env);
+        while (child) |c| : (child = c.nextSibling(env)) try resolveSubtree(&resolver, c, map);
+        try resolved_again.put(env.allocator, r, {});
+    }
+}
+
+fn mapsEqual(a: ?*const Map, b: ?*const Map) bool {
+    if (a == b) return true;
+    const x = a orelse return b.?.count() == 0;
+    const y = b orelse return x.count() == 0;
+    if (x.count() != y.count()) return false;
+    var it = x.iterator();
+    while (it.next()) |e| {
+        const other = y.get(e.key_ptr.*) orelse return false;
+        if (!std.mem.eql(u8, e.value_ptr.*, other)) return false;
+    }
+    return true;
+}
+
+/// The ::before / ::after storages of `node`, against its computed custom properties.
+fn resolvePseudoElements(resolver: *Resolver, node: NodeId, map: ?*const Map) !void {
+    const env = resolver.env;
+    inline for (.{ .before, .after }) |pseudo| {
+        // Before `Environment.createPseudoNodes` the values are keyed by
+        // element; after it (an element a restyle kept), they are the
+        // pseudo-element node's.
+        const pseudo_storage = env.cascade_db.getPseudoStorage(node, pseudo) orelse
+            if (env.pseudoElementNode(node, pseudo)) |pseudo_node| env.cascade_db.getStorage(pseudo_node) else null;
+        if (pseudo_storage) |ps| _ = try resolver.element(ps, map);
     }
 }
 
@@ -66,14 +130,7 @@ fn resolveSubtree(resolver: *Resolver, root: NodeId, root_parent_map: ?*const Ma
     while (stack.pop()) |entry| {
         if (env.getNodeProperty(.category, entry.node) != .element) continue;
         const map = if (env.cascade_db.getStorage(entry.node)) |storage| try resolver.element(storage, entry.parent_map) else entry.parent_map;
-        inline for (.{ .before, .after }) |pseudo| {
-            // Before `Environment.createPseudoNodes` the values are keyed by
-            // element; after it (an element a restyle kept), they are the
-            // pseudo-element node's.
-            const pseudo_storage = env.cascade_db.getPseudoStorage(entry.node, pseudo) orelse
-                if (env.pseudoElementNode(entry.node, pseudo)) |pseudo_node| env.cascade_db.getStorage(pseudo_node) else null;
-            if (pseudo_storage) |ps| _ = try resolver.element(ps, map);
-        }
+        try resolvePseudoElements(resolver, entry.node, map);
         // Children in reverse so they pop in document order.
         var child = entry.node.lastChild(env);
         while (child) |c| : (child = c.previousSibling(env)) {

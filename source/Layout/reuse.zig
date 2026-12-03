@@ -284,17 +284,17 @@ pub const State = struct {
 pub fn markBlocked(env: *const Environment, allocator: Allocator, restyled: []const NodeId, changed: []const NodeId) ![]bool {
     const blocked = try allocator.alloc(bool, env.node_count);
     @memset(blocked, false);
+    // The subtrees first: an element marked as an ancestor of one restyled
+    // element is not thereby marked with its own subtree when it is restyled
+    // too (the list is in no tree order).
     for (restyled) |root| {
-        if (root.value >= blocked.len or blocked[root.value]) {
-            markAncestors(env, blocked, root);
-            continue;
-        }
+        if (root.value >= blocked.len or blocked[root.value]) continue;
         var it = SubtreeIterator{ .env = env, .root = root, .next_node = root };
         while (it.next()) |n| {
             if (n.value < blocked.len) blocked[n.value] = true;
         }
-        markAncestors(env, blocked, root);
     }
+    for (restyled) |root| markAncestors(env, blocked, root);
     for (changed) |node| {
         if (node.value < blocked.len) blocked[node.value] = true;
         markAncestors(env, blocked, node);

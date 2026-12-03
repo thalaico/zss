@@ -280,52 +280,263 @@ fn compoundUserActionMask(data: []const Data, start: Data.ListIndex, end: Data.L
     return mask;
 }
 
+/// Whether the compound `data[start..end]` has a pseudo-class of an element's
+/// state other than a user-action one (`compoundUserActionMask`) or a structural
+/// one — a control's state (`:checked`, `:indeterminate`, `:placeholder-shown`,
+/// validity) or one read from attributes without an attribute selector
+/// (`:required`, `:read-only`, `:link`, `:default`, `:disabled`, `:lang()`,
+/// `:defined`, `:target`) — directly or in an `:is()` / `:where()` / `:not()`
+/// list. The arguments of `:has()` are other elements' compounds.
+fn compoundTestsState(data: []const Data, start: Data.ListIndex, end: Data.ListIndex) bool {
+    var idx = start;
+    while (idx < end) : (idx += 1) {
+        switch (data[idx].simple_selector_tag) {
+            .pseudo_class => {
+                idx += 1;
+                const pc = data[idx].pseudo_class_selector;
+                switch (pc) {
+                    .root, .scope, .host, .unrecognized, .hover, .active, .focus, .focus_within, .focus_visible => {},
+                    .first_child, .last_child, .only_child, .first_of_type, .last_of_type, .only_of_type, .nth_child, .nth_last_child, .nth_of_type, .nth_last_of_type, .empty => {},
+                    .link, .visited, .any_link, .enabled, .disabled, .checked, .lang, .target, .required, .optional, .read_only, .read_write, .placeholder_shown, .default, .indeterminate, .defined, .valid, .invalid, .in_range, .out_of_range => return true,
+                }
+                idx += pseudoClassPayload(pc);
+            },
+            .type, .id, .class, .pseudo_element => idx += 1,
+            .attribute => |op_case| {
+                idx += 1;
+                if (op_case != null) idx += 1;
+            },
+            .has_anchor => {},
+            inline .is, .where, .not, .has => |_, tag| {
+                idx += 1;
+                const list = nestedList(data[idx], tag);
+                var sel_idx = list.start;
+                for (0..list.count) |_| {
+                    if (tag != .has) {
+                        // The rightmost compound of a nested selector is this element's.
+                        const inner_end = data[sel_idx].next_complex_selector - 1;
+                        const inner_start = data[inner_end].trailing.compound_selector_start;
+                        if (compoundTestsState(data, inner_start, inner_end)) return true;
+                    }
+                    sel_idx = data[sel_idx].next_complex_selector;
+                }
+                idx = sel_idx - 1;
+            },
+        }
+    }
+    return false;
+}
+
 /// What a set of selectors observes, for restyling only the elements a
 /// document change can affect (a coarse form of Blink's RuleFeatureSet).
 /// The element that changed is always restyled; these say how far beyond
 /// it a change can reach.
 pub const InvalidationFeatures = struct {
-    /// Class, ID and attribute names that occur in a selector with a
-    /// combinator (directly or in a nested selector list): changing one on
-    /// an element can change whether its descendants match — and, with
-    /// `sibling_combinator`, its following siblings and their descendants.
+    /// Class, ID and attribute names that occur in a compound with a
+    /// combinator to its right (directly or in a nested selector list), and
+    /// what those combinators reach (`Reach`): changing one on an element can
+    /// change whether its descendants, its following siblings or their
+    /// descendants match. A name in a subject compound only is not here: the
+    /// element that changed is restyled anyway.
     /// `lang` and `disabled` are here when `:lang()` or `:disabled` /
     /// `:enabled` are used: those match on an ancestor's attribute.
-    classes: std.AutoHashMapUnmanaged(ClassName, void) = .empty,
-    ids: std.AutoHashMapUnmanaged(IdName, void) = .empty,
-    attributes: std.AutoHashMapUnmanaged(AttributeName, void) = .empty,
-    /// `+` or `~` in some selector.
-    sibling_combinator: bool = false,
+    classes: std.AutoHashMapUnmanaged(ClassName, Reach) = .empty,
+    ids: std.AutoHashMapUnmanaged(IdName, Reach) = .empty,
+    attributes: std.AutoHashMapUnmanaged(AttributeName, Reach) = .empty,
     /// A pseudo-class that depends on an element's siblings or children
-    /// (:first-child, :nth-*(), :empty, ...): inserting or removing a child
-    /// can restyle the parent and the other children.
+    /// (:first-child, :nth-*(), :empty, ...) in some selector.
     structural: bool = false,
-    /// Such a pseudo-class in a selector with a combinator: the other
-    /// children's descendants too.
-    structural_descendants: bool = false,
     /// :has() in some selector: a change can restyle ancestors and earlier
-    /// siblings.
+    /// siblings (`has_anchors`).
     has: bool = false,
-    /// The compounds with a user-action pseudo-class and a combinator to
-    /// their right (`.menu:hover .item`, `.tab:focus-within + .panel`): a
-    /// state change on an element can restyle more than the element only
-    /// when the element may match such a compound (`UserActionAnchor`).
-    user_action_anchors: std.ArrayListUnmanaged(UserActionAnchor) = .empty,
+    /// The compounds with a state pseudo-class — a user-action one (`:hover`),
+    /// one of a control's state (`:checked`) or one read from attributes other
+    /// than by an attribute selector (`:required`, `:link`) — and a combinator
+    /// to their right (`.menu:hover .item`, `.peer:checked ~ .label`): a state
+    /// or attribute change on an element can restyle more than the element
+    /// through such a pseudo-class only when the element may match such a
+    /// compound (`Anchor`).
+    state_anchors: std.ArrayListUnmanaged(Anchor) = .empty,
+    /// The compounds with a structural pseudo-class: when a parent's children
+    /// come or go (or its text, for `:empty`), the parent and its other
+    /// children match differently only where they may match such a compound,
+    /// and from them what its combinators reach.
+    structural_anchors: std.ArrayListUnmanaged(Anchor) = .empty,
+    /// The compounds right of a `+` or `~`: when a parent's children come or
+    /// go, a later child matches differently through a sibling combinator only
+    /// where it may match such a compound.
+    sibling_anchors: std.ArrayListUnmanaged(Anchor) = .empty,
+    /// The compounds with `:has()` (Selectors 4 §17.2): `HasAnchor`.
+    has_anchors: std.ArrayListUnmanaged(HasAnchor) = .empty,
 
     pub fn deinit(f: *InvalidationFeatures, allocator: Allocator) void {
         f.classes.deinit(allocator);
         f.ids.deinit(allocator);
         f.attributes.deinit(allocator);
-        for (f.user_action_anchors.items) |*a| a.deinit(allocator);
-        f.user_action_anchors.deinit(allocator);
+        inline for (.{ &f.state_anchors, &f.structural_anchors, &f.sibling_anchors }) |list| {
+            for (list.items) |*a| a.deinit(allocator);
+            list.deinit(allocator);
+        }
+        for (f.has_anchors.items) |*a| a.deinit(allocator);
+        f.has_anchors.deinit(allocator);
     }
 
-    /// A compound with a user-action pseudo-class and a combinator to its
-    /// right, reduced to the type, ID, class and attribute-presence tests it
-    /// makes; every other simple selector (pseudo-classes, attribute values,
-    /// nested lists) is taken to match, so `mayMatch` never misses an
-    /// element the compound matches in some state.
-    pub const UserActionAnchor = struct {
+    /// A compound with `:has()`. An element matches `:has()` by what is below
+    /// it or after it, so a change somewhere can change the match of the
+    /// elements an argument is relative to: the ancestors of the change and,
+    /// when an argument starts at a sibling (`sibling_argument`), the earlier
+    /// siblings of the change and of its ancestors. Of those, only an element
+    /// that may match the compound (`anchor`) can match differently, only when
+    /// the change concerns one of the compound's arguments (the `...Concerns`
+    /// functions), and from it what the compound's combinators reach.
+    ///
+    /// A complex selector inside an argument — `:has(:is(.a .b))` — is also
+    /// matched by elements outside the anchor (`.a` above it); a change to
+    /// those reaches the anchor as with any selector with a combinator
+    /// (`classes`, `ids`, `attributes`, and the state, structural and sibling anchors).
+    pub const HasAnchor = struct {
+        anchor: Anchor,
+        /// Every compound of the arguments, those of nested lists too.
+        arguments: []Argument = &.{},
+        /// Some argument has a `+` or `~` of its own (`:has(+ .a)`, `:has(~ .a .b)`,
+        /// also `:has(.a + .b)`: not told apart).
+        sibling_argument: bool = false,
+        /// A structural pseudo-class or a sibling combinator somewhere in an
+        /// argument: inserting, removing or reordering nodes, or changing text,
+        /// can change the match though no element an argument names is involved.
+        structural: bool = false,
+        /// A pseudo-class in an argument that is neither structural nor a
+        /// user-action one (`:checked`, `:disabled`, `:lang()`, ...): what such a
+        /// match depends on (an ancestor's attribute, a control's value) is not
+        /// followed, so every attribute or state change concerns the compound.
+        other_state: bool = false,
+
+        pub const Argument = struct {
+            tests: Anchor,
+            /// It tests an ID, a class or an attribute.
+            by_attribute: bool,
+            /// It has a user-action pseudo-class.
+            user_action: bool,
+        };
+
+        fn deinit(a: *HasAnchor, allocator: Allocator) void {
+            a.anchor.deinit(allocator);
+            for (a.arguments) |*arg| arg.tests.deinit(allocator);
+            allocator.free(a.arguments);
+        }
+
+        /// Whether a change of `node`'s attributes can change the compound's match:
+        /// `node` as it is when asked — ask before and after the change.
+        pub fn attributeConcerns(a: *const HasAnchor, env: *const Environment, node: NodeId) bool {
+            if (a.other_state) return true;
+            for (a.arguments) |*arg| if (arg.by_attribute and arg.tests.mayMatch(env, node)) return true;
+            return false;
+        }
+
+        /// Whether a change of `node`'s user-action state can.
+        pub fn stateConcerns(a: *const HasAnchor, env: *const Environment, node: NodeId) bool {
+            if (a.other_state) return true;
+            for (a.arguments) |*arg| if (arg.user_action and arg.tests.mayMatch(env, node)) return true;
+            return false;
+        }
+
+        /// Whether the element `node` coming to or leaving a place in the tree can
+        /// (`structural` aside): it may match a compound of an argument.
+        pub fn names(a: *const HasAnchor, env: *const Environment, node: NodeId) bool {
+            for (a.arguments) |*arg| if (arg.tests.mayMatch(env, node)) return true;
+            return false;
+        }
+    };
+
+    const HasBuilder = struct {
+        arguments: std.ArrayListUnmanaged(HasAnchor.Argument) = .empty,
+        sibling_argument: bool = false,
+        structural: bool = false,
+        other_state: bool = false,
+
+        fn deinit(b: *HasBuilder, allocator: Allocator) void {
+            for (b.arguments.items) |*arg| arg.tests.deinit(allocator);
+            b.arguments.deinit(allocator);
+        }
+
+        /// The compounds of the complex selector at `complex_selector_index` of a
+        /// `:has()` argument (`top`: the relative selector itself, not a selector
+        /// nested in it).
+        fn addComplex(b: *HasBuilder, allocator: Allocator, data: []const Data, complex_selector_index: Data.ListIndex, top: bool) Allocator.Error!void {
+            const first_compound: Data.ListIndex = complex_selector_index + 1;
+            const last_trailing = data[complex_selector_index].next_complex_selector - 1;
+            var trailing_idx = last_trailing;
+            while (true) {
+                const start = data[trailing_idx].trailing.compound_selector_start;
+                if (trailing_idx != last_trailing) switch (data[trailing_idx].trailing.combinator) {
+                    .next_sibling, .subsequent_sibling => {
+                        b.structural = true;
+                        if (top) b.sibling_argument = true;
+                    },
+                    else => {},
+                };
+                try b.addCompound(allocator, data, start, trailing_idx);
+                if (start <= first_compound) break;
+                trailing_idx = start - 1;
+            }
+        }
+
+        fn addCompound(b: *HasBuilder, allocator: Allocator, data: []const Data, start: Data.ListIndex, end: Data.ListIndex) Allocator.Error!void {
+            // The `:has()` anchor itself (the left end of a relative selector).
+            if (end == start + 1 and data[start].simple_selector_tag == .has_anchor) return;
+            var user_action = false;
+            var idx = start;
+            while (idx < end) : (idx += 1) {
+                switch (data[idx].simple_selector_tag) {
+                    .pseudo_class => {
+                        idx += 1;
+                        const pc = data[idx].pseudo_class_selector;
+                        switch (pc) {
+                            .hover, .active, .focus, .focus_within, .focus_visible => user_action = true,
+                            .first_child, .last_child, .only_child, .first_of_type, .last_of_type, .only_of_type, .nth_child, .nth_last_child, .nth_of_type, .nth_last_of_type, .empty => b.structural = true,
+                            .root, .scope, .host, .unrecognized => {},
+                            else => b.other_state = true,
+                        }
+                        idx += pseudoClassPayload(pc);
+                    },
+                    .type, .id, .class, .pseudo_element => idx += 1,
+                    .attribute => |op_case| {
+                        idx += 1;
+                        if (op_case != null) idx += 1;
+                    },
+                    .has_anchor => {},
+                    inline .is, .where, .not, .has => |_, tag| {
+                        idx += 1;
+                        const list = nestedList(data[idx], tag);
+                        var sel_idx = list.start;
+                        for (0..list.count) |_| {
+                            try b.addComplex(allocator, data, sel_idx, false);
+                            sel_idx = data[sel_idx].next_complex_selector;
+                        }
+                        idx = sel_idx - 1;
+                    },
+                }
+            }
+            var tests = try makeAnchor(allocator, data, null, start, end, .{});
+            errdefer tests.deinit(allocator);
+            try b.arguments.append(allocator, .{
+                .tests = tests,
+                .by_attribute = tests.ids.len + tests.classes.len + tests.attributes.len != 0,
+                .user_action = user_action,
+            });
+        }
+    };
+
+    
+
+    /// A compound from which a change of match reaches other elements (one
+    /// with a user-action pseudo-class and a combinator to its right, or one
+    /// with `:has()`), reduced to the type, ID, class and attribute-presence
+    /// tests it makes — its own and those of an `:is()` / `:where()` whose
+    /// argument is one compound; every other simple selector (pseudo-classes,
+    /// attribute values, other nested lists) is taken to match, so `mayMatch`
+    /// never misses an element the compound matches in some state.
+    pub const Anchor = struct {
         element_type: ?ElementType = null,
         ids: []IdName = &.{},
         classes: []ClassName = &.{},
@@ -338,13 +549,17 @@ pub const InvalidationFeatures = struct {
         siblings: bool,
         sibling_descendants: bool,
 
-        fn deinit(a: *UserActionAnchor, allocator: Allocator) void {
+        fn deinit(a: *Anchor, allocator: Allocator) void {
             allocator.free(a.ids);
             allocator.free(a.classes);
             allocator.free(a.attributes);
         }
 
-        pub fn mayMatch(a: *const UserActionAnchor, env: *const Environment, node: NodeId) bool {
+        pub fn reach(a: *const Anchor) Reach {
+            return .{ .descendants = a.descendants, .siblings = a.siblings, .sibling_descendants = a.sibling_descendants };
+        }
+
+        pub fn mayMatch(a: *const Anchor, env: *const Environment, node: NodeId) bool {
             if (a.element_type) |t| if (!matchTypeSelector(t, env.getNodeProperty(.type, node))) return false;
             for (a.ids) |id| if (!env.nodeHasId(node, id)) return false;
             for (a.classes) |class| if (!env.nodeHasClass(node, class)) return false;
@@ -353,69 +568,119 @@ pub const InvalidationFeatures = struct {
         }
     };
 
-    fn addUserActionAnchor(f: *InvalidationFeatures, allocator: Allocator, data: []const Data, start: Data.ListIndex, end: Data.ListIndex, right: Right) !void {
-        var ids: std.ArrayListUnmanaged(IdName) = .empty;
-        defer ids.deinit(allocator);
-        var classes: std.ArrayListUnmanaged(ClassName) = .empty;
-        defer classes.deinit(allocator);
-        var attributes: std.ArrayListUnmanaged(AttributeName) = .empty;
-        defer attributes.deinit(allocator);
-        var anchor: UserActionAnchor = .{ .descendants = right.descendants, .siblings = right.siblings, .sibling_descendants = right.sibling_descendants };
-        var idx = start;
-        while (idx < end) : (idx += 1) {
-            switch (data[idx].simple_selector_tag) {
-                .type => {
-                    idx += 1;
-                    anchor.element_type = data[idx].type_selector;
-                },
-                .id => {
-                    idx += 1;
-                    try ids.append(allocator, data[idx].id_selector);
-                },
-                .class => {
-                    idx += 1;
-                    try classes.append(allocator, data[idx].class_selector);
-                },
-                .attribute => |op_case| {
-                    idx += 1;
-                    try attributes.append(allocator, data[idx].attribute_selector.name);
-                    if (op_case != null) idx += 1;
-                },
-                .pseudo_class => {
-                    idx += 1;
-                    idx += pseudoClassPayload(data[idx].pseudo_class_selector);
-                },
-                .pseudo_element => idx += 1,
-                .has_anchor => {},
-                inline .is, .where, .not, .has => |_, tag| {
-                    idx += 1;
-                    const list = nestedList(data[idx], tag);
-                    var sel_idx = list.start;
-                    for (0..list.count) |_| sel_idx = data[sel_idx].next_complex_selector;
-                    idx = sel_idx - 1;
-                },
+    const AnchorTests = struct {
+        element_type: ?ElementType = null,
+        ids: std.ArrayListUnmanaged(IdName) = .empty,
+        classes: std.ArrayListUnmanaged(ClassName) = .empty,
+        attributes: std.ArrayListUnmanaged(AttributeName) = .empty,
+
+        fn deinit(t: *AnchorTests, allocator: Allocator) void {
+            t.ids.deinit(allocator);
+            t.classes.deinit(allocator);
+            t.attributes.deinit(allocator);
+        }
+
+        /// The tests every element matching the compound `data[start..end]` passes.
+        fn collect(t: *AnchorTests, allocator: Allocator, data: []const Data, start: Data.ListIndex, end: Data.ListIndex) Allocator.Error!void {
+            var idx = start;
+            while (idx < end) : (idx += 1) {
+                switch (data[idx].simple_selector_tag) {
+                    .type => {
+                        idx += 1;
+                        if (t.element_type == null) t.element_type = data[idx].type_selector;
+                    },
+                    .id => {
+                        idx += 1;
+                        try t.ids.append(allocator, data[idx].id_selector);
+                    },
+                    .class => {
+                        idx += 1;
+                        try t.classes.append(allocator, data[idx].class_selector);
+                    },
+                    .attribute => |op_case| {
+                        idx += 1;
+                        try t.attributes.append(allocator, data[idx].attribute_selector.name);
+                        if (op_case != null) idx += 1;
+                    },
+                    .pseudo_class => {
+                        idx += 1;
+                        idx += pseudoClassPayload(data[idx].pseudo_class_selector);
+                    },
+                    .pseudo_element => idx += 1,
+                    .has_anchor => {},
+                    inline .is, .where, .not, .has => |_, tag| {
+                        idx += 1;
+                        const list = nestedList(data[idx], tag);
+                        // `:is(X)` / `:where(X)` with X one compound: the element matches X.
+                        if ((tag == .is or tag == .where) and list.count == 1) {
+                            const inner_end = data[list.start].next_complex_selector - 1;
+                            const inner_start = data[inner_end].trailing.compound_selector_start;
+                            if (inner_start <= list.start + 1) try t.collect(allocator, data, inner_start, inner_end);
+                        }
+                        idx = nestedListEnd(data, list) - 1;
+                    },
+                }
             }
         }
-        anchor.ids = try ids.toOwnedSlice(allocator);
+    };
+
+    /// A compound, by its place in the selector data.
+    const Range = struct { start: Data.ListIndex, end: Data.ListIndex };
+
+    /// The anchor of the compound `data[start..end]`. `subject`: the compound whose
+    /// argument lists this one is the rightmost compound of a selector in (`.a` for
+    /// the `:last-child` of `.a:not(:last-child)`): both are compounds of one
+    /// element, which passes the tests of both.
+    fn makeAnchor(allocator: Allocator, data: []const Data, subject: ?Range, start: Data.ListIndex, end: Data.ListIndex, right: Right) !Anchor {
+        var tests: AnchorTests = .{};
+        defer tests.deinit(allocator);
+        if (subject) |outer| try tests.collect(allocator, data, outer.start, outer.end);
+        try tests.collect(allocator, data, start, end);
+        var anchor: Anchor = .{ .element_type = tests.element_type, .descendants = right.descendants, .siblings = right.siblings, .sibling_descendants = right.sibling_descendants };
+        anchor.ids = try tests.ids.toOwnedSlice(allocator);
         errdefer allocator.free(anchor.ids);
-        anchor.classes = try classes.toOwnedSlice(allocator);
+        anchor.classes = try tests.classes.toOwnedSlice(allocator);
         errdefer allocator.free(anchor.classes);
-        anchor.attributes = try attributes.toOwnedSlice(allocator);
-        errdefer allocator.free(anchor.attributes);
-        try f.user_action_anchors.append(allocator, anchor);
+        anchor.attributes = try tests.attributes.toOwnedSlice(allocator);
+        return anchor;
+    }
+
+    fn addAnchor(list: *std.ArrayListUnmanaged(Anchor), allocator: Allocator, data: []const Data, subject: ?Range, start: Data.ListIndex, end: Data.ListIndex, right: Right) !void {
+        var anchor = try makeAnchor(allocator, data, subject, start, end, right);
+        errdefer anchor.deinit(allocator);
+        try list.append(allocator, anchor);
     }
 
     /// Add what the complex selector at `complex_selector_index` observes.
     pub fn addSelector(f: *InvalidationFeatures, allocator: Allocator, env: *Environment, data: []const Data, complex_selector_index: Data.ListIndex) anyerror!void {
-        const reach = complexHasCombinator(data, complex_selector_index);
-        try f.addComplex(allocator, env, data, complex_selector_index, reach, .{});
+        try f.addComplex(allocator, env, data, complex_selector_index, .{}, null);
     }
 
     /// The combinators to the right of a compound (in its complex selector,
-    /// and in the selectors whose argument lists it is nested in).
-    const Right = struct { descendants: bool = false, siblings: bool = false, sibling_descendants: bool = false };
+    /// and in the selectors whose argument lists it is nested in): what a
+    /// change of an element matching the compound reaches — its descendants,
+    /// its following siblings, those siblings' descendants.
+    pub const Reach = struct {
+        descendants: bool = false,
+        siblings: bool = false,
+        sibling_descendants: bool = false,
 
-    fn addComplex(f: *InvalidationFeatures, allocator: Allocator, env: *Environment, data: []const Data, complex_selector_index: Data.ListIndex, reach: bool, outer_right: Right) anyerror!void {
+        pub fn any(r: Reach) bool {
+            return r.descendants or r.siblings;
+        }
+
+        pub fn merge(a: Reach, b: Reach) Reach {
+            return .{ .descendants = a.descendants or b.descendants, .siblings = a.siblings or b.siblings, .sibling_descendants = a.sibling_descendants or b.sibling_descendants };
+        }
+    };
+    const Right = Reach;
+
+    fn putReach(map: anytype, allocator: Allocator, key: anytype, right: Right) !void {
+        const gop = try map.getOrPut(allocator, key);
+        gop.value_ptr.* = if (gop.found_existing) gop.value_ptr.merge(right) else right;
+    }
+
+    fn addComplex(f: *InvalidationFeatures, allocator: Allocator, env: *Environment, data: []const Data, complex_selector_index: Data.ListIndex, outer_right: Right, subject: ?Range) anyerror!void {
         const first_compound: Data.ListIndex = complex_selector_index + 1;
         const last_trailing = data[complex_selector_index].next_complex_selector - 1;
         var trailing_idx = last_trailing;
@@ -424,38 +689,59 @@ pub const InvalidationFeatures = struct {
             const start = data[trailing_idx].trailing.compound_selector_start;
             if (trailing_idx != last_trailing) switch (data[trailing_idx].trailing.combinator) {
                 .next_sibling, .subsequent_sibling => {
-                    f.sibling_combinator = true;
                     right.siblings = true;
                     // A descendant combinator further right.
                     if (right.descendants) right.sibling_descendants = true;
                 },
                 else => right.descendants = true,
             };
-            try f.addCompound(allocator, env, data, start, trailing_idx, reach, right);
+            // The combinator to its left.
+            const after_sibling = start > first_compound and switch (data[start - 1].trailing.combinator) {
+                .next_sibling, .subsequent_sibling => true,
+                else => false,
+            };
+            try f.addCompound(allocator, env, data, start, trailing_idx, right, after_sibling, if (trailing_idx == last_trailing) subject else null);
             if (start <= first_compound) break;
             trailing_idx = start - 1;
         }
     }
 
-    fn addCompound(f: *InvalidationFeatures, allocator: Allocator, env: *Environment, data: []const Data, start: Data.ListIndex, end: Data.ListIndex, reach: bool, right: Right) anyerror!void {
-        if ((right.descendants or right.siblings) and compoundUserActionMask(data, start, end).any()) {
-            try f.addUserActionAnchor(allocator, data, start, end, right);
+    fn addCompound(f: *InvalidationFeatures, allocator: Allocator, env: *Environment, data: []const Data, start: Data.ListIndex, end: Data.ListIndex, right: Right, after_sibling: bool, subject: ?Range) anyerror!void {
+        if (right.any() and (compoundUserActionMask(data, start, end).any() or compoundTestsState(data, start, end))) {
+            try addAnchor(&f.state_anchors, allocator, data, subject, start, end, right);
         }
+        if (after_sibling) try addAnchor(&f.sibling_anchors, allocator, data, subject, start, end, right);
+        var structural = false;
+        var has: ?HasBuilder = null;
+        defer if (has) |*b| b.deinit(allocator);
         var idx = start;
         while (idx < end) : (idx += 1) {
             switch (data[idx].simple_selector_tag) {
                 .id => {
                     idx += 1;
-                    if (reach) try f.ids.put(allocator, data[idx].id_selector, {});
+                    if (right.any()) try putReach(&f.ids, allocator, data[idx].id_selector, right);
                 },
                 .class => {
                     idx += 1;
-                    if (reach) try f.classes.put(allocator, data[idx].class_selector, {});
+                    if (right.any()) try putReach(&f.classes, allocator, data[idx].class_selector, right);
                 },
                 .attribute => |op_case| {
                     idx += 1;
-                    if (reach) try f.attributes.put(allocator, data[idx].attribute_selector.name, {});
+                    const attribute = data[idx].attribute_selector;
                     if (op_case != null) idx += 1;
+                    if (!right.any()) continue;
+                    // `[class~=name]` is `.name` (Tailwind's `[class~=not-prose] *`; unless the
+                    // selector says `i`: `class` values compare case-sensitively, Selectors 4
+                    // §6.4): a change of other classes does not concern it.
+                    if (op_case) |oc| if (oc.operator == .list_contains and attribute.namespace == .none and
+                        attribute.name == try env.addAttributeNameFromString("class") and oc.case != .ignore_case)
+                    {
+                        const value = try env.getAttributeValueString(allocator, data[idx].attribute_selector_value, .sensitive);
+                        defer allocator.free(value);
+                        try putReach(&f.classes, allocator, try env.addClassNameFromString(value), right);
+                        continue;
+                    };
+                    try putReach(&f.attributes, allocator, attribute.name, right);
                 },
                 .pseudo_class => {
                     idx += 1;
@@ -463,10 +749,11 @@ pub const InvalidationFeatures = struct {
                     switch (pc) {
                         .first_child, .last_child, .only_child, .first_of_type, .last_of_type, .only_of_type, .nth_child, .nth_last_child, .nth_of_type, .nth_last_of_type, .empty, .placeholder_shown => {
                             f.structural = true;
-                            if (reach) f.structural_descendants = true;
+                            structural = true;
                         },
-                        .lang => try f.attributes.put(allocator, try env.addAttributeNameFromString("lang"), {}),
-                        .disabled, .enabled => try f.attributes.put(allocator, try env.addAttributeNameFromString("disabled"), {}),
+                        // An ancestor's attribute: its descendants match by it.
+                        .lang => try putReach(&f.attributes, allocator, try env.addAttributeNameFromString("lang"), right.merge(.{ .descendants = true })),
+                        .disabled, .enabled => try putReach(&f.attributes, allocator, try env.addAttributeNameFromString("disabled"), right.merge(.{ .descendants = true })),
                         else => {},
                     }
                     idx += pseudoClassPayload(pc);
@@ -474,17 +761,35 @@ pub const InvalidationFeatures = struct {
                 .type, .pseudo_element => idx += 1,
                 .has_anchor => {},
                 inline .is, .where, .not, .has => |_, tag| {
-                    if (tag == .has) f.has = true;
                     idx += 1;
                     const list = nestedList(data[idx], tag);
                     var sel_idx = list.start;
+                    if (tag == .has and has == null) has = .{};
                     for (0..list.count) |_| {
-                        try f.addComplex(allocator, env, data, sel_idx, reach, right);
+                        if (tag == .has) try has.?.addComplex(allocator, data, sel_idx, true);
+                        // The rightmost compound of a selector in `:is()` / `:where()` / `:not()` is a
+                        // compound of this element; an argument of `:has()` is of another.
+                        const inner_subject: ?Range = if (tag == .has) null else (subject orelse Range{ .start = start, .end = end });
+                        try f.addComplex(allocator, env, data, sel_idx, right, inner_subject);
                         sel_idx = data[sel_idx].next_complex_selector;
                     }
                     idx = sel_idx - 1;
                 },
             }
+        }
+        if (structural) try addAnchor(&f.structural_anchors, allocator, data, subject, start, end, right);
+        // One anchor per compound, however many `:has()` it holds.
+        if (has) |*b| {
+            f.has = true;
+            var anchor: HasAnchor = .{
+                .anchor = try makeAnchor(allocator, data, subject, start, end, right),
+                .sibling_argument = b.sibling_argument,
+                .structural = b.structural,
+                .other_state = b.other_state,
+            };
+            errdefer anchor.deinit(allocator);
+            anchor.arguments = try b.arguments.toOwnedSlice(allocator);
+            try f.has_anchors.append(allocator, anchor);
         }
     }
 };
@@ -524,44 +829,6 @@ pub fn collectAttributeNames(data: []const Data, complex_selector_index: Data.Li
         }
         if (start <= first_compound) break;
         trailing_idx = start - 1;
-    }
-}
-
-/// Whether the complex selector, or a selector in one of its nested lists,
-/// has more than one compound selector.
-fn complexHasCombinator(data: []const Data, complex_selector_index: Data.ListIndex) bool {
-    const first_compound: Data.ListIndex = complex_selector_index + 1;
-    const trailing_idx = data[complex_selector_index].next_complex_selector - 1;
-    // The last compound starts after the first one: there are two or more.
-    const start = data[trailing_idx].trailing.compound_selector_start;
-    if (start > first_compound) return true;
-    {
-        var idx = start;
-        while (idx < trailing_idx) : (idx += 1) {
-            switch (data[idx].simple_selector_tag) {
-                .pseudo_class => {
-                    idx += 1;
-                    idx += pseudoClassPayload(data[idx].pseudo_class_selector);
-                },
-                .type, .id, .class, .pseudo_element => idx += 1,
-                .attribute => |op_case| {
-                    idx += 1;
-                    if (op_case != null) idx += 1;
-                },
-                .has_anchor => {},
-                inline .is, .where, .not, .has => |_, tag| {
-                    idx += 1;
-                    const list = nestedList(data[idx], tag);
-                    var sel_idx = list.start;
-                    for (0..list.count) |_| {
-                        if (complexHasCombinator(data, sel_idx)) return true;
-                        sel_idx = data[sel_idx].next_complex_selector;
-                    }
-                    idx = sel_idx - 1;
-                },
-            }
-        }
-        return false;
     }
 }
 

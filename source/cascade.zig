@@ -1008,7 +1008,8 @@ fn isFastMatch(data: []const selectors.Data, complex_selector_index: selectors.D
     return true;
 }
 
-/// Collect all class/type/id hashes from every compound in a complex selector.
+/// Collect the class/type/id hashes of the compounds of a complex selector that are of
+/// its subject or of the subject's ancestors (`collectAllHashes`).
 /// Used to intersect requirements across :where/:is alternatives.
 const MAX_COLLECTED_HASHES = 16;
 const CollectedHashes = struct {
@@ -1036,7 +1037,15 @@ fn collectAllHashes(data: []const selectors.Data, complex_selector_index: select
     while (true) {
         const trailing = data[trailing_idx].trailing;
         const start = trailing.compound_selector_start;
-        var idx = start;
+        // A compound left of `+` / `~` is of a sibling of the selector's subject (or of
+        // one of its ancestors), not of an ancestor: `:where(.d + .a) .c` asks for no
+        // ancestor with class `d`. (The compounds further left, behind a descendant or
+        // child combinator, are ancestors again: a sibling's ancestors are the subject's.)
+        const of_sibling = trailing_idx != next_complex - 1 and switch (trailing.combinator) {
+            .next_sibling, .subsequent_sibling => true,
+            else => false,
+        };
+        var idx = if (of_sibling) trailing_idx else start;
         while (idx < trailing_idx) : (idx += 1) {
             switch (data[idx].simple_selector_tag) {
                 // Negated and relative selectors put no requirement on this element.
@@ -2064,7 +2073,11 @@ pub fn restyle(indexes: *const RestyleIndexes, env: *Environment, nodes: []const
             .custom_properties = try storage.custom_properties.clone(temp_allocator),
         };
         errdefer if (previous) |*p| p.custom_properties.deinit(temp_allocator);
+        // The computed custom properties stay until they are resolved again:
+        // `custom_properties.resolveSubtrees` compares the new ones with them.
+        const computed_custom = storage.computed_custom;
         storage.reset();
+        storage.computed_custom = computed_custom;
         storage.applied_hash = 0;
         if (ctx.element_to_decl_block_list.getPtr(node)) |blocks| try applyInCascadeOrder(env, storage, blocks.items);
         // The element's ::before / ::after: whether what applies to them changed
