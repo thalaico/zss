@@ -541,13 +541,15 @@ pub const InvalidationFeatures = struct {
         ids: []IdName = &.{},
         classes: []ClassName = &.{},
         attributes: []AttributeName = &.{},
-        /// What its combinators reach from a matching element: descendants
-        /// (a descendant or child combinator to its right), following
-        /// siblings (`+` or `~`), the following siblings' descendants (a
-        /// descendant or child combinator right of a sibling one).
+        /// What its combinators reach from a matching element (`Reach`).
         descendants: bool,
+        children: u8,
         siblings: bool,
         sibling_descendants: bool,
+        /// The compound holds `:host`: only a shadow host matches it (CSS
+        /// Scoping 1 §3.1). Without it a rule like `:host(:hover) .x` made every
+        /// element of the document an anchor that reaches its subtree.
+        host: bool = false,
 
         fn deinit(a: *Anchor, allocator: Allocator) void {
             allocator.free(a.ids);
@@ -556,10 +558,11 @@ pub const InvalidationFeatures = struct {
         }
 
         pub fn reach(a: *const Anchor) Reach {
-            return .{ .descendants = a.descendants, .siblings = a.siblings, .sibling_descendants = a.sibling_descendants };
+            return .{ .descendants = a.descendants, .children = a.children, .siblings = a.siblings, .sibling_descendants = a.sibling_descendants };
         }
 
         pub fn mayMatch(a: *const Anchor, env: *const Environment, node: NodeId) bool {
+            if (a.host and env.nodeHostScope(node) == 0) return false;
             if (a.element_type) |t| if (!matchTypeSelector(t, env.getNodeProperty(.type, node))) return false;
             for (a.ids) |id| if (!env.nodeHasId(node, id)) return false;
             for (a.classes) |class| if (!env.nodeHasClass(node, class)) return false;
@@ -636,7 +639,8 @@ pub const InvalidationFeatures = struct {
         defer tests.deinit(allocator);
         if (subject) |outer| try tests.collect(allocator, data, outer.start, outer.end);
         try tests.collect(allocator, data, start, end);
-        var anchor: Anchor = .{ .element_type = tests.element_type, .descendants = right.descendants, .siblings = right.siblings, .sibling_descendants = right.sibling_descendants };
+        var anchor: Anchor = .{ .element_type = tests.element_type, .descendants = right.descendants, .children = right.children, .siblings = right.siblings, .sibling_descendants = right.sibling_descendants };
+        anchor.host = compoundHasHost(data, start, end) or (if (subject) |outer| compoundHasHost(data, outer.start, outer.end) else false);
         anchor.ids = try tests.ids.toOwnedSlice(allocator);
         errdefer allocator.free(anchor.ids);
         anchor.classes = try tests.classes.toOwnedSlice(allocator);
@@ -660,17 +664,53 @@ pub const InvalidationFeatures = struct {
     /// and in the selectors whose argument lists it is nested in): what a
     /// change of an element matching the compound reaches — its descendants,
     /// its following siblings, those siblings' descendants.
+    /// What the combinators right of a compound reach from an element matching it:
+    /// the elements that the compounds further right can be of.
     pub const Reach = struct {
+        /// Every descendant (a descendant combinator to the right before any
+        /// sibling one, or a child combinator with such a reach behind it).
         descendants: bool = false,
+        /// The descendants down to this many levels (only child combinators to
+        /// the right: `a > b > c` reaches two levels from `a`); 0 with `descendants`.
+        children: u8 = 0,
+        /// The following siblings (`+` or `~` to the right).
         siblings: bool = false,
+        /// And the following siblings' descendants (a descendant or child
+        /// combinator right of the sibling one).
         sibling_descendants: bool = false,
 
         pub fn any(r: Reach) bool {
-            return r.descendants or r.siblings;
+            return r.descendants or r.siblings or r.children != 0;
         }
 
         pub fn merge(a: Reach, b: Reach) Reach {
-            return .{ .descendants = a.descendants or b.descendants, .siblings = a.siblings or b.siblings, .sibling_descendants = a.sibling_descendants or b.sibling_descendants };
+            const descendants = a.descendants or b.descendants;
+            return .{
+                .descendants = descendants,
+                .children = if (descendants) 0 else @max(a.children, b.children),
+                .siblings = a.siblings or b.siblings,
+                .sibling_descendants = a.sibling_descendants or b.sibling_descendants,
+            };
+        }
+
+        /// The reach of the compound left of `combinator`, where `right` is the
+        /// reach of the compound right of it. What is right of a descendant or
+        /// child combinator lies in the left element's subtree — also the
+        /// siblings a later combinator reaches, which are children of the same
+        /// parent; what is right of a sibling combinator lies in the subtrees of
+        /// the left element's following siblings, none of it in its own.
+        fn leftOf(right: Reach, combinator: Combinator) Reach {
+            return switch (combinator) {
+                .next_sibling, .subsequent_sibling => .{
+                    .siblings = true,
+                    .sibling_descendants = right.sibling_descendants or right.descendants or right.children != 0,
+                },
+                .child => if (right.descendants or right.sibling_descendants or right.children == std.math.maxInt(u8))
+                    .{ .descendants = true }
+                else
+                    .{ .children = right.children + 1 },
+                else => .{ .descendants = true },
+            };
         }
     };
     const Right = Reach;
@@ -687,14 +727,7 @@ pub const InvalidationFeatures = struct {
         var right = outer_right;
         while (true) {
             const start = data[trailing_idx].trailing.compound_selector_start;
-            if (trailing_idx != last_trailing) switch (data[trailing_idx].trailing.combinator) {
-                .next_sibling, .subsequent_sibling => {
-                    right.siblings = true;
-                    // A descendant combinator further right.
-                    if (right.descendants) right.sibling_descendants = true;
-                },
-                else => right.descendants = true,
-            };
+            if (trailing_idx != last_trailing) right = right.leftOf(data[trailing_idx].trailing.combinator);
             // The combinator to its left.
             const after_sibling = start > first_compound and switch (data[start - 1].trailing.combinator) {
                 .next_sibling, .subsequent_sibling => true,
