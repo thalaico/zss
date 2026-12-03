@@ -65,6 +65,7 @@ const unresolved = std.math.minInt(Unit);
 /// `skip`) at content width `content_w`. Returns the root's auto content
 /// height.
 pub fn layoutBfc(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id, root: Subtree.Size, skip: Subtree.Size, content_w: Unit) Unit {
+    @import("./reuse.zig").noteLaidOutAgain(&layout.reuse_state, subtree_id, root, skip);
     const tops = layout.allocator.alloc(Unit, skip) catch return 0;
     defer layout.allocator.free(tops);
     @memset(tops, unresolved);

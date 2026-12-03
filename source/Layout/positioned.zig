@@ -65,6 +65,11 @@ fn visit(
     cb: Cb,
     viewport: Cb,
 ) void {
+    // A range taken over from the previous layout (`reuse.zig`): its
+    // out-of-flow boxes have their containing blocks in it, and with them the
+    // sizes and positions that layout gave them.
+    const taken = &layout.reuse_state.range_roots;
+    if (layout.reuse_state.active and taken.count() != 0 and taken.contains(.{ .subtree = subtree_id, .index = index })) return;
     const block_type = view.items(.type)[index];
     const out_of_flow = view.items(.out_of_flow)[index];
     if (out_of_flow and block_type == .block) place(layout, view, subtree_id, index, parent, parent_content, cb, viewport);

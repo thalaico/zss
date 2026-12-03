@@ -95,7 +95,7 @@ pub fn pushInitial(b: *Builder, box_tree: *BoxTree, ref: BlockRef) !Id {
         .num_nones = 0,
     };
     b.parentables.top = .{ .index = index };
-    return (try b.newStackingContext(index, 0, box_tree, ref)).?;
+    return (try b.newStackingContext(index, 0, true, box_tree, ref)).?;
 }
 
 pub fn push(b: *Builder, allocator: Allocator, ty: Type, box_tree: *BoxTree, ref: BlockRef) !?Id {
@@ -141,7 +141,7 @@ pub fn push(b: *Builder, allocator: Allocator, ty: Type, box_tree: *BoxTree, ref
         .parentable = parentable,
         .num_nones = 0,
     });
-    return b.newStackingContext(index, z_index, box_tree, ref);
+    return b.newStackingContext(index, z_index, parentable, box_tree, ref);
 }
 
 /// If the return value is not null, caller must eventually follow up with a call to `setBlock`.
@@ -152,7 +152,7 @@ pub fn pushWithoutBlock(b: *Builder, allocator: Allocator, ty: Type, box_tree: *
     return id_opt;
 }
 
-fn newStackingContext(b: *Builder, index: Size, z_index: ZIndex, box_tree: *BoxTree, ref: BlockRef) !?Id {
+fn newStackingContext(b: *Builder, index: Size, z_index: ZIndex, parentable: bool, box_tree: *BoxTree, ref: BlockRef) !?Id {
     const id: Id = @enumFromInt(b.next_id);
     try box_tree.sct.list.insert(
         box_tree.allocator,
@@ -161,6 +161,7 @@ fn newStackingContext(b: *Builder, index: Size, z_index: ZIndex, box_tree: *BoxT
             .skip = 1,
             .id = id,
             .z_index = z_index,
+            .parentable = parentable,
             .ref = ref,
             .ifcs = .empty,
         },

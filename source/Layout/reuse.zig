@@ -23,9 +23,20 @@
 //!   them (`relayout.zig`, `intrinsic.zig`);
 //! - no float is in its block formatting context, now or in the previous
 //!   layout (`bfc.zig` lays such contexts out again);
-//! - its range holds no stacking context, positioned box or float (their
-//!   registries — `StackingContextTreeBuilder`, `AbsoluteContainingBlocks`
-//!   — are per layout; taking those over is not supported yet).
+//! - its range holds no float and no out-of-flow box that leaves it: a
+//!   fixed-position box (its containing block is the viewport, its static
+//!   position the document's) or an absolutely positioned box whose
+//!   containing block — its nearest positioned ancestor — is not in the
+//!   range. An out-of-flow box whose containing block is in the range has
+//!   the size and position the previous layout gave it (`positioned.run`
+//!   passes over ranges taken over: `State.range_roots`). Its static
+//!   position is gone by then (the `offset` it was kept in is part of its
+//!   final position), so nothing may lay such a range out again: when a
+//!   float comes into its formatting context after it was taken — the one
+//!   thing that does, `bfc.layoutBfc` — the layout is `State.stale` and the
+//!   host makes a new one without the previous layout.
+//! The stacking contexts of a range are made again in the new tree in the
+//! order box generation would make them (`takeBlocks`).
 //! A parent places its children after generating them
 //! (`flow.offsetChildBlocks`, which only writes their offsets), so the
 //! element's position follows its new siblings.
@@ -227,6 +238,14 @@ pub const State = struct {
     node_range: std.ArrayListUnmanaged(u32) = .empty,
     /// By old IFC id: 1 + the index of the range it was taken with.
     ifc_range: std.ArrayListUnmanaged(u32) = .empty,
+    /// The root blocks of the ranges taken over, in the new tree, and whether
+    /// the range holds an out-of-flow box.
+    range_roots: std.AutoHashMapUnmanaged(BlockRef, bool) = .empty,
+    /// A range with an out-of-flow box was laid out again after it was taken
+    /// (`noteLaidOutAgain`): the box tree is not the layout of the document.
+    stale: bool = false,
+    /// By the id of a stacking context of the previous tree: its index there.
+    context_index: std.ArrayListUnmanaged(BoxTree.StackingContextTree.Size) = .empty,
 
     pub const Range = struct { root: NodeId, block: BlockRef };
 
@@ -234,6 +253,8 @@ pub const State = struct {
         state.ranges.deinit(allocator);
         state.node_range.deinit(allocator);
         state.ifc_range.deinit(allocator);
+        state.range_roots.deinit(allocator);
+        state.context_index.deinit(allocator);
         state.taken_ifcs.deinit(allocator);
         state.new_ifc.deinit(allocator);
         state.taken_subtrees.deinit(allocator);
@@ -242,6 +263,12 @@ pub const State = struct {
 
     pub fn begin(state: *State, allocator: Allocator, previous: *const BoxTree, node_count: usize) !void {
         state.ranges.clearRetainingCapacity();
+        state.range_roots.clearRetainingCapacity();
+        state.stale = false;
+        // (Ids are given out in order, one per context: `StackingContextTreeBuilder`.)
+        const context_ids = previous.sct.view().items(.id);
+        try state.context_index.resize(allocator, context_ids.len);
+        for (context_ids, 0..) |id, i| state.context_index.items[@intFromEnum(id)] = @intCast(i);
         try state.node_range.resize(allocator, node_count);
         @memset(state.node_range.items, 0);
         try state.ifc_range.resize(allocator, previous.ifcs.items.len);
@@ -393,7 +420,11 @@ pub fn tryReuse(box_gen: *BoxGen, node: NodeId, box_style: BoxTree.BoxStyle) !bo
     if (old_cb[0] != cb.width or old_cb[1] != (cb.height orelse -1)) return false;
 
     // No floats in its block formatting context (that of the nearest BFC
-    // root among its ancestors, as `BoxGen.markFloat` finds it).
+    // root among its ancestors, as `BoxGen.markFloat` finds it), nor in the
+    // formatting contexts around that one: a block-level BFC root beside
+    // floats is narrowed to the space they leave and its content laid out
+    // again at that width (`bfc.zig`, CSS 2.1 §9.5), so what is in it has
+    // the width of the floats of the layout before.
     {
         var i: usize = infos.rest.items.len + 1;
         while (i > 1) {
@@ -407,12 +438,12 @@ pub fn tryReuse(box_gen: *BoxGen, node: NodeId, box_style: BoxTree.BoxStyle) !bo
             };
             if (state.taken_subtrees.items[@intFromEnum(root_ref.subtree)]) return false;
             if (previous.getSubtree(root_ref.subtree).view().items(.bfc_floats)[root_ref.index]) return false;
-            break;
         }
     }
 
     const skip = old_view.items(.skip)[ref.index];
-    const range_ifcs = selfContainedIfcCount(previous, old_view, ref.index, skip) orelse return false;
+    var holds_out_of_flow = false;
+    const range_ifcs = selfContainedIfcCount(previous, old_view, ref.index, skip, false, &holds_out_of_flow) orelse return false;
 
     const new_tree = layout.box_tree.ptr;
     const new_subtree = new_tree.getSubtree(box_gen.currentSubtree());
@@ -433,6 +464,7 @@ pub fn tryReuse(box_gen: *BoxGen, node: NodeId, box_style: BoxTree.BoxStyle) !bo
     }
     const delta: i32 = @as(i32, @intCast(start)) - @as(i32, ref.index);
     try state.ranges.append(layout.allocator, .{ .root = node, .block = .{ .subtree = new_subtree.id, .index = @intCast(start) } });
+    try state.range_roots.put(layout.allocator, .{ .subtree = new_subtree.id, .index = @intCast(start) }, holds_out_of_flow);
     // Reserved once, sparing the lists' growth copies.
     try new_tree.ifcs.ensureUnusedCapacity(allocator, range_ifcs);
     try box_gen.sct_builder.reserveIfcs(new_tree, range_ifcs);
@@ -447,27 +479,57 @@ pub fn tryReuse(box_gen: *BoxGen, node: NodeId, box_style: BoxTree.BoxStyle) !bo
 }
 
 /// The number of IFCs in the blocks [index, index + skip) of `view` and
-/// the subtrees their proxies reach, or null if they hold a stacking
-/// context, positioned box or float.
-fn selfContainedIfcCount(previous: *const BoxTree, view: Subtree.View, index: Subtree.Size, skip: Subtree.Size) ?usize {
+/// the subtrees their proxies reach, or null if the range is not
+/// self-contained: it holds a float, a fixed-position box, or an absolutely
+/// positioned box whose containing block (CSS 2.1 §10.1 rule 4: the nearest
+/// positioned ancestor) is outside it. `inside_cb`: the blocks are inside a
+/// positioned box of the range (a subtree reached through a proxy).
+/// `holds_out_of_flow` is set when the range has an out-of-flow box.
+fn selfContainedIfcCount(previous: *const BoxTree, view: Subtree.View, index: Subtree.Size, skip: Subtree.Size, inside_cb: bool, holds_out_of_flow: *bool) ?usize {
     const types = view.items(.type);
-    const contexts = view.items(.stacking_context);
+    const skips = view.items(.skip);
     const cbs = view.items(.creates_absolute_cb);
     const out_of_flow = view.items(.out_of_flow);
+    const fixed = view.items(.fixed_position);
     const floats = view.items(.float_side);
     var ifcs: usize = 0;
+    // Blocks are in tree order: a positioned block met earlier whose
+    // descendants end after `i` is an ancestor of `i`.
+    var cb_until: usize = 0;
     for (index..index + skip) |i| {
-        if (contexts[i] != null or cbs[i] or out_of_flow[i] or floats[i] != .none) return null;
+        if (floats[i] != .none or fixed[i]) return null;
+        if (out_of_flow[i]) {
+            if (!(inside_cb or i < cb_until)) return null;
+            holds_out_of_flow.* = true;
+        }
+        if (cbs[i]) cb_until = @max(cb_until, i + skips[i]);
         switch (types[i]) {
             .block => {},
             .ifc_container => ifcs += 1,
             .subtree_proxy => |id| {
                 const child = previous.getSubtree(id);
-                ifcs += selfContainedIfcCount(previous, child.view(), 0, child.size()) orelse return null;
+                ifcs += selfContainedIfcCount(previous, child.view(), 0, child.size(), inside_cb or i < cb_until, holds_out_of_flow) orelse return null;
             },
         }
     }
     return ifcs;
+}
+
+/// The blocks [root, root + skip) of a subtree are laid out again after box
+/// generation made them (a block formatting context that came to hold a
+/// float): a range with an out-of-flow box taken over among them makes the
+/// layout stale — the box's static position is no longer known.
+pub fn noteLaidOutAgain(state: *State, subtree: Subtree.Id, root: Subtree.Size, skip: Subtree.Size) void {
+    if (state.stale or state.range_roots.count() == 0) return;
+    var it = state.range_roots.iterator();
+    while (it.next()) |kv| {
+        if (!kv.value_ptr.*) continue;
+        const ref = kv.key_ptr.*;
+        if (ref.subtree == subtree and ref.index >= root and ref.index - root < skip) {
+            state.stale = true;
+            return;
+        }
+    }
 }
 
 /// Renumber what the blocks [start, start + count) of `subtree` (copied
@@ -482,11 +544,37 @@ fn takeBlocks(box_gen: *BoxGen, previous: *BoxTree, old_subtree: Subtree.Id, sub
     const types = view.items(.type);
     const nodes = view.items(.node);
     const backgrounds = view.items(.background);
+    const contexts = view.items(.stacking_context);
+    const skips = view.items(.skip);
     if (std.mem.indexOfScalar(bool, view.items(.collapsed_borders)[start..][0..count], true) != null) {
         new_tree.has_collapsed_borders = true;
     }
+    // The stacking contexts of the range are made again as box generation
+    // makes them: one is pushed with its block and popped after the block's
+    // last descendant, so each lands in the new tree under the context it
+    // would be generated in, after the contexts of its z-index made before.
+    // `open`: where the blocks of the contexts pushed here end.
+    const old_contexts = previous.sct.view();
+    var open: std.ArrayListUnmanaged(usize) = .empty;
+    defer open.deinit(layout.allocator);
+    errdefer for (open.items) |_| box_gen.sct_builder.pop(new_tree);
     for (start..start + count) |i| {
         const here: BlockRef = .{ .subtree = subtree.id, .index = @intCast(i) };
+        while (open.items.len > 0 and open.items[open.items.len - 1] <= i) {
+            _ = open.pop();
+            box_gen.sct_builder.pop(new_tree);
+        }
+        if (contexts[i]) |old_id| {
+            const old_index = state.context_index.items[@intFromEnum(old_id)];
+            const z_index = old_contexts.items(.z_index)[old_index];
+            const ty: BoxGen.StackingContextTreeBuilder.Type = if (old_contexts.items(.parentable)[old_index])
+                .{ .parentable = z_index }
+            else
+                .{ .non_parentable = z_index };
+            try open.ensureUnusedCapacity(layout.allocator, 1);
+            contexts[i] = (try box_gen.sct_builder.push(layout.allocator, ty, new_tree, here)).?;
+            open.appendAssumeCapacity(i + skips[i]);
+        }
         switch (types[i]) {
             .block => {},
             .ifc_container => |old_id| {
@@ -498,7 +586,7 @@ fn takeBlocks(box_gen: *BoxGen, previous: *BoxTree, old_subtree: Subtree.Id, sub
                 state.ifc_range.items[@intFromEnum(old_id)] = @intCast(state.ranges.items.len);
                 ifc.id = @enumFromInt(new_id_int);
                 ifc.parent_block = here;
-                if (delta != 0 and ifc.has_inline_blocks) shiftInlineBlocks(ifc, delta);
+                if (delta != 0 and (ifc.has_inline_blocks or ifc.has_out_of_flow)) shiftInlineBlocks(ifc, delta);
                 try box_gen.sct_builder.addIfc(new_tree, ifc.id);
                 types[i] = .{ .ifc_container = ifc.id };
             },
@@ -536,6 +624,7 @@ fn takeBlocks(box_gen: *BoxGen, previous: *BoxTree, old_subtree: Subtree.Id, sub
             background.images = handle;
         }
     }
+    while (open.pop()) |_| box_gen.sct_builder.pop(new_tree);
 }
 
 /// An IFC's inline-block and out-of-flow glyphs name their block by index

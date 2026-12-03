@@ -654,6 +654,10 @@ pub const InlineFormattingContext = struct {
     has_visible_content: bool = false,
     /// The glyphs include inline-block glyphs (`Special.Kind.InlineBlock`).
     has_inline_blocks: bool = false,
+    /// Some special glyph is the static position of an out-of-flow box
+    /// (`OutOfFlowInline` / `OutOfFlowBlock`): with `has_inline_blocks`, what tells a
+    /// reuse that glyphs of this context name blocks by index (`reuse.takeBlocks`).
+    has_out_of_flow: bool = false,
 
     /// Longest line-box length produced by splitIntoLineBoxes — i.e. the
     /// max-content width of this IFC. Stored so that consumers needing the
@@ -917,6 +921,10 @@ pub const StackingContext = struct {
     id: StackingContextTree.Id,
     /// The z-index of this stacking context.
     z_index: ZIndex,
+    /// Whether stacking contexts made inside it are its children
+    /// (`StackingContextTreeBuilder.Type`); `Layout/reuse.zig` makes a context
+    /// of a box it takes over again from this.
+    parentable: bool,
     /// The block box that created this stacking context.
     ref: BlockRef,
     /// The list of inline formatting contexts contained within this stacking context.

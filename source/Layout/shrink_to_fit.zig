@@ -64,7 +64,6 @@ pub const Context = struct {
                 width_clamped: Unit,
                 used: BlockUsedSizes,
                 stacking_context_id: ?StackingContextTree.Id,
-                // absolute_containing_block_id: ?Layout.Absolute.ContainingBlock.Id,
             },
             flow_normal: FlowNormal,
             ifc: struct {
@@ -117,7 +116,6 @@ pub const Context = struct {
                     .width_clamped = undefined,
                     .used = sizes,
                     .stacking_context_id = undefined,
-                    // .absolute_containing_block_id = undefined,
                 },
             },
         });
@@ -136,7 +134,6 @@ pub const Context = struct {
         node: NodeId,
         sizes: BlockUsedSizes,
         stacking_context_id: ?StackingContextTree.Id,
-        // absolute_containing_block_id: ?Layout.Absolute.ContainingBlock.Id,
     ) !void {
         const index = try ctx.appendObject(allocator, .{
             .skip = undefined,
@@ -147,7 +144,6 @@ pub const Context = struct {
                     .width_clamped = undefined,
                     .used = sizes,
                     .stacking_context_id = stacking_context_id,
-                    // .absolute_containing_block_id = absolute_containing_block_id,
                 },
             },
         });
@@ -536,7 +532,6 @@ fn popFlowBlock(box_gen: *BoxGen, ctx: *RealizeObjectsContext, object_tree_slice
         data.width_clamped,
         data.used,
         data.stacking_context_id,
-        // data.absolute_containing_block_id,
         node,
     );
 }

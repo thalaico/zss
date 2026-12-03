@@ -188,6 +188,20 @@ const OtVarAxisInfo = extern struct {
     reserved: c_uint,
 };
 extern fn hb_ot_var_find_axis_info(face: ?*hb.hb_face_t, axis_tag: hb.hb_tag_t, axis_info: *OtVarAxisInfo) hb.hb_bool_t;
+// hb-ot-metrics.h: the `MVAR` delta of a metric at the font's variations, in font units.
+extern fn hb_ot_metrics_get_variation(font: ?*hb.hb_font_t, metrics_tag: hb.hb_tag_t) f32;
+const xhgt_tag: hb.hb_tag_t = (@as(u32, 'x') << 24) | (@as(u32, 'h') << 16) | (@as(u32, 'g') << 8) | 't';
+const os2_tag: hb.hb_tag_t = (@as(u32, 'O') << 24) | (@as(u32, 'S') << 16) | (@as(u32, '/') << 8) | '2';
+
+/// `sxHeight` of the font file's OS/2 table (version 2 and later), or 0.
+fn fileXHeight(font: *hb.hb_font_t) i32 {
+    const blob = hb.hb_face_reference_table(hb.hb_font_get_face(font), os2_tag);
+    defer hb.hb_blob_destroy(blob);
+    var len: c_uint = 0;
+    const data: [*]const u8 = @ptrCast(hb.hb_blob_get_data(blob, &len) orelse return 0);
+    if (len < 88 or std.mem.readInt(u16, data[0..2], .big) < 2) return 0;
+    return std.mem.readInt(i16, data[86..88], .big);
+}
 
 // ftmm.h, declared here (the HarfBuzz imports include only FT_FREETYPE_H).
 extern fn FT_Set_Var_Blend_Coordinates(face: hb.FT_Face, num_coords: hb.FT_UInt, coords: ?[*]const hb.FT_Fixed) hb.FT_Error;
@@ -901,17 +915,41 @@ pub const LineMetrics = struct {
     x_height: f32 = 0,
 };
 
-pub fn lineMetrics(fonts: *const Fonts, handle: Handle, font_size_px: f32) LineMetrics {
+///
+/// A variable face's metrics are those of an instance (the `MVAR` table moves the
+/// x-height, the ascender and the descender with the axes, and FreeType applies it
+/// to the face when its coordinates are set): the instance of the element's weight
+/// on the face its text takes for U+0020 (`faceFor`), the default instance when
+/// that is another face. The face is set to it here — it keeps whatever instance a
+/// hinted advance (`hintedAdvance`) or an earlier call left, and the metrics of a
+/// box then depended on the text shaped before it.
+/// The x-height is not read from the FreeType face: FreeType writes a metric of the
+/// OS/2 table only when its delta is not zero (`tt_apply_mvar`), so a face set back
+/// to an instance without a delta keeps the x-height of the instance before
+/// (measured: five values for one face and weight in a load of nextjs.org). It is
+/// the file's `sxHeight` plus the `xhgt` delta at the instance, rounded to a font
+/// unit as FreeType rounds it.
+pub fn lineMetrics(fonts: *const Fonts, handle: Handle, font_size_px: f32, chain: []const types.FontFamily, weight: types.FontWeight, style: types.FontStyle) LineMetrics {
     const entry = fonts.entryFor(handle) orelse return .{};
     const face = entry.ft_face;
     if (face.*.units_per_EM == 0) return .{};
+    var x_height_units: i32 = fileXHeight(entry.hb_font);
+    if (face.*.face_flags & hb.FT_FACE_FLAG_MULTIPLE_MASTERS != 0) {
+        var fixed: [16]hb.FT_Fixed = undefined;
+        var n: usize = 0;
+        if (fonts.faceFor(chain, handle, weight, style, ' ')) |choice| if (choice.ft_face == face) {
+            setWeightVariation(choice.hb_font, choice.wght);
+            var len: c_uint = 0;
+            const coords = hb.hb_font_get_var_coords_normalized(choice.hb_font, &len);
+            n = @min(len, fixed.len);
+            // HarfBuzz's normalized coordinates are 2.14, FreeType's 16.16.
+            for (0..n) |i| fixed[i] = @as(hb.FT_Fixed, coords[i]) << 2;
+            if (x_height_units > 0) x_height_units += @intFromFloat(@floor(hb_ot_metrics_get_variation(choice.hb_font, xhgt_tag) + 0.5));
+        };
+        _ = FT_Set_Var_Blend_Coordinates(face, @intCast(n), if (n == 0) null else &fixed);
+    }
     const scale = font_size_px / @as(f32, @floatFromInt(face.*.units_per_EM));
     const line_gap: i32 = @as(i32, face.*.height) - @as(i32, face.*.ascender) + @as(i32, face.*.descender);
-    var x_height_units: i32 = 0;
-    if (FT_Get_Sfnt_Table(face, FT_SFNT_OS2)) |os2_ptr| {
-        const os2: *const TT_OS2_XHeight = @ptrCast(@alignCast(os2_ptr));
-        if (os2.version >= 2) x_height_units = os2.sxHeight;
-    }
     if (x_height_units <= 0) {
         const x_index = hb.FT_Get_Char_Index(face, 'x');
         if (x_index != 0 and hb.FT_Load_Glyph(face, x_index, hb.FT_LOAD_NO_SCALE) == 0) {

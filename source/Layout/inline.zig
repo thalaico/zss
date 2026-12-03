@@ -618,6 +618,7 @@ pub fn outOfFlowElement(box_gen: *BoxGen, node: NodeId, inner_block: BoxTree.Box
         .@"inline", .inline_block, .inline_flex, .inline_grid => true,
         else => false,
     };
+    ifc.ptr.has_out_of_flow = true;
     if (inline_level) {
         try layout.box_tree.appendSpecialGlyph(ifc.ptr, .OutOfFlowInline, ref.index);
     } else {
@@ -662,7 +663,7 @@ fn setInlineBoxMetrics(layout: *Layout, ifc: *Ifc, index: Ifc.Size, font: anytyp
         .none => .invalid,
     };
     const size = font.font_size.px_val();
-    const m = layout.inputs.fonts.lineMetrics(handle, size);
+    const m = layout.inputs.fonts.lineMetrics(handle, size, layout.computer.env.fontChain(font.font_chain), font.font_weight, font.font_style);
     const ascent: Unit = zss.math.unitsFromFloat(m.ascent * upp);
     const descent: Unit = zss.math.unitsFromFloat(m.descent * upp);
     const content: Unit = ascent +| descent;
