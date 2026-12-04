@@ -435,6 +435,14 @@ pub const IntrinsicFlags = struct {
         /// of a box without content — `inline_size`: its min- / max-content inline
         /// sizes; `size`: its `auto` block size too.
         contain: values.types.ContainerType = .normal,
+        /// The element skips its contents (CSS Contain 2 §4, `content-visibility:
+        /// hidden`): size containment (`contain` = `size`) and layout, style and
+        /// paint containment — an independent formatting context, the containing
+        /// block of its absolutely positioned and fixed-position descendants, a
+        /// stacking context, its contents' overflow is ink overflow. The contents
+        /// are laid out (script may ask where they are, as in Chromium) but not
+        /// painted and not hit (the host).
+        skips_contents: bool = false,
 
         pub const Width = enum(u3) {
             auto,

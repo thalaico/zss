@@ -525,6 +525,7 @@ pub fn solveAllSizesIn(
     sizes.was_auto_inline_size = false;
     sizes.intrinsic = intrinsicFlags(computer.env, specified_sizes);
     sizes.intrinsic.contain = containment(computer);
+    sizes.intrinsic.skips_contents = skipsContents(computer);
     sizes.percent_width = percentWidth(computer.env, specified_sizes);
     sizes.specified_margins = specifiedMargins(computer.env, specified_sizes);
     const env = computer.env;
@@ -1279,11 +1280,24 @@ pub fn solveUsedWidth(width: Unit, min_width: Unit, max_width: Unit) Unit {
 /// Sizing 4 §4.2).
 /// The size containment `container-type` gives the box of the current node (CSS
 /// Conditional 5 §5.1), by its computed `display` (`ContainerType.containment`).
+/// An element that skips its contents (CSS Contain 2 §4, `content-visibility:
+/// hidden`) has size containment on both axes.
 pub fn containment(computer: *const StyleComputer) zss.values.types.ContainerType {
     const specified = computer.getSpecifiedValue(.box_gen, .box_style);
-    if (specified.container_type == .normal) return .normal;
+    if (specified.container_type == .normal and specified.content_visibility == .visible) return .normal;
     const display = if (computer.getComputedValue(.box_gen, .box_style)) |computed| computed.display else specified.display;
+    if (specified.content_visibility == .hidden) return zss.values.types.ContainerType.size.containment(display);
     return specified.container_type.containment(display);
+}
+
+/// Whether the current node skips its contents (CSS Contain 2 §4 `hidden`; the
+/// property applies to elements for which size containment can apply: not to a
+/// table, an internal table box or a non-atomic inline box).
+pub fn skipsContents(computer: *const StyleComputer) bool {
+    const specified = computer.getSpecifiedValue(.box_gen, .box_style);
+    if (specified.content_visibility == .visible) return false;
+    const display = if (computer.getComputedValue(.box_gen, .box_style)) |computed| computed.display else specified.display;
+    return zss.values.types.ContainerType.size.containment(display) == .size;
 }
 
 pub fn solveUsedHeight(sizes: BlockUsedSizes, width: Unit, content_height: Unit) Unit {

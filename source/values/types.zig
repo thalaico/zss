@@ -165,6 +165,15 @@ pub const BoxSizing = enum {
 /// `container-type` (CSS Conditional 5 §5.1): `normal`, or the axes the element is a
 /// query container for container size queries on. `inline_size` and `size` apply size
 /// containment on those axes and make the box an independent formatting context.
+/// `content-visibility` (CSS Contain 2 §4). `auto` is not parsed: whether an
+/// element is relevant to the user is not computed yet.
+pub const ContentVisibility = enum {
+    visible,
+    /// The element skips its contents (§4: size, layout, style and paint
+    /// containment; its contents are not painted and not hit).
+    hidden,
+};
+
 pub const ContainerType = enum {
     normal,
     inline_size,

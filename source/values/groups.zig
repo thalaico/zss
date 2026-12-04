@@ -358,6 +358,7 @@ pub const BoxStyle = struct {
     vertical_align: types.VerticalAlign,
     container_type: types.ContainerType,
     container_name: types.ContainerNames,
+    content_visibility: types.ContentVisibility,
 
     pub const initial_values = BoxStyle{
         .display = .@"inline",
@@ -386,6 +387,7 @@ pub const BoxStyle = struct {
         .vertical_align = .baseline,
         .container_type = .normal,
         .container_name = .none,
+        .content_visibility = .visible,
     };
 };
 

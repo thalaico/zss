@@ -554,6 +554,13 @@ pub fn @"aspect-ratio"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(
     return .{ .content_width = .{ .aspect_ratio = .{ .declared = value } } };
 }
 
+pub fn @"content-visibility"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"content-visibility") {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.contentVisibility(ctx) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .box_style = .{ .content_visibility = .{ .declared = value } } };
+}
+
 pub fn @"container-type"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"container-type") {
     ctx.initDecl(declaration_index);
     const value = values.parse.containerType(ctx) orelse return null;

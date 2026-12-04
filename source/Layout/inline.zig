@@ -1676,6 +1676,7 @@ fn inlineBlockSolveSizes(
     used.was_auto_inline_size = false;
     used.intrinsic = flow.intrinsicFlags(env, specified);
     used.intrinsic.contain = flow.containment(computer);
+    used.intrinsic.skips_contents = flow.skipsContents(computer);
     used.percent_width = flow.percentWidth(env, specified);
     used.specified_margins = flow.specifiedMargins(env, specified);
 
@@ -3001,6 +3002,9 @@ pub fn splitIntoLineBoxes(
 /// item), synthesized from the item's bottom border edge when the item has
 /// none.
 fn inlineBlockBaseline(layout: *Layout, subtree: Subtree.View, index: Subtree.Size) ?Unit {
+    // CSS Contain 2 §3.3: a layout containment box (one that skips its contents,
+    // §4) is treated as having no baseline.
+    if (subtree.items(.intrinsic)[index].skips_contents) return null;
     if (subtree.items(.node)[index]) |node| {
         if (form_controls.baseline(layout, node, subtree.items(.box_offsets)[index])) |b| return b;
     }

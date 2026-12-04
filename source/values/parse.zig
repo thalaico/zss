@@ -1164,6 +1164,13 @@ pub fn aspectRatio(ctx: *Context) ?types.AspectRatio {
 }
 
 /// `container-type` (CSS Conditional 5 §5.1): normal | size | inline-size.
+pub fn contentVisibility(ctx: *Context) ?types.ContentVisibility {
+    return keyword(ctx, types.ContentVisibility, &.{
+        .{ "visible", .visible },
+        .{ "hidden", .hidden },
+    });
+}
+
 pub fn containerType(ctx: *Context) ?types.ContainerType {
     return keyword(ctx, types.ContainerType, &.{
         .{ "normal", .normal },

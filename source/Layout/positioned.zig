@@ -87,7 +87,10 @@ fn visit(
         .y = origin.y +| offset.y +| insets.y +| bo.border_pos.y,
     };
     const content: math.Vector = .{ .x = border_origin.x +| bo.content_pos.x, .y = border_origin.y +| bo.content_pos.y };
-    const transformed = block_type == .block and view.items(.intrinsic)[index].transformed;
+    // A transform (CSS Transforms 1 §2) and layout / paint containment (CSS Contain 2
+    // §3.3, §3.5: an element that skips its contents) make the containing block of
+    // fixed-position descendants too.
+    const transformed = block_type == .block and (view.items(.intrinsic)[index].transformed or view.items(.intrinsic)[index].skips_contents);
     const positioned = block_type == .block and (out_of_flow or view.items(.creates_absolute_cb)[index] or transformed);
     const child_cb: Cb = if (positioned) blk: {
         const borders = view.items(.borders)[index];

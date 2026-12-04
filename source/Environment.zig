@@ -64,6 +64,11 @@ free_pseudo_values: std.ArrayListUnmanaged(usize) = .empty,
 markers: std.AutoHashMapUnmanaged(usize, Marker) = .empty,
 /// The UA declaration blocks of markers (`zss.counters`), parsed once.
 marker_ua_blocks: ?[4]zss.Declarations.Block = null,
+/// The box tree of each `details` element (HTML §15.5.4, `zss.details`), by the
+/// element's value: its summary and its ::details-content node.
+details: std.AutoHashMapUnmanaged(usize, Details) = .empty,
+/// The UA declaration blocks of `zss.details`, parsed once.
+details_ua_blocks: ?[4]zss.Declarations.Block = null,
 next_url_id: ?UrlId.Int,
 urls_to_images: std.AutoArrayHashMapUnmanaged(UrlId, zss.Images.Handle),
 /// The text of a declaration's `url()`, as written (the host records and resolves it):
@@ -261,6 +266,7 @@ pub fn deinit(env: *Environment) void {
     env.pseudo_links.deinit(env.allocator);
     env.free_pseudo_values.deinit(env.allocator);
     env.markers.deinit(env.allocator);
+    env.details.deinit(env.allocator);
     env.ids_to_nodes.deinit(env.allocator);
     env.nodes_to_ids.deinit(env.allocator);
     // Free the class name slices stored in nodes_to_classes, then the map itself.
@@ -1258,7 +1264,23 @@ pub const PseudoLink = struct {
     /// pseudo-element (for its content text node).
     parent: NodeId,
     child: ?NodeId,
-    kind: enum { before, after, marker, text },
+    kind: Kind,
+
+    pub const Kind = enum { before, after, marker, text, details_content, default_summary };
+};
+
+/// What HTML §15.5.4's shadow tree of a `details` element makes of its children:
+/// the first slot takes its first `summary` child (else holds the default
+/// summary), the second — the ::details-content — the other children.
+pub const Details = struct {
+    /// The ::details-content node (`display: block`, and `content-visibility:
+    /// hidden` while the element is not open).
+    content: NodeId,
+    /// The element's first `summary` child.
+    summary: ?NodeId,
+    /// The default summary, when it has none: a pseudo node with a text child.
+    default_summary: ?NodeId,
+    open: bool,
 };
 
 /// A ::marker box's contents (CSS Lists 3 §2.1).
@@ -1306,29 +1328,71 @@ pub fn isPseudoElement(env: *const Environment, node: NodeId) bool {
 /// The first child of `node` in the box tree's view of the document: its
 /// ::marker, its ::before, then its children, then its ::after (CSS Pseudo 4
 /// §2.6, CSS Lists 3 §2: the marker comes before ::before).
+/// A `details` element's children are its summary (or the default summary) and
+/// its ::details-content, which holds the others (HTML §15.5.4, `zss.details`).
 pub fn boxFirstChild(env: *const Environment, node: NodeId) ?NodeId {
     if (env.getNodeProperty(.replaced, node) != .no) return null;
-    if (env.pseudoLink(node)) |link| return link.child;
+    if (env.pseudoLink(node)) |link| switch (link.kind) {
+        .details_content => return env.slottedAfter(link.parent, null),
+        // A list item: its ::marker first.
+        .default_summary => return env.pseudo_nodes.get(.{ .node = node, .pseudo = .marker }) orelse link.child,
+        else => return link.child,
+    };
     if (env.markers.count() != 0) if (env.pseudo_nodes.get(.{ .node = node, .pseudo = .marker })) |m| return m;
     return env.boxChildAfterMarker(node);
 }
 
 fn boxChildAfterMarker(env: *const Environment, node: NodeId) ?NodeId {
     if (env.pseudo_nodes.get(.{ .node = node, .pseudo = .before })) |before| return before;
-    return node.firstChild(env) orelse env.pseudo_nodes.get(.{ .node = node, .pseudo = .after });
+    return env.flatFirstChild(node) orelse env.pseudo_nodes.get(.{ .node = node, .pseudo = .after });
+}
+
+/// The first child of `node` in the flat tree as boxes see it (after ::before).
+fn flatFirstChild(env: *const Environment, node: NodeId) ?NodeId {
+    if (env.pseudoLink(node)) |link| return link.child;
+    if (env.details.count() != 0) if (env.details.get(node.value)) |d| return d.summary orelse d.default_summary orelse d.content;
+    return node.firstChild(env);
+}
+
+/// The next child of `details` after `after` (from its first when null) that
+/// its ::details-content holds: any but its summary.
+fn slottedAfter(env: *const Environment, details: NodeId, after: ?NodeId) ?NodeId {
+    const d = env.details.get(details.value) orelse return null;
+    var n = if (after) |a| a.nextSibling(env) else details.firstChild(env);
+    while (n) |c| : (n = c.nextSibling(env)) {
+        if (d.summary) |s| if (s.value == c.value and s.group == c.group) continue;
+        return c;
+    }
+    return null;
 }
 
 /// The next sibling of `node` in the box tree's view of the document.
 pub fn boxNextSibling(env: *const Environment, node: NodeId) ?NodeId {
     if (env.pseudoLink(node)) |link| return switch (link.kind) {
         .marker => env.boxChildAfterMarker(link.parent),
-        .before => link.parent.firstChild(env) orelse env.pseudo_nodes.get(.{ .node = link.parent, .pseudo = .after }),
+        .before => env.flatFirstChild(link.parent) orelse env.pseudo_nodes.get(.{ .node = link.parent, .pseudo = .after }),
+        .default_summary => if (env.details.get(link.parent.value)) |d| d.content else null,
+        .details_content => env.pseudo_nodes.get(.{ .node = link.parent, .pseudo = .after }),
         .after, .text => null,
+    };
+    if (env.details.count() != 0) if (node.parent(env)) |p| if (env.details.get(p.value)) |d| {
+        if (d.summary) |s| if (s.value == node.value and s.group == node.group) return d.content;
+        return env.slottedAfter(p, node);
     };
     if (node.nextSibling(env)) |next| return next;
     if (env.pseudo_nodes.count() == 0) return null;
     const parent_node = node.parent(env) orelse return null;
     return env.pseudo_nodes.get(.{ .node = parent_node, .pseudo = .after });
+}
+
+/// The parent of `node` in the box tree's view of the document: a child of a
+/// `details` element other than its summary is in its ::details-content.
+pub fn boxParent(env: *const Environment, node: NodeId) ?NodeId {
+    const parent = node.parent(env) orelse return null;
+    if (env.details.count() == 0 or env.pseudoLink(node) != null) return parent;
+    const d = env.details.get(parent.value) orelse return parent;
+    if (d.summary) |s| if (s.value == node.value and s.group == node.group) return parent;
+    return d.content;
 }
 
 /// Create a node for each ::before / ::after whose cascaded `content`
@@ -1636,6 +1700,26 @@ pub fn discardAllPseudoNodes(env: *Environment) void {
     var it = env.pseudo_nodes.valueIterator();
     while (it.next()) |element| env.freePseudoNode(element.*);
     env.pseudo_nodes.clearRetainingCapacity();
+    var dit = env.details.valueIterator();
+    while (dit.next()) |d| {
+        env.freePseudoNode(d.content);
+        if (d.default_summary) |s| env.freePseudoNode(s);
+    }
+    env.details.clearRetainingCapacity();
+}
+
+/// Remove the nodes `zss.details` made for `element` (no `details` element in the
+/// box tree any more).
+pub fn discardDetails(env: *Environment, element: NodeId) void {
+    const kv = env.details.fetchRemove(element.value) orelse return;
+    env.freePseudoNode(kv.value.content);
+    if (kv.value.default_summary) |s| env.discardDefaultSummary(s);
+}
+
+/// Remove a default summary node and its ::marker.
+pub fn discardDefaultSummary(env: *Environment, node: NodeId) void {
+    env.discardMarkerNode(node);
+    env.freePseudoNode(node);
 }
 
 /// Remove `element`'s ::before / ::after / ::marker nodes (before restyling it,
@@ -1655,6 +1739,15 @@ pub fn discardMarkerNode(env: *Environment, element: NodeId) void {
 /// A new ::marker node for `element`, with a text node holding `text`; its
 /// cascaded values are empty (`zss.counters` sets them).
 pub fn createMarkerNode(env: *Environment, element: NodeId, text: TextId) !NodeId {
+    const node = try env.createPseudoNode(element, .marker, text);
+    try env.pseudo_nodes.put(env.allocator, .{ .node = element, .pseudo = .marker }, node);
+    return node;
+}
+
+/// A new pseudo node of `kind` whose parent is `parent`, with a text child holding
+/// `text` if given; its cascaded values are empty (the caller sets them). The
+/// caller records it (`pseudo_nodes`, `details`).
+pub fn createPseudoNode(env: *Environment, parent: NodeId, kind: PseudoLink.Kind, text: ?TextId) !NodeId {
     const allocator = env.allocator;
     const group = env.pseudo_group orelse blk: {
         const g = try env.addNodeGroup();
@@ -1673,12 +1766,13 @@ pub fn createMarkerNode(env: *Environment, element: NodeId, text: TextId) !NodeI
         @memset(env.cascade_db.node_storage[old..], .{});
     }
     const node: NodeId = .{ .group = group, .value = env.allocPseudoValue() };
-    const text_node: NodeId = .{ .group = group, .value = env.allocPseudoValue() };
-    try env.pseudo_nodes.put(allocator, .{ .node = element, .pseudo = .marker }, node);
-    try env.pseudo_links.put(allocator, node.value, .{ .parent = element, .child = text_node, .kind = .marker });
-    try env.pseudo_links.put(allocator, text_node.value, .{ .parent = node, .child = null, .kind = .text });
+    const text_node: ?NodeId = if (text != null) .{ .group = group, .value = env.allocPseudoValue() } else null;
+    try env.pseudo_links.put(allocator, node.value, .{ .parent = parent, .child = text_node, .kind = kind });
     env.node_properties.nodes[@intCast(node.value)] = .{ .category = .element };
-    env.node_properties.nodes[@intCast(text_node.value)] = .{ .category = .text, .text = text };
+    if (text_node) |t| {
+        try env.pseudo_links.put(allocator, t.value, .{ .parent = node, .child = null, .kind = .text });
+        env.node_properties.nodes[@intCast(t.value)] = .{ .category = .text, .text = text.? };
+    }
     const slot = &env.cascade_db.node_storage[@intCast(node.value)];
     slot.custom_properties.deinit(allocator);
     slot.* = .{};
@@ -1739,6 +1833,14 @@ pub fn addClassNameFromString(env: *Environment, string: []const u8) !ClassName 
 pub fn addIdNameFromString(env: *Environment, string: []const u8) !IdName {
     const index = switch (env.id_class_sensitivity) {
         inline else => |case| try env.id_names.addFromString(case, env.allocator, string),
+    };
+    return @enumFromInt(index);
+}
+
+/// Intern a type name from a raw UTF-8 string.
+pub fn typeNameFromString(env: *Environment, string: []const u8) !TypeName {
+    const index = switch (env.case_options.type_names) {
+        inline else => |case| try env.type_names.addFromString(case, env.allocator, string),
     };
     return @enumFromInt(index);
 }

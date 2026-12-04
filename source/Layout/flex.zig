@@ -998,6 +998,8 @@ pub fn firstBaseline(layout: *Layout, subtree: Subtree.View, index: Subtree.Size
             return firstBaseline(layout, view, 0);
         },
         .block => {
+            // CSS Contain 2 §3.3: a layout containment box has no baseline.
+            if (subtree.items(.intrinsic)[index].skips_contents) return null;
             const bo = subtree.items(.box_offsets)[index];
             const end = index + subtree.items(.skip)[index];
             var child = index + 1;

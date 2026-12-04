@@ -164,6 +164,7 @@ pub fn boxStyle(specified: SpecifiedValues(.box_style), comptime is_root: zss.La
         .vertical_align = specified.vertical_align,
         .container_type = specified.container_type,
         .container_name = specified.container_name,
+        .content_visibility = specified.content_visibility,
     };
 
     if (specified.display == .none) {

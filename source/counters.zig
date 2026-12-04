@@ -62,6 +62,10 @@ const Frame = struct {
     /// `active.items.len` after the element's own counters: what its children
     /// instantiate comes after, and goes out of scope with the element.
     mark: usize,
+    /// CSS Contain 2 §3.3: under an element with style containment, increments
+    /// and sets reach only counters instantiated in its subtree (from this index
+    /// of `active`).
+    floor: usize = 0,
     display: types.Display,
     list_style_type: types.ListStyleType,
     list_style_position: types.ListStylePosition,
@@ -106,10 +110,23 @@ const Walk = struct {
     reversed_without_value: bool = false,
     /// Final walk: the markers the list items get.
     wanted: ?*std.ArrayListUnmanaged(Wanted),
+    /// First walk: `details` elements get their nodes (`zss.details`) as the walk
+    /// reaches them, before it goes down into them.
+    details: ?struct {
+        names: zss.details.Names,
+        seen: *std.AutoHashMapUnmanaged(usize, void),
+        allocator: Allocator,
+        changed: ?*std.ArrayListUnmanaged(NodeId),
+    } = null,
 
     fn innermost(w: *Walk, name: types.CounterName) ?*Counter {
+        return w.innermostFrom(name, 0);
+    }
+
+    /// The innermost counter of `name` at index `floor` of `active` or later.
+    fn innermostFrom(w: *Walk, name: types.CounterName, floor: usize) ?*Counter {
         var i = w.active.items.len;
-        while (i > 0) {
+        while (i > floor) {
             i -= 1;
             if (w.active.items[i].name == name) return &w.active.items[i];
         }
@@ -145,7 +162,7 @@ const Walk = struct {
     /// null when they are not visited.
     fn visit(w: *Walk, node: NodeId, parent: *const Frame, is_root: bool) !?Frame {
         const env = w.env;
-        const storage: ?*const Storage = env.cascade_db.getStorage(node);
+        var storage: ?*const Storage = env.cascade_db.getStorage(node);
         var display = field(.box_style, "display", storage, parent.display);
         if (display == .contents) {
             if (is_root) display = .block else if (zss.Layout.StyleComputer.displayContentsIsNone(env, node)) display = .none;
@@ -153,9 +170,16 @@ const Walk = struct {
         // CSS Pseudo 4 §2.6: a ::before / ::after exists only while its content
         // generates a box (`Environment.createPseudoNodes`).
         if (display == .none) return null;
+        if (w.details) |d| if (!is_root and env.pseudoLink(node) == null and d.names.isDetails(env, node)) {
+            try d.seen.put(w.arena, node.value, {});
+            try zss.details.update(env, d.names, node, d.allocator, d.changed);
+            // Making nodes may move the storage table.
+            storage = env.cascade_db.getStorage(node);
+        };
         var frame: Frame = .{
             .node = node,
             .mark = 0,
+            .floor = parent.floor,
             .display = display,
             .list_style_type = field(.font, "list_style_type", storage, parent.list_style_type),
             .list_style_position = field(.font, "list_style_position", storage, parent.list_style_position),
@@ -168,13 +192,18 @@ const Walk = struct {
         };
         const list_item = display == .list_item;
         // §4.5: an element that generates no box changes no counter.
-        if (display != .contents) try w.applyCounters(node, &frame.counters, list_item, parent.mark);
+        if (display != .contents) try w.applyCounters(node, &frame.counters, list_item, parent.mark, parent.floor);
         frame.mark = w.active.items.len;
+        // CSS Contain 2 §3.3 (an element that skips its contents, §4, has style
+        // containment; not one without a principal box, §3.3, nor one size
+        // containment cannot apply to, §4 "Applies to").
+        if (field(.box_style, "content_visibility", storage, types.ContentVisibility.visible) == .hidden and
+            types.ContainerType.size.containment(display) == .size) frame.floor = frame.mark;
         if (list_item) if (w.wanted) |wanted| try w.marker(node, &frame, wanted);
         return frame;
     }
 
-    fn applyCounters(w: *Walk, node: NodeId, counters: *const groups.Counters, list_item: bool, parent_mark: usize) !void {
+    fn applyCounters(w: *Walk, node: NodeId, counters: *const groups.Counters, list_item: bool, parent_mark: usize, floor: usize) !void {
         // counter-reset: a name given more than once counts once, its last (§4.1).
         if (entriesOf(counters.counter_reset)) |entries| for (entries, 0..) |entry, i| {
             if (namedAfter(entries, i, entry.name)) continue;
@@ -187,7 +216,7 @@ const Walk = struct {
             if (e.name == types.list_item_counter) break false;
         } else true;
         if (implicit) {
-            const c = w.innermost(types.list_item_counter) orelse try w.instantiate(types.list_item_counter, node, false, null, parent_mark);
+            const c = w.innermostFrom(types.list_item_counter, floor) orelse try w.instantiate(types.list_item_counter, node, false, null, parent_mark);
             const by: i64 = if (c.reversed) -1 else 1;
             c.value +|= by;
             w.noteCalc(c, by, null);
@@ -201,7 +230,7 @@ const Walk = struct {
                 by +|= e.value orelse 1;
             };
             const set: ?i64 = lastSet(sets, entry.name);
-            const c = w.innermost(entry.name) orelse try w.instantiate(entry.name, node, false, null, parent_mark);
+            const c = w.innermostFrom(entry.name, floor) orelse try w.instantiate(entry.name, node, false, null, parent_mark);
             c.value +|= by;
             if (set) |v| c.value = v;
             w.noteCalc(c, by, set);
@@ -210,7 +239,7 @@ const Walk = struct {
             if (namedAfter(sets, i, entry.name)) continue;
             if (firstIndex(increments, entry.name) != null) continue; // done above
             const v: i64 = entry.value orelse 0;
-            const c = w.innermost(entry.name) orelse try w.instantiate(entry.name, node, false, null, parent_mark);
+            const c = w.innermostFrom(entry.name, floor) orelse try w.instantiate(entry.name, node, false, null, parent_mark);
             c.value = v;
             w.noteCalc(c, 0, v);
         }
@@ -373,9 +402,16 @@ pub fn run(env: *Environment, allocator: Allocator, restyled: []const NodeId, ch
     var initial: std.AutoHashMapUnmanaged(CalcKey, i64) = .empty;
     var calcs: std.ArrayListUnmanaged(Calc) = .empty;
     var wanted: std.ArrayListUnmanaged(Wanted) = .empty;
+    var details_seen: std.AutoHashMapUnmanaged(usize, void) = .empty;
     {
-        var first: Walk = .{ .env = env, .arena = arena, .calcs = &calcs, .initial = &initial, .wanted = &wanted };
+        var first: Walk = .{ .env = env, .arena = arena, .calcs = &calcs, .initial = &initial, .wanted = &wanted, .details = .{
+            .names = try zss.details.Names.init(env),
+            .seen = &details_seen,
+            .allocator = allocator,
+            .changed = changed,
+        } };
         try first.run();
+        try zss.details.prune(env, &details_seen, arena, allocator, changed);
         if (first.reversed_without_value) {
             for (calcs.items) |calc| try initial.put(arena, calc.key, calc.num +| calc.last_nonzero);
             wanted.clearRetainingCapacity();
@@ -461,7 +497,7 @@ fn uaBlocks(env: *Environment) ![4]zss.Declarations.Block {
     return blocks;
 }
 
-fn parseBlock(env: *Environment, comptime declarations: []const u8) !zss.Declarations.Block {
+pub fn parseBlock(env: *Environment, comptime declarations: []const u8) !zss.Declarations.Block {
     const allocator = env.allocator;
     const text = "m {" ++ declarations ++ "}";
     const source_code = try zss.syntax.SourceCode.init(text);

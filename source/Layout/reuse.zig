@@ -324,8 +324,8 @@ pub fn markBlocked(env: *const Environment, allocator: Allocator, restyled: []co
 }
 
 fn markAncestors(env: *const Environment, blocked: []bool, node: NodeId) void {
-    var n = node.parent(env);
-    while (n) |p| : (n = p.parent(env)) {
+    var n = env.boxParent(node);
+    while (n) |p| : (n = env.boxParent(p)) {
         if (p.value >= blocked.len) continue;
         if (blocked[p.value]) {
             // Its ancestors were marked with it — unless it was marked as
@@ -355,7 +355,7 @@ const SubtreeIterator = struct {
         var cur = n;
         while (!eqlNode(cur, it.root)) {
             if (it.env.boxNextSibling(cur)) |sibling| return sibling;
-            cur = cur.parent(it.env) orelse return null;
+            cur = it.env.boxParent(cur) orelse return null;
         }
         return null;
     }
@@ -495,7 +495,7 @@ fn selfContainedIfcCount(previous: *const BoxTree, view: Subtree.View, index: Su
             if (!(inside_cb or i < cb_until)) return null;
             holds_out_of_flow.* = true;
         }
-        if (cbs[i] or view.items(.intrinsic)[i].transformed) cb_until = @max(cb_until, i + skips[i]);
+        if (cbs[i] or view.items(.intrinsic)[i].transformed or view.items(.intrinsic)[i].skips_contents) cb_until = @max(cb_until, i + skips[i]);
         switch (types[i]) {
             .block => {},
             .ifc_container => ifcs += 1,
