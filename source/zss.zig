@@ -12,6 +12,7 @@ pub const text_transform = @import("text_transform.zig");
 pub const values = @import("values.zig");
 pub const zml = @import("zml.zig");
 pub const custom_properties = @import("custom_properties.zig");
+pub const registered_properties = @import("registered_properties.zig");
 pub const containers = @import("containers.zig");
 pub const counters = @import("counters.zig");
 pub const details = @import("details.zig");

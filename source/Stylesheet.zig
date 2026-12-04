@@ -3,6 +3,20 @@ namespaces: Namespaces,
 /// URLs found while parsing declaration blocks.
 decl_urls: Urls,
 cascade_source: cascade.Source,
+/// The custom properties its `@property` rules register (CSS Properties and Values
+/// API 1 §3), by name without the `--`: of several valid rules for one name the
+/// one last in cascade order wins (Chromium, measured: layer order first, then
+/// order of appearance). Its strings are in `property_arena`.
+registrations: std.StringArrayHashMapUnmanaged(zss.registered_properties.Registration) = .empty,
+property_arena: std.heap.ArenaAllocator.State = .{},
+/// The valid `@property` rules while the sheets are processed, in order.
+property_rules: std.ArrayListUnmanaged(PropertyRule) = .empty,
+
+const PropertyRule = struct {
+    name: []const u8,
+    registration: zss.registered_properties.Registration,
+    layer: Layers.Id,
+};
 
 pub const Namespaces = struct {
     indexer: zss.Utf8StringInterner = .init(.{ .max_size = NamespaceId.max_unique_values, .case = .sensitive }),
@@ -42,6 +56,25 @@ pub fn deinit(stylesheet: *Stylesheet, allocator: Allocator) void {
     stylesheet.namespaces.deinit(allocator);
     stylesheet.decl_urls.deinit(allocator);
     stylesheet.cascade_source.deinit(allocator);
+    stylesheet.registrations.deinit(allocator);
+    stylesheet.property_rules.deinit(allocator);
+    stylesheet.property_arena.promote(allocator).deinit();
+}
+
+/// `registrations` from the `@property` rules collected (`property_rules`).
+fn settleRegistrations(stylesheet: *Stylesheet, allocator: Allocator, layer_order: []const u32) !void {
+    const Winner = struct { rank: u32, index: usize };
+    var winners: std.StringArrayHashMapUnmanaged(Winner) = .empty;
+    defer winners.deinit(allocator);
+    for (stylesheet.property_rules.items, 0..) |rule, i| {
+        const rank = if (rule.layer < layer_order.len) layer_order[rule.layer] else 0;
+        const gop = try winners.getOrPut(allocator, rule.name);
+        if (!gop.found_existing or rank >= gop.value_ptr.rank) gop.value_ptr.* = .{ .rank = rank, .index = i };
+    }
+    for (winners.keys(), winners.values()) |name, w| {
+        try stylesheet.registrations.put(allocator, name, stylesheet.property_rules.items[w.index].registration);
+    }
+    stylesheet.property_rules.clearAndFree(allocator);
 }
 
 /// One `@font-face` rule (CSS Fonts 4 §4): its descriptors as written.
@@ -334,6 +367,7 @@ pub fn create(
 fn sortSelectors(allocator: Allocator, stylesheet: *Stylesheet, unsorted_selectors_slice: anytype, layers: *const Layers) !void {
     const layer_order = try layers.order(allocator);
     defer allocator.free(layer_order);
+    try stylesheet.settleRegistrations(allocator, layer_order);
     // Sort the selectors such that items with a higher cascade order appear earlier in each list:
     // by layer (CSS Cascade 5 §6.4.3: for normal declarations the layer declared last wins and
     // the rules in no layer win over all; for important ones the order is reversed), then
@@ -672,7 +706,72 @@ const RuleProcessor = struct {
             .keyframes, .@"-webkit-keyframes" => {
                 if (ctx.keyframes) |collector| try ctx.collectKeyframes(collector, at_rule_index);
             },
+            .property => {
+                if (ctx.font_faces != null) return;
+                try ctx.handlePropertyRule(at_rule_index);
+            },
         }
+    }
+
+    /// `@property <custom-property-name> { <declaration-list> }` (CSS Properties and
+    /// Values API 1 §3): valid with a `syntax` and an `inherits` descriptor, and an
+    /// `initial-value` unless the syntax is `*` (§3.1–§3.3); unknown descriptors are
+    /// ignored, a repeated one's last value counts. Not valid inside a style rule
+    /// (Chromium, measured). Conditional group rules and `@layer` apply as to style rules.
+    fn handlePropertyRule(ctx: *RuleProcessor, at_rule_index: Ast.Index) !void {
+        if (ctx.parents.items.len != 0) return error.InvalidAtRule;
+        const stylesheet = ctx.stylesheet;
+        var arena_state = stylesheet.property_arena.promote(ctx.allocator);
+        defer stylesheet.property_arena = arena_state.state;
+        const arena = arena_state.allocator();
+        var children = at_rule_index.children(ctx.ast);
+        var name: ?[]const u8 = null;
+        const block = while (children.nextSkipSpaces(ctx.ast)) |child| {
+            switch (child.tag(ctx.ast)) {
+                .simple_block_curly => break child,
+                .token_ident => {
+                    if (name != null) return error.InvalidAtRule;
+                    const text = try ctx.source_code.copyIdentifier(child.location(ctx.ast), .{ .allocator = arena });
+                    if (text.len < 3 or !std.mem.startsWith(u8, text, "--")) return error.InvalidAtRule;
+                    name = text[2..];
+                },
+                else => return error.InvalidAtRule,
+            }
+        } else return error.InvalidAtRule;
+        const property_name = name orelse return error.InvalidAtRule;
+        const rule: FontFaceRule = .{ .descriptors = try ctx.blockDescriptors(arena, block) };
+
+        // syntax: one <string>.
+        const syntax_value = rule.get("syntax") orelse return error.InvalidAtRule;
+        const syntax_text = (try stringToken(arena, syntax_value)) orelse return error.InvalidAtRule;
+        const inherits_value = rule.get("inherits") orelse return error.InvalidAtRule;
+        const inherits = if (std.ascii.eqlIgnoreCase(inherits_value, "true"))
+            true
+        else if (std.ascii.eqlIgnoreCase(inherits_value, "false"))
+            false
+        else
+            return error.InvalidAtRule;
+        const registration = zss.registered_properties.register(arena, syntax_text, inherits, rule.get("initial-value")) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidAtRule,
+        };
+        try stylesheet.property_rules.append(ctx.allocator, .{ .name = property_name, .registration = registration, .layer = ctx.layer });
+    }
+
+    /// The text of `value` if it is one <string-token> (and white space), else null.
+    fn stringToken(arena: Allocator, value: []const u8) !?[]const u8 {
+        const source = SourceCode.init(value) catch return null;
+        var parser = zss.syntax.Parser.init(source, arena);
+        defer parser.deinit();
+        var ast, const root = parser.parseListOfComponentValues(arena) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+        defer ast.deinit(arena);
+        var seq = root.children(ast);
+        const token = seq.nextSkipSpaces(ast) orelse return null;
+        if (token.tag(ast) != .token_string or !seq.emptySkipSpaces(ast)) return null;
+        return try source.copyString(token.location(ast), .{ .allocator = arena });
     }
 
     /// `@keyframes <keyframes-name> { <keyframe-block>* }` with <keyframe-block> =
@@ -824,6 +923,12 @@ const RuleProcessor = struct {
         const block = while (children.nextSkipSpaces(ctx.ast)) |child| {
             if (child.tag(ctx.ast) == .simple_block_curly) break child;
         } else return;
+        try collector.rules.append(collector.arena, .{ .descriptors = try ctx.blockDescriptors(collector.arena, block) });
+    }
+
+    /// The declarations of an at-rule's `{}` block (parsed as component values) as
+    /// descriptors: names lowercased, values as written, in `arena`.
+    fn blockDescriptors(ctx: *RuleProcessor, arena: Allocator, block: Ast.Index) ![]const FontFaceRule.Descriptor {
         const text = ctx.source_code.text;
         // The end of the block: its closing brace, or the end of the text.
         const block_end: usize = blk: {
@@ -869,16 +974,16 @@ const RuleProcessor = struct {
             }
             if (name_index.tag(ctx.ast) == .token_ident) {
                 if (colon) |colon_index| {
-                    const name = try ctx.source_code.copyIdentifier(name_index.location(ctx.ast), .{ .allocator = collector.arena });
+                    const name = try ctx.source_code.copyIdentifier(name_index.location(ctx.ast), .{ .allocator = arena });
                     for (name) |*ch| ch.* = std.ascii.toLower(ch.*);
                     const value_start = @intFromEnum(colon_index.location(ctx.ast)) + 1;
                     const value = std.mem.trim(u8, text[@min(value_start, end)..end], " \t\r\n\x0c");
-                    try descriptors.append(collector.arena, .{ .name = name, .value = try collector.arena.dupe(u8, value) });
+                    try descriptors.append(arena, .{ .name = name, .value = try arena.dupe(u8, value) });
                 }
             }
             if (!more) break;
         }
-        try collector.rules.append(collector.arena, .{ .descriptors = descriptors.items });
+        return descriptors.items;
     }
 
     /// @media (CSS Conditional 3 §5): process the contained rules if the media

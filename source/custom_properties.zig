@@ -16,6 +16,24 @@
 //!   property's parser; if substitution or parsing fails the declaration is
 //!   invalid at computed-value time and its fields stay `unset` (§3.1).
 //!
+//! Registered custom properties (CSS Properties and Values API 1,
+//! `Environment.registered`, `registered_properties`): the root starts from
+//! their initial values; a non-inherited one takes its initial value on every
+//! element that does not declare it (`inheritedMap`); a declared value of a
+//! typed syntax is computed (lengths in px against the element's font size,
+//! colors as rgb(), ...) or, if it does not match, is invalid at computed-value
+//! time — the parent's value if the property inherits, else the initial value
+//! (§2.4); var() of it reads the computed value. A font-relative value needs the
+//! element's computed font size, made here from the cascaded `font` values
+//! (`StyleComputer.computedFontSize`); a `font-size` that refers back to such a
+//! value is a cycle and both are invalid (Chromium, measured).
+//!
+//! The CSS-wide keywords apply to custom properties too (CSS Cascade 5 §7.3):
+//! `initial` is the initial value (the guaranteed-invalid value for an
+//! unregistered property), `inherit` the parent's value, `unset` (and
+//! `revert`, as no user or UA sheet declares a custom property) either by the
+//! registration. Not done: `revert-layer` (it acts as `unset`).
+//!
 //! ::before / ::after storages are resolved against their element.
 //! Parsed values are shared between elements with the same property and
 //! substituted text, and across cascade runs (`Environment.substituted_blocks`).
@@ -26,8 +44,29 @@ const Environment = zss.Environment;
 const NodeId = Environment.NodeId;
 const Storage = zss.cascade.Database.Storage;
 const Declarations = zss.Declarations;
+const registered = zss.registered_properties;
+const StyleComputer = zss.Layout.StyleComputer;
 
 pub const Map = std.StringHashMapUnmanaged([]const u8);
+
+/// The computed value of the custom property `name` (without the `--`) on `node`,
+/// or null when it has none (the guaranteed-invalid value). `node` may be an
+/// element without cascaded values of its own. With `inherit_from_node`, the
+/// value is that of a child of `node` without values of its own (a
+/// pseudo-element without them).
+pub fn valueOf(env: *const Environment, node: NodeId, name: []const u8, inherit_from_node: bool) ?[]const u8 {
+    var through = inherit_from_node;
+    var n: ?NodeId = node;
+    while (n) |x| : (n = x.parent(env)) {
+        if (env.cascade_db.getStorage(x)) |storage| {
+            if (through) if (env.registered.get(name)) |r| if (!r.inherits) return r.initial;
+            const map = storage.computed_custom orelse return null;
+            return map.get(name);
+        }
+        through = true;
+    }
+    return if (env.registered.get(name)) |r| r.initial else null;
+}
 
 pub fn resolve(env: *Environment) !void {
     const root = env.root_node orelse return;
@@ -74,14 +113,23 @@ pub fn resolveSubtrees(env: *Environment, roots: []const NodeId) !void {
                 if (resolved_again.contains(a)) continue :outer;
             }
         }
-        const parent_map: ?*const Map = if (r.parent(env)) |p| (if (env.cascade_db.getStorage(p)) |ps| ps.computed_custom else null) else null;
+        // The map of the nearest ancestor with values of its own (`element` and
+        // `resolveSubtree` make the inherited map of it: `inheritedMap` of an
+        // inherited map is the same map).
+        const parent_map: ?*const Map = blk: {
+            var ancestor = r.parent(env);
+            while (ancestor) |a| : (ancestor = a.parent(env)) {
+                if (env.cascade_db.getStorage(a)) |ps| break :blk ps.computed_custom;
+            }
+            break :blk null;
+        };
         const storage = env.cascade_db.getStorage(r) orelse {
             try resolveSubtree(&resolver, r, parent_map);
             try resolved_again.put(env.allocator, r, {});
             continue;
         };
         const before = storage.computed_custom;
-        const map = try resolver.element(storage, parent_map);
+        const map = try resolver.element(storage, parent_map, r.parent(env));
         try resolvePseudoElements(&resolver, r, map);
         if (mapsEqual(before, map)) {
             // The descendants hold `before` (the ones without custom properties of
@@ -117,7 +165,7 @@ fn resolvePseudoElements(resolver: *Resolver, node: NodeId, map: ?*const Map) !v
         // pseudo-element node's.
         const pseudo_storage = env.cascade_db.getPseudoStorage(node, pseudo) orelse
             if (env.pseudoElementNode(node, pseudo)) |pseudo_node| env.cascade_db.getStorage(pseudo_node) else null;
-        if (pseudo_storage) |ps| _ = try resolver.element(ps, map);
+        if (pseudo_storage) |ps| _ = try resolver.element(ps, map, node);
     }
 }
 
@@ -129,7 +177,10 @@ fn resolveSubtree(resolver: *Resolver, root: NodeId, root_parent_map: ?*const Ma
     try stack.append(env.allocator, .{ .node = root, .parent_map = root_parent_map });
     while (stack.pop()) |entry| {
         if (env.getNodeProperty(.category, entry.node) != .element) continue;
-        const map = if (env.cascade_db.getStorage(entry.node)) |storage| try resolver.element(storage, entry.parent_map) else entry.parent_map;
+        const map = if (env.cascade_db.getStorage(entry.node)) |storage|
+            try resolver.element(storage, entry.parent_map, entry.node.parent(env))
+        else
+            try resolver.inheritedMap(entry.parent_map);
         try resolvePseudoElements(resolver, entry.node, map);
         // Children in reverse so they pop in document order.
         var child = entry.node.lastChild(env);
@@ -144,24 +195,79 @@ const Resolver = struct {
     /// Computed custom property maps and substituted strings (they live as
     /// long as the cascade database's values reference them).
     arena: std.heap.ArenaAllocator,
+    /// `inheritedMap` per parent map (by address; 0 for none).
+    inherited_maps: std.AutoHashMapUnmanaged(usize, ?*const Map) = .empty,
+    /// Computed font sizes of elements, for font-relative registered values.
+    font_facts: std.AutoHashMapUnmanaged(NodeId, StyleComputer.FontSizeFacts) = .empty,
+
     fn deinit(r: *Resolver) void {
         // The maps and strings stay referenced by the storages: the cascade
         // database owns them.
         r.env.cascade_db.custom_arena = r.arena.state;
+        r.inherited_maps.deinit(r.env.allocator);
+        r.font_facts.deinit(r.env.allocator);
     }
 
-    /// Resolve one element's custom properties and pending declarations.
-    fn element(r: *Resolver, storage: *Storage, parent_map: ?*const Map) !?*const Map {
-        const map: ?*const Map = if (storage.custom_properties.count() == 0) parent_map else blk: {
+    /// What an element without declarations of its own gets from a parent with the
+    /// computed custom properties `parent_map` (null: the root's parent): the same
+    /// values, but a registered property that does not inherit has its initial
+    /// value (none for a universal one without), and at the root every registered
+    /// property has its initial value.
+    fn inheritedMap(r: *Resolver, parent_map: ?*const Map) !?*const Map {
+        const env = r.env;
+        if (env.registered.count() == 0) return parent_map;
+        const key: usize = if (parent_map) |p| @intFromPtr(p) else 0;
+        if (r.inherited_maps.get(key)) |m| return m;
+        const result: ?*const Map = blk: {
+            if (parent_map) |p| {
+                var same = true;
+                for (env.registered.keys(), env.registered.values()) |name, reg| {
+                    if (reg.inherits) continue;
+                    const now = p.get(name);
+                    if (now == null and reg.initial == null) continue;
+                    if (now != null and reg.initial != null and (now.?.ptr == reg.initial.?.ptr or std.mem.eql(u8, now.?, reg.initial.?))) continue;
+                    same = false;
+                    break;
+                }
+                if (same) break :blk p;
+            }
+            const allocator = r.arena.allocator();
+            const map = try allocator.create(Map);
+            map.* = .empty;
+            if (parent_map) |p| {
+                var it = p.iterator();
+                while (it.next()) |e| try map.put(allocator, e.key_ptr.*, e.value_ptr.*);
+            }
+            for (env.registered.keys(), env.registered.values()) |name, reg| {
+                if (parent_map != null and reg.inherits) continue;
+                if (reg.initial) |initial| try map.put(allocator, name, initial) else _ = map.remove(name);
+            }
+            if (parent_map == null and map.count() == 0) break :blk null;
+            break :blk map;
+        };
+        try r.inherited_maps.put(env.allocator, key, result);
+        return result;
+    }
+
+    /// Resolve one element's (or pseudo-element's) custom properties and pending
+    /// declarations. `font_parent` is the element its font is inherited from.
+    fn element(r: *Resolver, storage: *Storage, parent_map: ?*const Map, font_parent: ?NodeId) !?*const Map {
+        const base = try r.inheritedMap(parent_map);
+        const env = r.env;
+        const done = try env.allocator.alloc(bool, storage.pending.items.len);
+        defer env.allocator.free(done);
+        @memset(done, false);
+        var el: ElementState = .{ .storage = storage, .font_parent = font_parent, .pending_done = done };
+        const map: ?*const Map = if (storage.custom_properties.count() == 0) base else blk: {
             const allocator = r.arena.allocator();
             const computed = try allocator.create(Map);
             computed.* = .empty;
-            if (parent_map) |p| {
+            if (base) |p| {
                 var it = p.iterator();
                 while (it.next()) |e| try computed.put(allocator, e.key_ptr.*, e.value_ptr.*);
             }
-            var own: OwnValues = .{ .raw = &storage.custom_properties, .inherited = parent_map };
-            defer own.state.deinit(r.env.allocator);
+            var own: OwnValues = .{ .raw = &storage.custom_properties, .inherited = base, .parent = parent_map, .el = &el };
+            defer own.deinit(env.allocator);
             var it = storage.custom_properties.iterator();
             while (it.next()) |e| {
                 if (try r.ownValue(&own, e.key_ptr.*)) |value| {
@@ -175,28 +281,195 @@ const Resolver = struct {
         };
         storage.computed_custom = map;
 
-        for (storage.pending.items) |pending| try r.pendingDeclaration(storage, pending, map);
+        for (storage.pending.items, 0..) |pending, i| {
+            if (done[i]) continue;
+            try r.pendingDeclaration(storage, pending, .{ .computed = map });
+        }
         return map;
     }
 
+    /// What the custom properties of one element know of its font.
+    const ElementState = struct {
+        storage: *Storage,
+        font_parent: ?NodeId,
+        /// Pending declarations already applied (the font ones, for a font-relative value).
+        pending_done: []bool,
+        font: enum { unresolved, resolving, cycle, resolved } = .unresolved,
+    };
+
     const OwnValues = struct {
         raw: *const Map,
+        /// What the element inherits (`inheritedMap` of the parent's).
         inherited: ?*const Map,
+        /// The parent's computed values (for `inherit`).
+        parent: ?*const Map,
+        el: *ElementState,
         state: std.StringHashMapUnmanaged(union(enum) { resolving, done: ?[]const u8 }) = .empty,
+        /// The names being resolved, outermost first.
+        stack: std.ArrayListUnmanaged([]const u8) = .empty,
+        /// The names found in a reference cycle (§2.3: every one of them is
+        /// invalid at computed-value time, fallbacks or not).
+        cyclic: std.StringHashMapUnmanaged(void) = .empty,
+
+        fn deinit(own: *OwnValues, allocator: std.mem.Allocator) void {
+            own.state.deinit(allocator);
+            own.stack.deinit(allocator);
+            own.cyclic.deinit(allocator);
+        }
     };
 
     /// The computed value of the element's own custom property `name`, or
     /// null if it is invalid (a cycle, or an unresolvable var()).
     fn ownValue(r: *Resolver, own: *OwnValues, name: []const u8) error{OutOfMemory}!?[]const u8 {
         if (own.state.get(name)) |state| return switch (state) {
-            .resolving => null, // a cycle (§2.3)
+            .resolving => {
+                // A cycle (§2.3): the names from this one to the innermost.
+                // Met while the element's font declarations are resolved for a
+                // font-relative value: the font is in it too.
+                if (own.el.font == .resolving) own.el.font = .cycle;
+                var i = own.stack.items.len;
+                while (i > 0) {
+                    i -= 1;
+                    try own.cyclic.put(r.env.allocator, own.stack.items[i], {});
+                    if (std.mem.eql(u8, own.stack.items[i], name)) break;
+                }
+                return null;
+            },
             .done => |value| value,
         };
         const raw = own.raw.get(name) orelse return if (own.inherited) |p| p.get(name) else null;
         try own.state.put(r.env.allocator, name, .resolving);
-        const value = try r.substitute(raw, .{ .own = own });
+        try own.stack.append(r.env.allocator, name);
+        var value = try r.computeOwn(own, name, raw);
+        _ = own.stack.pop();
+        if (own.cyclic.contains(name)) value = r.invalidValue(own, name);
         try own.state.put(r.env.allocator, name, .{ .done = value });
         return value;
+    }
+
+    /// What a value invalid at computed-value time comes to (§2.4): the
+    /// guaranteed-invalid value unregistered, else as `unset`.
+    fn invalidValue(r: *Resolver, own: *OwnValues, name: []const u8) ?[]const u8 {
+        const reg = r.env.registered.get(name) orelse return null;
+        if (!reg.inherits) return reg.initial;
+        return if (own.parent) |p| p.get(name) else reg.initial;
+    }
+
+    fn computeOwn(r: *Resolver, own: *OwnValues, name: []const u8, raw: []const u8) error{OutOfMemory}!?[]const u8 {
+        const env = r.env;
+        const reg = env.registered.get(name);
+        const parent_value: ?[]const u8 = if (own.parent) |p| p.get(name) else if (reg) |g| g.initial else null;
+        const initial_value: ?[]const u8 = if (reg) |g| g.initial else null;
+        // What an invalid value, and `unset`, come to.
+        const unset_value = if (reg == null or reg.?.inherits) parent_value else initial_value;
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n\x0c");
+        if (std.ascii.eqlIgnoreCase(trimmed, "initial")) return initial_value;
+        if (std.ascii.eqlIgnoreCase(trimmed, "inherit")) return parent_value;
+        if (std.ascii.eqlIgnoreCase(trimmed, "unset") or std.ascii.eqlIgnoreCase(trimmed, "revert") or std.ascii.eqlIgnoreCase(trimmed, "revert-layer")) return unset_value;
+        const text = (try r.substitute(raw, .{ .own = own })) orelse return if (reg != null) unset_value else null;
+        const registration = reg orelse return text;
+        if (registration.syntax.universal) return text;
+        var request: FontRequest = .{ .r = r, .own = own };
+        var ctx: registered.Context = .{
+            .arena = r.arena.allocator(),
+            .gpa = env.allocator,
+            .viewport_width_px = @floatFromInt(env.viewport_width_px),
+            .viewport_height_px = @floatFromInt(env.viewport_height_px),
+            .fonts = .{ .ptr = &request, .get = FontRequest.get },
+        };
+        return (try registered.compute(&ctx, registration.syntax, text)) orelse unset_value;
+    }
+
+    const FontRequest = struct {
+        r: *Resolver,
+        own: *OwnValues,
+
+        /// The element's computed font size and the root's; null if the element's
+        /// font size depends on the value asking for it.
+        fn get(ptr: *anyopaque) error{OutOfMemory}!?[2]f32 {
+            const req: *FontRequest = @ptrCast(@alignCast(ptr));
+            const r = req.r;
+            const el = req.own.el;
+            switch (el.font) {
+                .resolving => {
+                    el.font = .cycle;
+                    return null;
+                },
+                .cycle, .resolved => {},
+                .unresolved => {
+                    // The element's own font declarations with var() first.
+                    el.font = .resolving;
+                    for (el.storage.pending.items, 0..) |pending, i| {
+                        if (pending.property != .font and pending.property != .@"font-size") continue;
+                        if (el.pending_done[i]) continue;
+                        el.pending_done[i] = true;
+                        const lookup: Lookup = .{ .own = req.own };
+                        const text = (try r.substitute(pending.text, lookup)) orelse continue;
+                        // A font that took part in a cycle stays unset (inherited).
+                        if (el.font == .cycle) continue;
+                        r.applyPending(el.storage, pending, text) catch |err| switch (err) {
+                            error.OutOfMemory => return error.OutOfMemory,
+                            else => zss.log.warn("custom properties: a font declaration not applied: {}", .{err}),
+                        };
+                    }
+                    if (el.font == .cycle) {
+                        el.font = .resolved;
+                        return null;
+                    }
+                    el.font = .resolved;
+                },
+            }
+            const facts = try r.fontFacts(el.storage, el.font_parent);
+            return .{ facts.px, try r.rootFontPx() };
+        }
+    };
+
+    /// The computed font size facts of the element with cascaded values `storage`
+    /// (null: none) whose font is inherited from `parent`.
+    fn fontFacts(r: *Resolver, storage: ?*const Storage, parent: ?NodeId) error{OutOfMemory}!StyleComputer.FontSizeFacts {
+        const parent_facts = if (parent) |p| try r.nodeFontFacts(p) else StyleComputer.initial_font_size_facts;
+        const initial = zss.values.groups.Font.initial_values;
+        var size: zss.values.types.FontSize = .{ .px = parent_facts.px };
+        var info = parent_facts.info;
+        var mono = parent_facts.mono;
+        if (storage) |s| {
+            if (s.all != null and s.all.? == .initial) {
+                size = initial.font_size;
+                info = initial.font_size_info;
+                mono = initial.generic_monospace;
+            }
+            if (s.getPtr(.font)) |cascaded| {
+                switch (cascaded.font_size) {
+                    .declared => |v| size = v,
+                    .initial => size = initial.font_size,
+                    else => {},
+                }
+                switch (cascaded.font_size_info) {
+                    .declared => |v| info = v,
+                    .initial => info = initial.font_size_info,
+                    else => {},
+                }
+                switch (cascaded.generic_monospace) {
+                    .declared => |v| mono = v,
+                    .initial => mono = initial.generic_monospace,
+                    else => {},
+                }
+            }
+        }
+        const root_px: f32 = if (size == .rem and parent != null) try r.rootFontPx() else 16;
+        return StyleComputer.computedFontSize(size, info, mono, parent_facts, root_px);
+    }
+
+    fn nodeFontFacts(r: *Resolver, node: NodeId) error{OutOfMemory}!StyleComputer.FontSizeFacts {
+        if (r.font_facts.get(node)) |f| return f;
+        const facts = try r.fontFacts(r.env.cascade_db.getStorage(node), node.parent(r.env));
+        try r.font_facts.put(r.env.allocator, node, facts);
+        return facts;
+    }
+
+    fn rootFontPx(r: *Resolver) error{OutOfMemory}!f32 {
+        const root = r.env.root_node orelse return 16;
+        return (try r.nodeFontFacts(root)).px;
     }
 
     const Lookup = union(enum) {
@@ -281,10 +554,14 @@ const Resolver = struct {
         return std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_' or ch >= 0x80;
     }
 
-    fn pendingDeclaration(r: *Resolver, storage: *Storage, pending: Storage.PendingValue, map: ?*const Map) !void {
+    fn pendingDeclaration(r: *Resolver, storage: *Storage, pending: Storage.PendingValue, lookup: Lookup) !void {
+        const text = (try r.substitute(pending.text, lookup)) orelse return; // stays unset
+        try r.applyPending(storage, pending, text);
+    }
+
+    fn applyPending(r: *Resolver, storage: *Storage, pending: Storage.PendingValue, text: []const u8) !void {
         const env = r.env;
         const db = &env.cascade_db;
-        const text = (try r.substitute(pending.text, .{ .computed = map })) orelse return; // stays unset
         const block = (try r.parse(pending.property, text)) orelse return;
         try storage.setFields(db, env.allocator, pending.property, pending.mask, .undeclared, false);
         try storage.applyDeclBlock(db, env.allocator, &env.decls, block, .normal);

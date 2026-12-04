@@ -163,6 +163,11 @@ calc: zss.values.calc.Table = .{},
 /// the cascade re-runs. Each key is the tail of an allocation that starts
 /// two bytes earlier ("x{" + key + "}").
 substituted_blocks: std.StringHashMapUnmanaged(?Declarations.Block) = .empty,
+/// The registered custom properties (CSS Properties and Values API 1), by name
+/// without the `--`: set by the host before the cascade (the `@property` rules'
+/// `Stylesheet.registrations`, then `CSS.registerProperty()`'s, which win, §3).
+/// The registrations' strings are the host's; this map is the environment's.
+registered: std.StringArrayHashMapUnmanaged(zss.registered_properties.Registration) = .empty,
 testing: Testing,
 
 pub const CaseOptions = struct {
@@ -256,6 +261,7 @@ pub fn init(
 }
 
 pub fn deinit(env: *Environment) void {
+    env.registered.deinit(env.allocator);
     env.type_names.deinit(env.allocator);
     env.attribute_names.deinit(env.allocator);
     env.id_names.deinit(env.allocator);

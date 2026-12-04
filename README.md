@@ -26,6 +26,7 @@ area is measured against Chromium (ZenSurf's `tests/playwright/*-probe.cjs`, in
 | Syntax, cascade, `@import` conditions | CSS Syntax 3, Cascading 4/5 | `syntax/`, `cascade.zig`, `Stylesheet.zig` |
 | Cascade layers, nesting | Cascade 5 §6.4, CSS Nesting 1 | `Stylesheet.zig` |
 | Custom properties, `var()` | CSS Variables 1 | `custom_properties.zig` |
+| Registered custom properties (`@property`, typed computed values) | Properties and Values API 1 | `registered_properties.zig`, `custom_properties.zig` |
 | Selectors, including `:is()` / `:where()` / `:not()` / `:has()`, invalidation sets for restyles | Selectors 4 | `selectors.zig`, `selectors/` |
 | Values: lengths in Blink's LayoutUnit (1/64 px), `calc()` / `min()` / `max()` / `clamp()`, font-relative units | Values 4 | `values/`, `math.zig` |
 | Media queries, `@supports`, container queries | Media Queries 4, Conditional 3/5 | `media.zig`, `containers.zig` |

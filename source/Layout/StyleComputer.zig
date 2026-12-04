@@ -655,34 +655,17 @@ fn computeFont(comptime stage: Stage, specified: SpecifiedValues(.font), sc: *co
         var inherited = InheritedValue(.font){ .node = node };
         break :blk inherited.get(sc, stage);
     } else root_parent_font;
-    const parent_px = parent.font_size.px_val();
-    const mono = specified.generic_monospace;
-    var info = specified.font_size_info;
-    var size: f32 = switch (specified.font_size) {
-        // Declared absolute, or inherited with the parent's facts.
-        .px => |v| v,
-        .keyword => |k| keywordFontSize(k, mono),
-        .em => |v| v * parent_px,
-        .rem => |v| v * rootFontSizePx(stage, sc, node),
-        // CSS Fonts 4 §2.5: Chrome scales by 1.2.
-        .larger => parent_px * 1.2,
-        .smaller => parent_px / 1.2,
+    const size_root_px: f32 = switch (specified.font_size) {
+        .rem => rootFontSizePx(stage, sc, node),
+        else => 16,
     };
-    switch (specified.font_size) {
-        .px, .keyword => {},
-        else => info = .{ .keyword = 0, .absolute = parent.font_size_info.absolute },
-    }
-    if (!info.absolute and mono != parent.generic_monospace) {
-        size = if (info.keyword != 0)
-            keywordFontSize(@intCast(info.keyword - 1), mono)
-        else if (parent.generic_monospace)
-            size * 16.0 / 13.0
-        else
-            size * 13.0 / 16.0;
-    }
-    // Blink's maximum font size (FontSize kMaximumAllowedFontSize, measured:
-    // `font-size: 1e12px` computes to 10000px in Chromium).
-    size = @min(size, max_font_size_px);
+    const facts = computedFontSize(specified.font_size, specified.font_size_info, specified.generic_monospace, .{
+        .px = parent.font_size.px_val(),
+        .info = parent.font_size_info,
+        .mono = parent.generic_monospace,
+    }, size_root_px);
+    const size = facts.px;
+    const info = facts.info;
     var result = specified;
     // CSS Fonts 4 §2.2: relative weights from the inherited weight.
     const parent_weight: u16 = @intFromEnum(parent.font_weight);
@@ -745,6 +728,50 @@ const root_parent_font: ComputedValues(.font) = blk: {
 
 /// Chrome's <absolute-size> tables (Blink FontSizeFunctions, for a 16px
 /// standard and a 13px fixed-pitch default size).
+/// What decides a computed font size and the sizes computed from it.
+pub const FontSizeFacts = struct {
+    px: f32,
+    info: zss.values.types.FontSizeInfo,
+    /// The family is the lone generic `monospace`.
+    mono: bool,
+};
+
+/// The facts of the root element's parent (the initial font).
+pub const initial_font_size_facts: FontSizeFacts = .{ .px = 16, .info = .{}, .mono = false };
+
+/// CSS Fonts 4 §2.5 computed font-size from the specified one (`size`, `info`,
+/// `mono`), the parent's facts and the root element's size (for `rem`), plus Blink's
+/// generic family rule (`computeFont`). Shared with the custom property pass, which
+/// computes registered lengths against it (zss `custom_properties`).
+pub fn computedFontSize(size: zss.values.types.FontSize, info_in: zss.values.types.FontSizeInfo, mono: bool, parent: FontSizeFacts, root_px: f32) FontSizeFacts {
+    var info = info_in;
+    var px: f32 = switch (size) {
+        // Declared absolute, or inherited with the parent's facts.
+        .px => |v| v,
+        .keyword => |k| keywordFontSize(k, mono),
+        .em => |v| v * parent.px,
+        .rem => |v| v * root_px,
+        // CSS Fonts 4 §2.5: Chrome scales by 1.2.
+        .larger => parent.px * 1.2,
+        .smaller => parent.px / 1.2,
+    };
+    switch (size) {
+        .px, .keyword => {},
+        else => info = .{ .keyword = 0, .absolute = parent.info.absolute },
+    }
+    if (!info.absolute and mono != parent.mono) {
+        px = if (info.keyword != 0)
+            keywordFontSize(@intCast(info.keyword - 1), mono)
+        else if (parent.mono)
+            px * 16.0 / 13.0
+        else
+            px * 13.0 / 16.0;
+    }
+    // Blink's maximum font size (FontSize kMaximumAllowedFontSize, measured:
+    // `font-size: 1e12px` computes to 10000px in Chromium).
+    return .{ .px = @min(px, max_font_size_px), .info = info, .mono = mono };
+}
+
 fn keywordFontSize(k: u3, monospace: bool) f32 {
     const standard = [8]f32{ 9, 10, 13, 16, 18, 24, 32, 48 };
     const fixed = [8]f32{ 9, 10, 12, 13, 16, 20, 26, 39 };

@@ -82,6 +82,8 @@ pub const Token = union(enum) {
         container,
         @"font-face",
         keyframes,
+        /// CSS Properties and Values API 1 §3.
+        property,
         /// The legacy name of `@keyframes` (Compatibility Standard §3.2).
         @"-webkit-keyframes",
     };
