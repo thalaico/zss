@@ -1131,3 +1131,74 @@ pub const Content = union(enum) {
     /// TextId indexes into Environment.texts; resolved at layout time via env.getText().
     string: @import("../zss.zig").Environment.TextId,
 };
+// ── CSS Transforms 1 / 2 ──────────────────────────────────────────────────────
+// Every transform function but perspective() parses (Transforms 2 §12). Painting is
+// flat (`transform-style: flat`, the initial value; the 3D rendering properties
+// perspective, perspective-origin, transform-style and backface-visibility do not
+// parse): an element's plane is flattened into its parent's, so a matrix acts on
+// points (x, y, 0, 1) and only its affine part is seen. A matrix3d() whose fourth
+// row (m14, m24, m34, m44) is not (0, 0, 0, 1) projects and does not parse.
+
+/// A <transform-function> (CSS Transforms 1 §7, 2 §12), kept as its primitive (§7.2:
+/// translateX(x) = translate(x, 0, 0), scaleY(y) = scale(1, y, 1), rotate(a) =
+/// rotate3d(0, 0, 1, a)); skewX(a) is skew(a, 0), skewY(a) skew(0, a).
+pub const TransformFunction = union(enum) {
+    /// matrix() (2D, `is_2d`) or matrix3d(), column-major: m11 m12 m13 m14 m21 …
+    matrix: struct { m: [16]f32, is_2d: bool },
+    /// Percentages refer to the reference box (x: its width, y: its height); `z` is a
+    /// <length>.
+    translate: struct { x: LengthPercentage, y: LengthPercentage, z: LengthPercentage },
+    scale: [3]f32,
+    /// About the axis [x, y, z], degrees, clockwise when looking from the axis' end.
+    rotate: struct { axis: [3]f32, angle: f32 },
+    /// Degrees: [ax, ay].
+    skew: [2]f32,
+};
+
+/// A <transform-list> (Transforms 1 §3), interned by the environment.
+pub const TransformList = struct {
+    functions: []const TransformFunction,
+};
+
+/// The `transform` property. The computed value keeps the font sizes `em` / `rem`
+/// lengths in the list resolve against (Transforms 1 §3: "lengths made absolute"):
+/// the element's own, recorded when the value is computed.
+pub const Transform = union(enum) {
+    none,
+    list: struct {
+        list: *const TransformList,
+        font_size: f32 = 0,
+        root_font_size: f32 = 0,
+    },
+};
+
+/// The `translate` property (Transforms 2 §5).
+pub const Translate = union(enum) {
+    none,
+    /// `z` is a <length> (0 when not given).
+    xyz: struct { x: LengthPercentage, y: LengthPercentage, z: LengthPercentage },
+};
+
+/// The `rotate` property (Transforms 2 §5).
+pub const Rotate = union(enum) {
+    none,
+    /// About the axis [x, y, z]; [0, 0, 1] for an <angle> alone. Degrees.
+    axis_angle: struct { axis: [3]f32, angle: f32 },
+};
+
+/// The `scale` property (Transforms 2 §5).
+pub const Scale = union(enum) {
+    none,
+    xyz: [3]f32,
+};
+
+/// The `transform-origin` property (Transforms 1 §4): offsets from the top left corner
+/// of the reference box, and a z offset (a <length>).
+pub const TransformOrigin = struct {
+    x: LengthPercentage,
+    y: LengthPercentage,
+    z: LengthPercentage = .{ .px = 0 },
+};
+
+/// The `transform-box` property (Transforms 1 §5).
+pub const TransformBox = enum { content_box, border_box, fill_box, stroke_box, view_box };

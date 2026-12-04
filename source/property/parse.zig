@@ -2149,3 +2149,47 @@ pub fn animation(ctx: *Context, declaration_index: Ast.Index, env: *Environment)
         .play_state = .{ .declared = ids[@intFromEnum(AnimationPart.play_state)] },
     } };
 }
+
+// --- CSS Transforms 1 / 2 ---
+
+pub fn transform(ctx: *Context, declaration_index: Ast.Index, env: *Environment) !?ReturnType(.transform) {
+    ctx.initDecl(declaration_index);
+    const value = (try values.parse.transform(ctx, env)) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .transform = .{ .transform = .{ .declared = value } } };
+}
+
+pub fn translate(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.translate) {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.translate(ctx) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .transform = .{ .translate = .{ .declared = value } } };
+}
+
+pub fn rotate(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.rotate) {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.rotate(ctx) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .transform = .{ .rotate = .{ .declared = value } } };
+}
+
+pub fn scale(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.scale) {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.scale(ctx) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .transform = .{ .scale = .{ .declared = value } } };
+}
+
+pub fn @"transform-origin"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"transform-origin") {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.transformOrigin(ctx) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .transform = .{ .origin = .{ .declared = value } } };
+}
+
+pub fn @"transform-box"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"transform-box") {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.transformBox(ctx) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .transform = .{ .box = .{ .declared = value } } };
+}

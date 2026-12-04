@@ -75,6 +75,7 @@ const BoxGenComputedValues = struct {
     font: ?ComputedValues(.font) = null,
     grid_template: ?ComputedValues(.grid_template) = null,
     generated_content: ?ComputedValues(.generated_content) = null,
+    transform: ?ComputedValues(.transform) = null,
     // Cosmetic groups (merged from CosmeticComputedValues to avoid second pass)
     border_colors: ?ComputedValues(.border_colors) = null,
     border_radii: ?ComputedValues(.border_radii) = null,
@@ -282,6 +283,16 @@ pub fn stageCosmeticValues(sc: *StyleComputer, comptime stage: Stage) void {
     if (cur.background_clip == null) cur.background_clip = sc.getSpecifiedValue(stage, .background_clip);
     if (cur.background == null) cur.background = sc.getSpecifiedValue(stage, .background);
     if (cur.opacity == null) cur.opacity = sc.getSpecifiedValue(stage, .opacity);
+    // Box generation reads it (a transformed box is a containing block for all
+    // its descendants, CSS Transforms 1 §2).
+    if (cur.transform == null) {
+        const specified = sc.getSpecifiedValue(stage, .transform);
+        // Almost every element has the initial values: no root font size to find.
+        cur.transform = if (zss.values.transform.isInitial(specified))
+            specified
+        else
+            computeTransform(specified, cur.font.?.font_size.px_val(), rootFontSizePx(stage, sc, sc.current.node));
+    }
 }
 
 pub fn setCurrentNode(sc: *StyleComputer, comptime stage: Stage, node: NodeId) !void {
@@ -339,6 +350,33 @@ fn completeComputedValues(sc: *StyleComputer, comptime stage: Stage) void {
     // The grid properties keep their font-relative lengths (a track list is shared
     // by the elements that declare it): who reads them resolves `em` / `rem`.
     if (cur.grid_template == null) cur.grid_template = sc.getSpecifiedValue(stage, .grid_template);
+    if (cur.transform == null) cur.transform = computeTransform(sc.getSpecifiedValue(stage, .transform), font_px, root_px);
+}
+
+/// CSS Transforms 1 §3-§4, 2 §5: lengths made absolute. A transform list is shared by
+/// the elements that declare it: its value records the font sizes its `em` / `rem`
+/// lengths resolve against.
+pub fn computeTransform(specified: SpecifiedValues(.transform), font_px: f32, root_px: f32) ComputedValues(.transform) {
+    var v = specified;
+    switch (v.transform) {
+        .none => {},
+        .list => |*l| {
+            l.font_size = font_px;
+            l.root_font_size = root_px;
+        },
+    }
+    switch (v.translate) {
+        .none => {},
+        .xyz => |*t| {
+            t.x = t.x.resolveEm(font_px, root_px);
+            t.y = t.y.resolveEm(font_px, root_px);
+            t.z = t.z.resolveEm(font_px, root_px);
+        },
+    }
+    v.origin.x = v.origin.x.resolveEm(font_px, root_px);
+    v.origin.y = v.origin.y.resolveEm(font_px, root_px);
+    v.origin.z = v.origin.z.resolveEm(font_px, root_px);
+    return v;
 }
 
 /// Finish the per-element table after box generation (CSS-CASCADE-4 §4.4:
@@ -735,6 +773,7 @@ fn specifiedToComputed(comptime stage: Stage, comptime group: groups.Tag, specif
         .content_width, .content_height, .horizontal_edges, .vertical_edges, .insets => {
             return resolveEmLengths(group, specified, sc.resolvedFontSizePxForNode(stage, node), rootFontSizePx(stage, sc, node));
         },
+        .transform => return computeTransform(specified, sc.resolvedFontSizePxForNode(stage, node), rootFontSizePx(stage, sc, node)),
         .border_radii => {
             var v = specified;
             const font_px = sc.resolvedFontSizePxForNode(stage, node);

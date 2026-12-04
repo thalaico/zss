@@ -3127,3 +3127,337 @@ test "flex and content-alignment value parsers" {
     try std.testing.expectEqual(@as(i32, -3), (try ns.run(&env, i32, integer, "-3")).?);
     try expect((try ns.run(&env, i32, integer, "1.5")) == null);
 }
+
+// ── CSS Transforms 1 / 2 ──────────────────────────────────────────────────────
+
+/// A <number> (also a math function of type <number>). Consumes nothing on failure.
+pub fn numberValue(ctx: *Context) ?f32 {
+    const item = ctx.next() orelse return null;
+    switch (item.tag) {
+        .token_integer => if (item.index.extra(ctx.ast).integer) |i| return @floatFromInt(i),
+        .token_number => if (item.index.extra(ctx.ast).number) |n| return n,
+        .function => if (ctx.env) |env| {
+            if (zss.values.calc.isMathFunction(ctx.source_code, ctx.ast, item.index)) {
+                const value = zss.values.calc.parseNumberOrLength(ctx.ast, ctx.source_code, &env.calc, env.allocator, item.index, .{
+                    .percentages = false,
+                    .viewport_width_px = ctx.viewport_width_px,
+                    .viewport_height_px = ctx.viewport_height_px,
+                }) catch null;
+                if (value) |v| if (v == .number) return v.number;
+            }
+        },
+        else => {},
+    }
+    ctx.resetPoint(item.index);
+    return null;
+}
+
+/// A <number> or a <percentage> as a number (100% = 1): the arguments of scale()
+/// (Transforms 2 §12.2) and the `scale` property.
+fn numberPercentage(ctx: *Context) ?f32 {
+    if (numberValue(ctx)) |n| return n;
+    const item = ctx.next() orelse return null;
+    if (item.tag == .token_percentage) if (item.index.extra(ctx.ast).number) |n| return n / 100.0;
+    ctx.resetPoint(item.index);
+    return null;
+}
+
+/// An <angle> in degrees, also a math function of type <angle>; with `zero`, a
+/// unitless 0 too (Transforms 1 §7: "a <zero> behaves the same as 0deg").
+fn transformAngle(ctx: *Context, zero: bool) ?f32 {
+    if (angle(ctx)) |a| return a;
+    const item = ctx.next() orelse return null;
+    switch (item.tag) {
+        .token_integer => if (zero and (item.index.extra(ctx.ast).integer orelse 1) == 0) return 0,
+        .token_number => if (zero and (item.index.extra(ctx.ast).number orelse 1) == 0) return 0,
+        .function => if (ctx.env) |env| {
+            if (zss.values.calc.isMathFunction(ctx.source_code, ctx.ast, item.index)) {
+                if (zss.values.calc.parseAngle(ctx.ast, ctx.source_code, &env.calc, env.allocator, item.index) catch null) |a| return a;
+            }
+        },
+        else => {},
+    }
+    ctx.resetPoint(item.index);
+    return null;
+}
+
+fn skipComma(ctx: *Context) bool {
+    const item = ctx.next() orelse return false;
+    if (item.tag == .token_comma) return true;
+    ctx.resetPoint(item.index);
+    return false;
+}
+
+const TransformName = enum {
+    matrix,
+    matrix3d,
+    translate,
+    translate3d,
+    translateX,
+    translateY,
+    translateZ,
+    scale,
+    scale3d,
+    scaleX,
+    scaleY,
+    scaleZ,
+    rotate,
+    rotate3d,
+    rotateX,
+    rotateY,
+    rotateZ,
+    skew,
+    skewX,
+    skewY,
+};
+
+/// The arguments of the transform function `name` (the current sequence: the
+/// function's children), or null when they do not match its grammar.
+fn transformArguments(ctx: *Context, name: TransformName) ?types.TransformFunction {
+    const LP = types.LengthPercentage;
+    const zero: LP = .{ .px = 0 };
+    const f: types.TransformFunction = switch (name) {
+        .matrix, .matrix3d => blk: {
+            const count: usize = if (name == .matrix) 6 else 16;
+            var args: [16]f32 = undefined;
+            for (0..count) |i| {
+                if (i > 0 and !skipComma(ctx)) return null;
+                args[i] = numberValue(ctx) orelse return null;
+            }
+            if (name == .matrix) {
+                // matrix(a, b, c, d, e, f) = the 4x4 matrix with m11 = a, m12 = b,
+                // m21 = c, m22 = d, m41 = e, m42 = f (Transforms 1 §12).
+                var m = identity16;
+                m[0] = args[0];
+                m[1] = args[1];
+                m[4] = args[2];
+                m[5] = args[3];
+                m[12] = args[4];
+                m[13] = args[5];
+                break :blk .{ .matrix = .{ .m = m, .is_2d = true } };
+            }
+            // A fourth row other than (0, 0, 0, 1) holds perspective terms: the plane
+            // maps projectively (also after a later rotation feeds z into it), which
+            // is not painted here, so it does not parse.
+            if (args[3] != 0 or args[7] != 0 or args[11] != 0 or args[15] != 1) return null;
+            break :blk .{ .matrix = .{ .m = args, .is_2d = false } };
+        },
+        .translate => blk: {
+            const x = lengthPercentage(ctx, LP) orelse return null;
+            const y = if (skipComma(ctx)) lengthPercentage(ctx, LP) orelse return null else zero;
+            break :blk .{ .translate = .{ .x = x, .y = y, .z = zero } };
+        },
+        .translate3d => blk: {
+            const x = lengthPercentage(ctx, LP) orelse return null;
+            if (!skipComma(ctx)) return null;
+            const y = lengthPercentage(ctx, LP) orelse return null;
+            if (!skipComma(ctx)) return null;
+            const z = length(ctx, LP) orelse return null;
+            break :blk .{ .translate = .{ .x = x, .y = y, .z = z } };
+        },
+        .translateX => .{ .translate = .{ .x = lengthPercentage(ctx, LP) orelse return null, .y = zero, .z = zero } },
+        .translateY => .{ .translate = .{ .x = zero, .y = lengthPercentage(ctx, LP) orelse return null, .z = zero } },
+        .translateZ => .{ .translate = .{ .x = zero, .y = zero, .z = length(ctx, LP) orelse return null } },
+        .scale => blk: {
+            const sx = numberPercentage(ctx) orelse return null;
+            const sy = if (skipComma(ctx)) numberPercentage(ctx) orelse return null else sx;
+            break :blk .{ .scale = .{ sx, sy, 1 } };
+        },
+        .scale3d => blk: {
+            var s: [3]f32 = undefined;
+            for (0..3) |i| {
+                if (i > 0 and !skipComma(ctx)) return null;
+                s[i] = numberPercentage(ctx) orelse return null;
+            }
+            break :blk .{ .scale = s };
+        },
+        .scaleX => .{ .scale = .{ numberPercentage(ctx) orelse return null, 1, 1 } },
+        .scaleY => .{ .scale = .{ 1, numberPercentage(ctx) orelse return null, 1 } },
+        .scaleZ => .{ .scale = .{ 1, 1, numberPercentage(ctx) orelse return null } },
+        .rotate, .rotateZ => .{ .rotate = .{ .axis = .{ 0, 0, 1 }, .angle = transformAngle(ctx, true) orelse return null } },
+        .rotateX => .{ .rotate = .{ .axis = .{ 1, 0, 0 }, .angle = transformAngle(ctx, true) orelse return null } },
+        .rotateY => .{ .rotate = .{ .axis = .{ 0, 1, 0 }, .angle = transformAngle(ctx, true) orelse return null } },
+        .rotate3d => blk: {
+            var axis: [3]f32 = undefined;
+            for (0..3) |i| {
+                if (i > 0 and !skipComma(ctx)) return null;
+                axis[i] = numberValue(ctx) orelse return null;
+            }
+            if (!skipComma(ctx)) return null;
+            break :blk .{ .rotate = .{ .axis = axis, .angle = transformAngle(ctx, true) orelse return null } };
+        },
+        .skew => blk: {
+            const ax = transformAngle(ctx, true) orelse return null;
+            const ay = if (skipComma(ctx)) transformAngle(ctx, true) orelse return null else 0;
+            break :blk .{ .skew = .{ ax, ay } };
+        },
+        .skewX => .{ .skew = .{ transformAngle(ctx, true) orelse return null, 0 } },
+        .skewY => .{ .skew = .{ 0, transformAngle(ctx, true) orelse return null } },
+    };
+    if (!ctx.empty()) return null;
+    return f;
+}
+
+const identity16 = [16]f32{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+
+/// `none | <transform-list>` (Transforms 1 §3) up to the end of the value: `.none`,
+/// a list, or null when it is not valid (also for perspective(), see TransformFunction).
+pub fn transform(ctx: *Context, env: *Environment) !?types.Transform {
+    if (keyword(ctx, bool, &.{.{ "none", true }}) != null) return .none;
+    var functions: std.ArrayListUnmanaged(types.TransformFunction) = .empty;
+    defer functions.deinit(env.allocator);
+    while (ctx.next()) |item| {
+        if (item.tag != .function) return null;
+        const name = ctx.source_code.mapIdentifierValue(item.index.location(ctx.ast), TransformName, &.{
+            .{ "matrix", .matrix },           .{ "matrix3d", .matrix3d },
+            .{ "translate", .translate },     .{ "translate3d", .translate3d },
+            .{ "translatex", .translateX },   .{ "translatey", .translateY },
+            .{ "translatez", .translateZ },   .{ "scale", .scale },
+            .{ "scale3d", .scale3d },         .{ "scalex", .scaleX },
+            .{ "scaley", .scaleY },           .{ "scalez", .scaleZ },
+            .{ "rotate", .rotate },           .{ "rotate3d", .rotate3d },
+            .{ "rotatex", .rotateX },         .{ "rotatey", .rotateY },
+            .{ "rotatez", .rotateZ },         .{ "skew", .skew },
+            .{ "skewx", .skewX },             .{ "skewy", .skewY },
+        }) orelse return null;
+        const state = ctx.enterSequence(item.index);
+        const f = transformArguments(ctx, name);
+        ctx.resetState(state);
+        try functions.append(env.allocator, f orelse return null);
+    }
+    if (functions.items.len == 0) return null;
+    return .{ .list = .{ .list = try env.internTransformList(.{ .functions = functions.items }) } };
+}
+
+/// `none | <length-percentage> [ <length-percentage> <length>? ]?` (Transforms 2 §5).
+pub fn translate(ctx: *Context) ?types.Translate {
+    if (keyword(ctx, bool, &.{.{ "none", true }}) != null) return .none;
+    const LP = types.LengthPercentage;
+    const x = lengthPercentage(ctx, LP) orelse return null;
+    const y = lengthPercentage(ctx, LP) orelse LP{ .px = 0 };
+    const z = if (ctx.empty()) LP{ .px = 0 } else length(ctx, LP) orelse return null;
+    return .{ .xyz = .{ .x = x, .y = y, .z = z } };
+}
+
+/// `none | <angle> | [ x | y | z | <number>{3} ] && <angle>` (Transforms 2 §5).
+pub fn rotate(ctx: *Context) ?types.Rotate {
+    if (keyword(ctx, bool, &.{.{ "none", true }}) != null) return .none;
+    const Axis = enum { x, y, z };
+    var axis: ?[3]f32 = null;
+    var degrees: ?f32 = transformAngle(ctx, false);
+    for (0..2) |_| {
+        if (axis == null) {
+            if (keyword(ctx, Axis, &.{ .{ "x", .x }, .{ "y", .y }, .{ "z", .z } })) |a| {
+                axis = switch (a) {
+                    .x => .{ 1, 0, 0 },
+                    .y => .{ 0, 1, 0 },
+                    .z => .{ 0, 0, 1 },
+                };
+                continue;
+            }
+            if (numberValue(ctx)) |n0| {
+                const n1 = numberValue(ctx) orelse return null;
+                const n2 = numberValue(ctx) orelse return null;
+                axis = .{ n0, n1, n2 };
+                continue;
+            }
+        }
+        if (degrees == null) if (transformAngle(ctx, false)) |a| {
+            degrees = a;
+            continue;
+        };
+        break;
+    }
+    return .{ .axis_angle = .{ .axis = axis orelse .{ 0, 0, 1 }, .angle = degrees orelse return null } };
+}
+
+/// `none | [ <number> | <percentage> ]{1,3}` (Transforms 2 §5).
+pub fn scale(ctx: *Context) ?types.Scale {
+    if (keyword(ctx, bool, &.{.{ "none", true }}) != null) return .none;
+    const sx = numberPercentage(ctx) orelse return null;
+    const sy = numberPercentage(ctx) orelse sx;
+    const sz = numberPercentage(ctx) orelse 1;
+    return .{ .xyz = .{ sx, sy, sz } };
+}
+
+/// `transform-origin` (Transforms 1 §4).
+pub fn transformOrigin(ctx: *Context) ?types.TransformOrigin {
+    const LP = types.LengthPercentage;
+    const Kw = enum { left, center, right, top, bottom };
+    const Part = union(enum) { kw: Kw, lp: LP };
+    var parts: [2]Part = undefined;
+    var n: usize = 0;
+    while (n < 2) {
+        if (keyword(ctx, Kw, &.{ .{ "left", .left }, .{ "center", .center }, .{ "right", .right }, .{ "top", .top }, .{ "bottom", .bottom } })) |k| {
+            parts[n] = .{ .kw = k };
+        } else if (lengthPercentage(ctx, LP)) |v| {
+            parts[n] = .{ .lp = v };
+        } else break;
+        n += 1;
+    }
+    if (n == 0) return null;
+    const pct = struct {
+        fn of(number_: f32) LP {
+            return .{ .percentage = .{ .number = number_ } };
+        }
+        fn x(k: Kw) ?LP {
+            return switch (k) {
+                .left => of(0),
+                .center => of(50),
+                .right => of(100),
+                .top, .bottom => null,
+            };
+        }
+        fn y(k: Kw) ?LP {
+            return switch (k) {
+                .top => of(0),
+                .center => of(50),
+                .bottom => of(100),
+                .left, .right => null,
+            };
+        }
+    };
+    var origin: types.TransformOrigin = .{ .x = pct.of(50), .y = pct.of(50) };
+    if (n == 1) {
+        switch (parts[0]) {
+            .lp => |v| origin.x = v,
+            .kw => |k| if (pct.x(k)) |v| {
+                origin.x = v;
+            } else {
+                origin.y = pct.y(k).?;
+            },
+        }
+        return origin;
+    }
+    // Two values: horizontal then vertical, unless two keywords say otherwise
+    // (`top left`): a keyword pair may come in either order.
+    const a = parts[0];
+    const b = parts[1];
+    if (a == .kw and b == .kw and (pct.x(a.kw) == null or pct.y(b.kw) == null)) {
+        // Swapped: the first must be vertical, the second horizontal.
+        origin.y = pct.y(a.kw) orelse return null;
+        origin.x = pct.x(b.kw) orelse return null;
+    } else {
+        origin.x = switch (a) {
+            .lp => |v| v,
+            .kw => |k| pct.x(k) orelse return null,
+        };
+        origin.y = switch (b) {
+            .lp => |v| v,
+            .kw => |k| pct.y(k) orelse return null,
+        };
+    }
+    if (!ctx.empty()) origin.z = length(ctx, LP) orelse return null;
+    return origin;
+}
+
+/// `transform-box` (Transforms 1 §5).
+pub fn transformBox(ctx: *Context) ?types.TransformBox {
+    return keyword(ctx, types.TransformBox, &.{
+        .{ "content-box", .content_box },
+        .{ "border-box", .border_box },
+        .{ "fill-box", .fill_box },
+        .{ "stroke-box", .stroke_box },
+        .{ "view-box", .view_box },
+    });
+}

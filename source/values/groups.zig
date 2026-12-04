@@ -33,6 +33,7 @@ pub const Tag = enum {
     grid_template,
     generated_content,
     animation,
+    transform,
 
     fn Value(comptime tag: Tag) type {
         return switch (tag) {
@@ -55,6 +56,7 @@ pub const Tag = enum {
             .grid_template => GridTemplate,
             .generated_content => GeneratedContent,
             .animation => Animation,
+            .transform => Transform,
         };
     }
 
@@ -79,6 +81,7 @@ pub const Tag = enum {
             .grid_template,
             .generated_content,
             .animation,
+            .transform,
             => .not_inherited,
 
             .color,
@@ -108,6 +111,7 @@ pub const Tag = enum {
             .grid_template,
             .generated_content,
             .animation,
+            .transform,
             => .single,
 
             .background_clip,
@@ -673,5 +677,29 @@ pub const GeneratedContent = struct {
 
     pub const initial_values = GeneratedContent{
         .content = .normal,
+    };
+};
+/// CSS Transforms 1 / 2 (the 2D subset).
+/// transform -> transform
+/// translate -> translate
+/// rotate -> rotate
+/// scale -> scale
+/// origin -> transform-origin
+/// box -> transform-box
+pub const Transform = struct {
+    transform: types.Transform,
+    translate: types.Translate,
+    rotate: types.Rotate,
+    scale: types.Scale,
+    origin: types.TransformOrigin,
+    box: types.TransformBox,
+
+    pub const initial_values = Transform{
+        .transform = .none,
+        .translate = .none,
+        .rotate = .none,
+        .scale = .none,
+        .origin = .{ .x = .{ .percentage = .{ .number = 50 } }, .y = .{ .percentage = .{ .number = 50 } } },
+        .box = .view_box,
     };
 };

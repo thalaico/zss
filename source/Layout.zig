@@ -196,12 +196,45 @@ pub fn run(layout: *Layout, allocator: Allocator) Error!BoxTree {
     // box tree keeps them so callers can read computed styles (getComputedStyle,
     // inheritance queries) without re-running the cascade.
     box_tree.computed_styles = layout.computer.takeStage(.box_gen);
+    try elementTransforms(layout.inputs.env, &box_tree);
 
     if (layout.incremental) |inc| {
         layout.reuse_state.releasePrevious(inc.previous, &box_tree);
         layout.incremental = null;
     }
     return box_tree;
+}
+
+/// The transformation matrices of the transformed boxes (`BoxTree.transforms`), from
+/// their computed values and their reference boxes (CSS Transforms 1 §5, 2 §6).
+fn elementTransforms(env: *const Environment, box_tree: *BoxTree) !void {
+    const transform = zss.values.transform;
+    const root_font: f32 = if (env.root_node) |root| (if (box_tree.computed_styles.get(root)) |v| (if (v.font) |f| f.font_size.px_val() else 16) else 16) else 16;
+    for (box_tree.subtrees.items) |subtree| {
+        const view = subtree.view();
+        const intrinsic = view.items(.intrinsic);
+        for (intrinsic, 0..) |flags, i| {
+            if (!flags.transformed or view.items(.type)[i] != .block) continue;
+            const node = view.items(.node)[i] orelse continue;
+            const values = box_tree.computed_styles.get(node) orelse continue;
+            const t = values.transform orelse continue;
+            const offsets = view.items(.box_offsets)[i];
+            const px = struct {
+                fn f(u: math.Unit) f64 {
+                    return @as(f64, @floatFromInt(u)) / math.units_per_pixel;
+                }
+            }.f;
+            const ref: [4]f64 = if (transform.usesContentBox(t.box))
+                .{ px(offsets.content_pos.x), px(offsets.content_pos.y), px(offsets.content_size.w), px(offsets.content_size.h) }
+            else
+                .{ 0, 0, px(offsets.border_size.w), px(offsets.border_size.h) };
+            const font: f32 = if (values.font) |f| f.font_size.px_val() else 16;
+            try box_tree.transforms.put(box_tree.allocator, node, .{
+                .matrix = transform.elementMatrix(&env.calc, t, ref, font, root_font),
+                .ref = ref,
+            });
+        }
+    }
 }
 
 /// A layout's result brought up to date after changes that move no box

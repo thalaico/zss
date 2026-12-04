@@ -1365,6 +1365,12 @@ fn writeBlockCosmetic(
         .relative, .absolute, .fixed => true,
     };
     subtree.items(.fixed_position)[index] = position == .fixed;
+    // CSS Transforms 1 §2: a transform establishes a containing block for all
+    // descendants (abspos and fixed-position ones: `positioned.zig`, the host).
+    subtree.items(.intrinsic)[index].transformed = if (bgc.transform) |t|
+        zss.values.transform.transformed(t)
+    else
+        zss.values.transform.transformed(layout.computer.getSpecifiedValueForNode(.box_gen, .transform, node));
     // CSS Overflow 3 §3.3: the root element's overflow is propagated to the
     // viewport, and when the root's is visible the body element's is
     // instead; the element it is propagated from has a used value of

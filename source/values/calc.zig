@@ -281,10 +281,12 @@ pub const Value = union(enum) {
     node: Id,
 };
 
-/// What a sub-expression evaluates to (§10.7).
+/// What a sub-expression evaluates to (§10.7). An <angle> is in degrees: every angle
+/// unit is absolute (§7.1), so angles always fold.
 const Typed = union(enum) {
     number: f32,
     length: Value,
+    angle: f32,
 };
 
 pub const Options = struct {
@@ -384,7 +386,7 @@ const Parser = struct {
                         // Division by zero yields an infinity (§10.9),
                         // clamped when the value is used.
                         .number => |n| acc = try p.mul(acc, .{ .number = 1 / n }),
-                        .length => return error.Invalid,
+                        .length, .angle => return error.Invalid,
                     }
                 },
                 else => {
@@ -411,6 +413,7 @@ const Parser = struct {
                 const unit_index = children.nextSkipSpaces(p.ast) orelse return error.Invalid;
                 const number: f32 = index.extra(p.ast).number orelse
                     @floatFromInt(index.extra(p.ast).integer orelse return error.Invalid);
+                if (angleFactor(p.source_code, p.ast, unit_index)) |factor| return .{ .angle = number * factor };
                 const unit = unit_index.extra(p.ast).unit orelse return error.Invalid;
                 const linear: Linear = switch (unit) {
                     .em => .{ .em = number },
@@ -434,10 +437,14 @@ const Parser = struct {
         switch (a) {
             .number => |x| switch (b) {
                 .number => |y| return .{ .number = x + y },
-                .length => return error.Invalid,
+                .length, .angle => return error.Invalid,
+            },
+            .angle => |x| switch (b) {
+                .angle => |y| return .{ .angle = x + y },
+                .number, .length => return error.Invalid,
             },
             .length => |x| switch (b) {
-                .number => return error.Invalid,
+                .number, .angle => return error.Invalid,
                 .length => |y| {
                     if (x == .linear and y == .linear) return .{ .length = .{ .linear = x.linear.add(y.linear) } };
                     const ids = [2]Id{ try p.node(x), try p.node(y) };
@@ -452,10 +459,15 @@ const Parser = struct {
             .number => |x| switch (b) {
                 .number => |y| return .{ .number = x * y },
                 .length => |y| return p.scaleLength(y, x),
+                .angle => |y| return .{ .angle = x * y },
+            },
+            .angle => |x| switch (b) {
+                .number => |y| return .{ .angle = x * y },
+                .length, .angle => return error.Invalid,
             },
             .length => |x| switch (b) {
                 .number => |y| return p.scaleLength(x, y),
-                .length => return error.Invalid,
+                .length, .angle => return error.Invalid,
             },
         }
     }
@@ -473,13 +485,21 @@ const Parser = struct {
                 var result: f32 = args[0].number;
                 for (args[1..]) |arg| switch (arg) {
                     .number => |n| result = if (op == .min) @min(result, n) else @max(result, n),
-                    .length => return error.Invalid,
+                    .length, .angle => return error.Invalid,
                 };
                 return .{ .number = result };
             },
+            .angle => {
+                var result: f32 = args[0].angle;
+                for (args[1..]) |arg| switch (arg) {
+                    .angle => |n| result = if (op == .min) @min(result, n) else @max(result, n),
+                    .length, .number => return error.Invalid,
+                };
+                return .{ .angle = result };
+            },
             .length => {},
         }
-        for (args) |arg| if (arg == .number) return error.Invalid;
+        for (args) |arg| if (arg != .length) return error.Invalid;
         // Comparable without context: all linear, in the same single unit.
         fold: {
             var unit: ?Linear.SoleUnit = null;
@@ -516,7 +536,10 @@ const Parser = struct {
         if (args[0] == .number and args[1] == .number and args[2] == .number) {
             return .{ .number = @max(args[0].number, @min(args[1].number, args[2].number)) };
         }
-        for (args) |arg| if (arg == .number) return error.Invalid;
+        if (args[0] == .angle and args[1] == .angle and args[2] == .angle) {
+            return .{ .angle = @max(args[0].angle, @min(args[1].angle, args[2].angle)) };
+        }
+        for (args) |arg| if (arg != .length) return error.Invalid;
         // clamp(MIN, VAL, MAX) = max(MIN, min(VAL, MAX)); reuse min/max folding.
         const inner = try p.minMax(.min, &.{ args[1], args[2] });
         return p.minMax(.max, &.{ args[0], inner });
@@ -549,7 +572,32 @@ pub fn parseLength(
     return switch (typed) {
         .number => |n| if (n == 0) .{ .linear = .{} } else null,
         .length => |v| v,
+        .angle => null,
     };
+}
+
+/// Parses the math function at `function_index` as an <angle> (CSS Values 4 §7.1),
+/// in degrees. Null if it is not a math function or not an angle.
+pub fn parseAngle(ast: Ast, source_code: SourceCode, table: *Table, allocator: Allocator, function_index: Ast.Index) Allocator.Error!?f32 {
+    var p: Parser = .{ .ast = ast, .source_code = source_code, .table = table, .allocator = allocator, .options = .{ .percentages = false, .viewport_width_px = 0, .viewport_height_px = 0 } };
+    const typed = p.function(function_index) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Invalid => return null,
+    };
+    return switch (typed) {
+        .angle => |a| a,
+        .number, .length => null,
+    };
+}
+
+/// Degrees per unit of the angle unit at `unit_index` (CSS Values 4 §7.1), or null.
+pub fn angleFactor(source_code: SourceCode, ast: Ast, unit_index: Ast.Index) ?f32 {
+    return source_code.mapIdentifierValue(unit_index.location(ast), f32, &.{
+        .{ "deg", 1.0 },
+        .{ "grad", 0.9 },
+        .{ "rad", 180.0 / std.math.pi },
+        .{ "turn", 360.0 },
+    });
 }
 
 pub const NumberOrLength = union(enum) {
@@ -576,6 +624,7 @@ pub fn parseNumberOrLength(
     return switch (typed) {
         .number => |n| .{ .number = n },
         .length => |v| .{ .length = v },
+        .angle => null,
     };
 }
 

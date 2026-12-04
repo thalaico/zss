@@ -16,7 +16,9 @@
 //!     are set (§10.6.4);
 //!   - places the margin box: `left`, else `right` from the containing
 //!     block's right padding edge, else the static position; likewise
-//!     vertically. `position: fixed` boxes use the viewport.
+//!     vertically. `position: fixed` boxes use the viewport, or the padding
+//!     box of the nearest transformed ancestor (CSS Transforms 1 §2: a
+//!     transform establishes a containing block for all descendants).
 //! The position is written as `insets` relative to the containing-block
 //! origin the renderer uses for the box (cb_origin + insets + border_pos).
 
@@ -63,6 +65,7 @@ fn visit(
     parent: ?Subtree.Size,
     parent_content: math.Vector,
     cb: Cb,
+    /// The containing block of a `position: fixed` box here.
     viewport: Cb,
 ) void {
     // A range taken over from the previous layout (`reuse.zig`): its
@@ -83,7 +86,8 @@ fn visit(
         .y = origin.y +| offset.y +| insets.y +| bo.border_pos.y,
     };
     const content: math.Vector = .{ .x = border_origin.x +| bo.content_pos.x, .y = border_origin.y +| bo.content_pos.y };
-    const positioned = block_type == .block and (out_of_flow or view.items(.creates_absolute_cb)[index]);
+    const transformed = block_type == .block and view.items(.intrinsic)[index].transformed;
+    const positioned = block_type == .block and (out_of_flow or view.items(.creates_absolute_cb)[index] or transformed);
     const child_cb: Cb = if (positioned) blk: {
         const borders = view.items(.borders)[index];
         break :blk .{
@@ -94,15 +98,16 @@ fn visit(
             },
         };
     } else cb;
+    const child_fixed_cb = if (transformed) child_cb else viewport;
 
     switch (block_type) {
         .subtree_proxy => |child_id| {
             const child_view = layout.box_tree.ptr.getSubtree(child_id).view();
-            if (child_view.len > 0) visit(layout, child_view, child_id, 0, null, border_origin, child_cb, viewport);
+            if (child_view.len > 0) visit(layout, child_view, child_id, 0, null, border_origin, child_cb, child_fixed_cb);
         },
         else => {
             var it: Subtree.Iterator = .{ .current = index + 1, .end = index + view.items(.skip)[index] };
-            while (it.next(view)) |child| visit(layout, view, subtree_id, child, index, content, child_cb, viewport);
+            while (it.next(view)) |child| visit(layout, view, subtree_id, child, index, content, child_cb, child_fixed_cb);
         },
     }
 }

@@ -69,6 +69,8 @@ url_texts: std.AutoHashMapUnmanaged(UrlId, []const u8) = .empty,
 url_text_images: std.StringHashMapUnmanaged(zss.Images.Handle) = .empty,
 /// Every gradient a declaration named, once each (by its canonical text).
 gradients: std.StringHashMapUnmanaged(*const zss.values.types.Gradient) = .empty,
+/// Interned transform lists (`internTransformList`).
+transform_lists: std.StringHashMapUnmanaged(*const zss.values.types.TransformList) = .empty,
 /// Grid identifiers (line and area names): `grid_idents.items[id - 1]` is the name of
 /// `id`.
 grid_idents: std.ArrayListUnmanaged([]const u8) = .empty,
@@ -278,6 +280,15 @@ pub fn deinit(env: *Environment) void {
             env.allocator.free(entry.key_ptr.*);
         }
         env.gradients.deinit(env.allocator);
+    }
+    {
+        var it = env.transform_lists.iterator();
+        while (it.next()) |entry| {
+            env.allocator.free(entry.value_ptr.*.functions);
+            env.allocator.destroy(entry.value_ptr.*);
+            env.allocator.free(entry.key_ptr.*);
+        }
+        env.transform_lists.deinit(env.allocator);
     }
     {
         for (env.grid_idents.items) |name| env.allocator.free(name);
@@ -762,6 +773,51 @@ pub fn internGradient(env: *Environment, gradient: zss.values.types.Gradient) !*
     errdefer env.allocator.free(stops);
     const copy = try env.allocator.create(zss.values.types.Gradient);
     copy.* = .{ .repeating = gradient.repeating, .direction = gradient.direction, .stops = stops };
+    entry.key_ptr.* = owned_key;
+    entry.value_ptr.* = copy;
+    return copy;
+}
+
+/// The environment's copy of the transform list `list` (as `internGradient`).
+pub fn internTransformList(env: *Environment, list: zss.values.types.TransformList) !*const zss.values.types.TransformList {
+    var key: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer key.deinit(env.allocator);
+    // Every field, exactly (`{any}` stops at a nesting depth: percentages would
+    // share a key).
+    const w = key.writer(env.allocator);
+    for (list.functions) |f| {
+        try w.print("{s}(", .{@tagName(f)});
+        switch (f) {
+            .matrix => |m| {
+                for (m.m) |v| try w.print("{x},", .{@as(u32, @bitCast(v))});
+                try w.print("{}", .{m.is_2d});
+            },
+            .translate => |t| for ([_]zss.values.types.LengthPercentage{ t.x, t.y, t.z }) |lp| switch (lp) {
+                .px, .em, .rem => |v| try w.print("{s}{x},", .{ @tagName(lp), @as(u32, @bitCast(v)) }),
+                .percentage => |pc| try w.print("%{x},", .{@as(u32, @bitCast(pc.number))}),
+                .calc => |c| try w.print("c{d}:{x}:{x},", .{ @intFromEnum(c.id), @as(u32, @bitCast(c.font_size)), @as(u32, @bitCast(c.root_font_size)) }),
+            },
+            .scale => |sc| for (sc) |v| try w.print("{x},", .{@as(u32, @bitCast(v))}),
+            .rotate => |r| {
+                for (r.axis) |v| try w.print("{x},", .{@as(u32, @bitCast(v))});
+                try w.print("{x}", .{@as(u32, @bitCast(r.angle))});
+            },
+            .skew => |sk| for (sk) |v| try w.print("{x},", .{@as(u32, @bitCast(v))}),
+        }
+        try w.writeAll(");");
+    }
+    const entry = try env.transform_lists.getOrPut(env.allocator, key.items);
+    if (entry.found_existing) {
+        key.deinit(env.allocator);
+        return entry.value_ptr.*;
+    }
+    errdefer env.transform_lists.removeByPtr(entry.key_ptr);
+    const owned_key = try key.toOwnedSlice(env.allocator);
+    errdefer env.allocator.free(owned_key);
+    const functions = try env.allocator.dupe(zss.values.types.TransformFunction, list.functions);
+    errdefer env.allocator.free(functions);
+    const copy = try env.allocator.create(zss.values.types.TransformList);
+    copy.* = .{ .functions = functions };
     entry.key_ptr.* = owned_key;
     entry.value_ptr.* = copy;
     return copy;

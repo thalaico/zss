@@ -24,6 +24,10 @@ computed_styles: zss.Layout.StyleComputer.ComputedStyles = .empty,
 /// them: the resolved value of `grid-template-columns` / `-rows` (CSS Grid 2
 /// §7.2.6).
 grid_tracks: std.AutoHashMapUnmanaged(NodeId, GridTracks) = .empty,
+/// The transformation matrix of every transformed box (CSS Transforms 2 §6), by
+/// node: in the coordinates of its border box (the origin at its top-left
+/// corner). `Layout.run` makes them once the boxes have their sizes.
+transforms: std.AutoHashMapUnmanaged(NodeId, ElementTransform) = .empty,
 /// The viewport the tree was laid out for.
 viewport: math.Size = .{ .w = 0, .h = 0 },
 /// Empty block storage with capacity, handed down from the tree before
@@ -34,6 +38,13 @@ spare_blocks: Subtree.List = .{},
 has_collapsed_borders: bool = false,
 allocator: Allocator,
 debug: Debug = .{},
+
+pub const ElementTransform = struct {
+    /// Column-major 4x4 (`zss.values.transform.Mat4`).
+    matrix: [16]f64,
+    /// The reference box (Transforms 1 §5) in border-box coordinates: x, y, w, h px.
+    ref: [4]f64,
+};
 
 /// The used tracks of a grid container, in grid order (the implicit tracks before
 /// the explicit grid first). The slices are the box tree's.
@@ -67,6 +78,7 @@ pub fn deinit(box_tree: *BoxTree) void {
 pub fn deinitExcept(box_tree: *BoxTree, kept_subtrees: []const bool, kept_ifcs: []const bool) void {
     box_tree.computed_styles.deinit(box_tree.allocator);
     box_tree.spare_blocks.deinit(box_tree.allocator);
+    box_tree.transforms.deinit(box_tree.allocator);
     {
         var it = box_tree.grid_tracks.valueIterator();
         while (it.next()) |tracks| tracks.deinit(box_tree.allocator);
@@ -394,6 +406,10 @@ pub const IntrinsicFlags = struct {
         /// — and `relayout.resolvePercentHeights` sets the resolved one when the parent's
         /// content height becomes definite.
         height_percentage: ?values.types.Percentage = null,
+        /// The element has a transform (CSS Transforms 1 §2, 2 §5: `transform`,
+        /// `translate`, `rotate` or `scale` other than `none`): it establishes a
+        /// containing block for all descendants, fixed-position ones included.
+        transformed: bool = false,
         /// A column flex layout changed this auto-height item's height: its
         /// content is laid out again for the natural height before the next.
         flexed_block: bool = false,
