@@ -697,7 +697,7 @@ pub fn popInitialContainingBlock(box_gen: *BoxGen) void {
     subtree.items(.border_colors)[index] = .{};
     subtree.items(.border_radii)[index] = .{};
     subtree.items(.background)[index] = .{};
-    subtree.items(.overflow)[index] = .visible;
+    subtree.items(.overflow)[index] = .{};
     subtree.items(.opacity)[index] = 1.0;
     subtree.items(.creates_absolute_cb)[index] = false;
     subtree.items(.fixed_position)[index] = false;
@@ -1296,7 +1296,7 @@ fn setDataBlock(
     subtree.items(.border_colors)[index] = .{};
     subtree.items(.border_radii)[index] = .{};
     subtree.items(.background)[index] = .{};
-    subtree.items(.overflow)[index] = .visible;
+    subtree.items(.overflow)[index] = .{};
     subtree.items(.opacity)[index] = 1.0;
     subtree.items(.creates_absolute_cb)[index] = false;
     subtree.items(.fixed_position)[index] = false;
@@ -1343,7 +1343,7 @@ fn propagatesOverflowToViewport(layout: *Layout, node: NodeId) bool {
     const root_bgc = layout.computer.box_gen_stage.nodes[@intCast(parent.value)];
     const root_bs = root_bgc.box_style orelse return true;
     const computed_root, _ = solve.boxStyle(root_bs, .root, false);
-    return computed_root.overflow == .visible;
+    return zss.values.types.OverflowAxes.of(computed_root).isVisible();
 }
 
 fn writeBlockCosmetic(
@@ -1389,8 +1389,8 @@ fn writeBlockCosmetic(
     // does; the host reads the propagated value from the computed styles).
     subtree.items(.overflow)[index] = if (bgc.box_style) |bs| blk: {
         const computed_bs, _ = solve.boxStyle(bs, .not_root, false);
-        break :blk if (propagatesOverflowToViewport(layout, node)) .visible else computed_bs.overflow;
-    } else .visible;
+        break :blk if (propagatesOverflowToViewport(layout, node)) .{} else zss.values.types.OverflowAxes.of(computed_bs);
+    } else .{};
 
     if (bgc.font) |font| {
         subtree.items(.visibility)[index] = font.visibility;

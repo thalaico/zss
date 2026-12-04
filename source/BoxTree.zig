@@ -584,7 +584,7 @@ pub const IntrinsicFlags = struct {
         border_colors: BorderColors,
         border_radii: BorderRadii,
         background: BlockBoxBackground,
-        overflow: values.types.Overflow,
+        overflow: values.types.OverflowAxes,
         opacity: values.types.Opacity,
         /// True for position:absolute/fixed elements that should not participate in normal flow.
         out_of_flow: bool,

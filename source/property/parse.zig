@@ -101,18 +101,26 @@ pub fn @"z-index"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"z-
     return .{ .z_index = .{ .z_index = .{ .declared = value } } };
 }
 
+/// CSS Overflow 3 §3.1: `overflow: <'overflow-x'>{1,2}` — `overflow-x`, then
+/// `overflow-y` (the first again when there is one value).
 pub fn overflow(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.overflow) {
     ctx.initDecl(declaration_index);
+    const x = values.parse.overflow(ctx) orelse return null;
+    const y = if (ctx.empty()) x else values.parse.overflow(ctx) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .box_style = .{ .overflow_x = .{ .declared = x }, .overflow_y = .{ .declared = y } } };
+}
+pub fn @"overflow-x"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"overflow-x") {
+    ctx.initDecl(declaration_index);
     const value = values.parse.overflow(ctx) orelse return null;
-    // CSS Overflow L3: `overflow` accepts one or two keywords.
-    // `overflow: hidden auto` means overflow-x: hidden, overflow-y: auto.
-    // We store a single overflow value; consume and discard a second keyword.
-    if (!ctx.empty()) {
-        // Try to consume the second keyword; if it's valid, accept the declaration.
-        _ = values.parse.overflow(ctx);
-        if (!ctx.empty()) return null;
-    }
-    return .{ .box_style = .{ .overflow = .{ .declared = value } } };
+    if (!ctx.empty()) return null;
+    return .{ .box_style = .{ .overflow_x = .{ .declared = value } } };
+}
+pub fn @"overflow-y"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"overflow-y") {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.overflow(ctx) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .box_style = .{ .overflow_y = .{ .declared = value } } };
 }
 
 pub fn @"flex-direction"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"flex-direction") {

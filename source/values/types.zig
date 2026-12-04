@@ -345,6 +345,61 @@ pub const Overflow = enum {
             .visible, .clip => false,
         };
     }
+
+    /// The user may scroll the axis (CSS Overflow 3 §3.1: `hidden` is scrolled by
+    /// script only).
+    pub fn userScrollable(o: Overflow) bool {
+        return o == .scroll or o == .auto;
+    }
+};
+
+/// The overflow of a box in both axes (CSS Overflow 3 §3: `overflow-x`, `overflow-y`).
+pub const OverflowAxes = struct {
+    x: Overflow = .visible,
+    y: Overflow = .visible,
+
+    /// The computed values (§3.1): as specified, except that `visible` / `clip` compute
+    /// to `auto` / `hidden` when the other axis is neither `visible` nor `clip`.
+    pub fn compute(x: Overflow, y: Overflow) OverflowAxes {
+        const promote = struct {
+            fn f(o: Overflow) Overflow {
+                return switch (o) {
+                    .visible => .auto,
+                    .clip => .hidden,
+                    else => o,
+                };
+            }
+        }.f;
+        return .{
+            .x = if (y.scrollContainer()) promote(x) else x,
+            .y = if (x.scrollContainer()) promote(y) else y,
+        };
+    }
+
+    /// The overflow of a box style (specified or computed values: `overflow_x`,
+    /// `overflow_y`), computed.
+    pub fn of(box_style: anytype) OverflowAxes {
+        return compute(box_style.overflow_x, box_style.overflow_y);
+    }
+
+    /// A scroll container (§3.1): `hidden`, `scroll` or `auto` in either axis (after
+    /// `compute`, in both).
+    pub fn scrollContainer(o: OverflowAxes) bool {
+        return o.x.scrollContainer() or o.y.scrollContainer();
+    }
+
+    /// Its content is clipped in some axis.
+    pub fn clips(o: OverflowAxes) bool {
+        return o.x != .visible or o.y != .visible;
+    }
+
+    pub fn isVisible(o: OverflowAxes) bool {
+        return !o.clips();
+    }
+
+    pub fn eql(a: OverflowAxes, b: OverflowAxes) bool {
+        return a.x == b.x and a.y == b.y;
+    }
 };
 
 pub const FlexDirection = enum {

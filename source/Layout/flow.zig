@@ -140,7 +140,7 @@ pub fn blockElement(box_gen: *BoxGen, node: NodeId, inner_block: BoxStyle.InnerB
                 }
                 // CSS Overflow 3 §3.1: a scroll container establishes a
                 // block formatting context (`clip` does not).
-                if (box_style_specified.overflow.scrollContainer()) {
+                if (zss.values.types.OverflowAxes.of(box_style_specified).scrollContainer()) {
                     info.is_bfc = true;
                 }
                 // CSS Display 3 §2.1: `flow-root` always does.
@@ -454,7 +454,7 @@ pub fn applyAspectRatio(computer: *StyleComputer, specified_sizes: BlockComputed
     }
     // The block axis is ratio-dependent.
     const min_h_auto = specified_sizes.content_height.min_height == .auto;
-    ratio.content_min = min_h_auto and !computer.getSpecifiedValue(.box_gen, .box_style).overflow.scrollContainer();
+    ratio.content_min = min_h_auto and !zss.values.types.OverflowAxes.of(computer.getSpecifiedValue(.box_gen, .box_style)).scrollContainer();
     sizes.intrinsic.ratio = ratio;
     if (!width_auto) return;
     // §4.4: a definite minimum, then a definite maximum, of the block axis is
