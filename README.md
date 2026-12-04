@@ -1,5 +1,5 @@
 # zss
-zss is a [CSS](https://www.w3.org/Style/CSS/) layout engine and document renderer, written in [Zig](https://ziglang.org/).
+zss is a [CSS](https://www.w3.org/Style/CSS/) layout engine, written in [Zig](https://ziglang.org/).
 
 # Building zss
 To build zss, simply run `zig build --help` to see your options.

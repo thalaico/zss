@@ -35,8 +35,9 @@
 //!   float comes into its formatting context after it was taken — the one
 //!   thing that does, `bfc.layoutBfc` — the layout is `State.stale` and the
 //!   host makes a new one without the previous layout.
-//! The stacking contexts of a range are made again in the new tree in the
-//! order box generation would make them (`takeBlocks`).
+//! A stacking context in a range is no reason against taking it: zss keeps no
+//! stacking context tree (the painting order is the host's, from computed
+//! styles).
 //! A parent places its children after generating them
 //! (`flow.offsetChildBlocks`, which only writes their offsets), so the
 //! element's position follows its new siblings.
@@ -244,8 +245,6 @@ pub const State = struct {
     /// A range with an out-of-flow box was laid out again after it was taken
     /// (`noteLaidOutAgain`): the box tree is not the layout of the document.
     stale: bool = false,
-    /// By the id of a stacking context of the previous tree: its index there.
-    context_index: std.ArrayListUnmanaged(BoxTree.StackingContextTree.Size) = .empty,
 
     pub const Range = struct { root: NodeId, block: BlockRef };
 
@@ -254,7 +253,6 @@ pub const State = struct {
         state.node_range.deinit(allocator);
         state.ifc_range.deinit(allocator);
         state.range_roots.deinit(allocator);
-        state.context_index.deinit(allocator);
         state.taken_ifcs.deinit(allocator);
         state.new_ifc.deinit(allocator);
         state.taken_subtrees.deinit(allocator);
@@ -265,10 +263,6 @@ pub const State = struct {
         state.ranges.clearRetainingCapacity();
         state.range_roots.clearRetainingCapacity();
         state.stale = false;
-        // (Ids are given out in order, one per context: `StackingContextTreeBuilder`.)
-        const context_ids = previous.sct.view().items(.id);
-        try state.context_index.resize(allocator, context_ids.len);
-        for (context_ids, 0..) |id, i| state.context_index.items[@intFromEnum(id)] = @intCast(i);
         try state.node_range.resize(allocator, node_count);
         @memset(state.node_range.items, 0);
         try state.ifc_range.resize(allocator, previous.ifcs.items.len);
@@ -467,7 +461,6 @@ pub fn tryReuse(box_gen: *BoxGen, node: NodeId, box_style: BoxTree.BoxStyle) !bo
     try state.range_roots.put(layout.allocator, .{ .subtree = new_subtree.id, .index = @intCast(start) }, holds_out_of_flow);
     // Reserved once, sparing the lists' growth copies.
     try new_tree.ifcs.ensureUnusedCapacity(allocator, range_ifcs);
-    try box_gen.sct_builder.reserveIfcs(new_tree, range_ifcs);
     try takeBlocks(box_gen, previous, ref.subtree, new_subtree, @intCast(start), skip, delta);
 
     layout.computer.keepCurrentNode(.box_gen);
@@ -544,37 +537,11 @@ fn takeBlocks(box_gen: *BoxGen, previous: *BoxTree, old_subtree: Subtree.Id, sub
     const types = view.items(.type);
     const nodes = view.items(.node);
     const backgrounds = view.items(.background);
-    const contexts = view.items(.stacking_context);
-    const skips = view.items(.skip);
     if (std.mem.indexOfScalar(bool, view.items(.collapsed_borders)[start..][0..count], true) != null) {
         new_tree.has_collapsed_borders = true;
     }
-    // The stacking contexts of the range are made again as box generation
-    // makes them: one is pushed with its block and popped after the block's
-    // last descendant, so each lands in the new tree under the context it
-    // would be generated in, after the contexts of its z-index made before.
-    // `open`: where the blocks of the contexts pushed here end.
-    const old_contexts = previous.sct.view();
-    var open: std.ArrayListUnmanaged(usize) = .empty;
-    defer open.deinit(layout.allocator);
-    errdefer for (open.items) |_| box_gen.sct_builder.pop(new_tree);
     for (start..start + count) |i| {
         const here: BlockRef = .{ .subtree = subtree.id, .index = @intCast(i) };
-        while (open.items.len > 0 and open.items[open.items.len - 1] <= i) {
-            _ = open.pop();
-            box_gen.sct_builder.pop(new_tree);
-        }
-        if (contexts[i]) |old_id| {
-            const old_index = state.context_index.items[@intFromEnum(old_id)];
-            const z_index = old_contexts.items(.z_index)[old_index];
-            const ty: BoxGen.StackingContextTreeBuilder.Type = if (old_contexts.items(.parentable)[old_index])
-                .{ .parentable = z_index }
-            else
-                .{ .non_parentable = z_index };
-            try open.ensureUnusedCapacity(layout.allocator, 1);
-            contexts[i] = (try box_gen.sct_builder.push(layout.allocator, ty, new_tree, here)).?;
-            open.appendAssumeCapacity(i + skips[i]);
-        }
         switch (types[i]) {
             .block => {},
             .ifc_container => |old_id| {
@@ -587,7 +554,6 @@ fn takeBlocks(box_gen: *BoxGen, previous: *BoxTree, old_subtree: Subtree.Id, sub
                 ifc.id = @enumFromInt(new_id_int);
                 ifc.parent_block = here;
                 if (delta != 0 and (ifc.has_inline_blocks or ifc.has_out_of_flow)) shiftInlineBlocks(ifc, delta);
-                try box_gen.sct_builder.addIfc(new_tree, ifc.id);
                 types[i] = .{ .ifc_container = ifc.id };
             },
             .subtree_proxy => |old_id| {
@@ -624,7 +590,6 @@ fn takeBlocks(box_gen: *BoxGen, previous: *BoxTree, old_subtree: Subtree.Id, sub
             background.images = handle;
         }
     }
-    while (open.pop()) |_| box_gen.sct_builder.pop(new_tree);
 }
 
 /// An IFC's inline-block and out-of-flow glyphs name their block by index

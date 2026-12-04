@@ -14,7 +14,6 @@ const StyleComputer = Layout.StyleComputer;
 const BoxGen = Layout.BoxGen;
 const BlockComputedSizes = BoxGen.BlockComputedSizes;
 const BlockUsedSizes = BoxGen.BlockUsedSizes;
-const SctBuilder = BoxGen.StackingContextTreeBuilder;
 
 const flow = @import("./flow.zig");
 const @"inline" = @import("./inline.zig");
@@ -26,7 +25,6 @@ const BoxTree = zss.BoxTree;
 const BlockRef = BoxTree.BlockRef;
 const BoxStyle = BoxTree.BoxStyle;
 const GeneratedBox = BoxTree.GeneratedBox;
-const StackingContextTree = BoxTree.StackingContextTree;
 const Subtree = BoxTree.Subtree;
 
 pub const Context = struct {
@@ -63,7 +61,6 @@ pub const Context = struct {
             flow_stf: struct {
                 width_clamped: Unit,
                 used: BlockUsedSizes,
-                stacking_context_id: ?StackingContextTree.Id,
             },
             flow_normal: FlowNormal,
             ifc: struct {
@@ -115,7 +112,6 @@ pub const Context = struct {
                 .flow_stf = .{
                     .width_clamped = undefined,
                     .used = sizes,
-                    .stacking_context_id = undefined,
                 },
             },
         });
@@ -133,7 +129,6 @@ pub const Context = struct {
         allocator: Allocator,
         node: NodeId,
         sizes: BlockUsedSizes,
-        stacking_context_id: ?StackingContextTree.Id,
     ) !void {
         const index = try ctx.appendObject(allocator, .{
             .skip = undefined,
@@ -143,7 +138,6 @@ pub const Context = struct {
                 .flow_stf = .{
                     .width_clamped = undefined,
                     .used = sizes,
-                    .stacking_context_id = stacking_context_id,
                 },
             },
         });
@@ -284,7 +278,7 @@ fn flowObject(box_gen: *BoxGen, node: NodeId, inner_block: BoxStyle.InnerBlock, 
     const specified_edges = computer.getSpecifiedValue(.box_gen, .horizontal_edges);
     var sizes = flow.solveAllSizes(computer, position, .stf, containing_block_size.height, false);
     form_controls.applyIntrinsicSizes(box_gen.getLayout(), node, &sizes);
-    const stacking_context = flow.solveStackingContext(computer, position);
+    flow.commitZIndex(computer);
     computer.commitNode(.box_gen);
 
     const font_specified = computer.computedFont(.box_gen);
@@ -309,7 +303,7 @@ fn flowObject(box_gen: *BoxGen, node: NodeId, inner_block: BoxStyle.InnerBlock, 
                 const box_style = BoxTree.BoxStyle{ .outer = .{ .block = inner_block }, .position = position };
                 if (sizes.isAuto(.margin_inline_start)) sizes.setValue(.margin_inline_start, 0);
                 if (sizes.isAuto(.margin_inline_end)) sizes.setValue(.margin_inline_end, 0);
-                const ref = try box_gen.pushFlowBlock(box_style, sizes, .normal, stacking_context, node);
+                const ref = try box_gen.pushFlowBlock(box_style, sizes, .normal, node);
                 try box_gen.getLayout().box_tree.setGeneratedBox(node, .{ .block_ref = ref });
                 try box_gen.stf_context.appendFlowNormalObject(box_gen.getLayout().allocator, .{
                     .ref = ref,
@@ -320,7 +314,7 @@ fn flowObject(box_gen: *BoxGen, node: NodeId, inner_block: BoxStyle.InnerBlock, 
                 return box_gen.beginFlowMode(.not_root);
             } else {
                 const available_width = solve.clampSize(containing_block_size.width -| edge_width, sizes.min_inline_size, sizes.max_inline_size);
-                try pushFlowObject(box_gen, node, sizes, available_width, stacking_context);
+                try pushFlowObject(box_gen, node, sizes, available_width);
             }
         },
     }
@@ -361,12 +355,11 @@ fn pushFlowObject(
     node: NodeId,
     sizes: BlockUsedSizes,
     available_width: Unit,
-    stacking_context: SctBuilder.Type,
 ) !void {
     // The allocations here must have corresponding deallocations in popFlowObject.
-    const stacking_context_id = try box_gen.pushStfFlowBlock(sizes, available_width, stacking_context);
+    try box_gen.pushStfFlowBlock(sizes, available_width);
     try box_gen.getLayout().pushNode();
-    try box_gen.stf_context.pushFlowObject(box_gen.getLayout().allocator, node, sizes, stacking_context_id);
+    try box_gen.stf_context.pushFlowObject(box_gen.getLayout().allocator, node, sizes);
 }
 
 fn popFlowObject(box_gen: *BoxGen, tree: Context.ObjectTree.Slice, object_index: Context.Size) void {
@@ -531,7 +524,6 @@ fn popFlowBlock(box_gen: *BoxGen, ctx: *RealizeObjectsContext, object_tree_slice
     box_gen.popStfFlowBlock2(
         data.width_clamped,
         data.used,
-        data.stacking_context_id,
         node,
     );
 }

@@ -15,7 +15,6 @@ const NodeId = zss.Environment.NodeId;
 subtrees: ArrayListUnmanaged(*Subtree) = .{},
 initial_containing_block: BlockRef = undefined, // TODO: make this `?BlockRef`
 ifcs: ArrayListUnmanaged(*InlineFormattingContext) = .{},
-sct: StackingContextTree = .{},
 node_to_generated_box: NodeBoxes = .{},
 background_images: BackgroundImages = .{},
 /// Per-element computed values from the layout that produced this tree.
@@ -85,10 +84,6 @@ pub fn deinitExcept(box_tree: *BoxTree, kept_subtrees: []const bool, kept_ifcs: 
         box_tree.allocator.destroy(ctx);
     }
     box_tree.ifcs.deinit(box_tree.allocator);
-    for (box_tree.sct.view().items(.ifcs)) |*ifc_list| {
-        ifc_list.deinit(box_tree.allocator);
-    }
-    box_tree.sct.deinit(box_tree.allocator);
     box_tree.node_to_generated_box.deinit(box_tree.allocator);
     box_tree.background_images.deinit(box_tree.allocator);
 }
@@ -282,7 +277,7 @@ pub const Subtree = struct {
     /// The set of active and inactive fields is determined by that block's type.
     ///
     /// The following fields are always active for all blocks, regardless of their type:
-    ///     skip, type, offset, box_offsets, borders, margins, stacking_context
+    ///     skip, type, offset, box_offsets, borders, margins
     ///
     /// Note that all blocks, even "weird" ones like subtree proxies, have size and
     /// position information that must be taken into account during calculations.
@@ -471,8 +466,6 @@ pub const IntrinsicFlags = struct {
         box_offsets: BoxOffsets,
         borders: Borders,
         margins: Margins,
-        /// If non-null, the stacking context that this block generates.
-        stacking_context: ?StackingContextTree.Id,
         /// If non-null, the node in the document tree that generated this block.
         node: ?NodeId,
         /// The offset given to this block by relative positioning.
@@ -913,67 +906,6 @@ pub const InlineFormattingContext = struct {
     }
 };
 
-pub const ZIndex = i32;
-
-pub const StackingContext = struct {
-    skip: StackingContextTree.Size,
-    /// A unique identifier.
-    id: StackingContextTree.Id,
-    /// The z-index of this stacking context.
-    z_index: ZIndex,
-    /// Whether stacking contexts made inside it are its children
-    /// (`StackingContextTreeBuilder.Type`); `Layout/reuse.zig` makes a context
-    /// of a box it takes over again from this.
-    parentable: bool,
-    /// The block box that created this stacking context.
-    ref: BlockRef,
-    /// The list of inline formatting contexts contained within this stacking context.
-    ifcs: ArrayListUnmanaged(InlineFormattingContext.Id),
-};
-
-pub const StackingContextTree = struct {
-    list: List = .{},
-    debug: StackingContextTree.Debug = .{},
-
-    pub const Size = u16;
-    pub const Id = enum(u16) { _ };
-    const List = MultiArrayList(StackingContext);
-    pub const View = List.Slice;
-
-    fn deinit(sct: *StackingContextTree, allocator: Allocator) void {
-        sct.list.deinit(allocator);
-    }
-
-    pub fn view(sct: *const StackingContextTree) View {
-        return sct.list.slice();
-    }
-
-    pub const Debug = struct {
-        pub fn print(debug: *const StackingContextTree.Debug, writer: *std.Io.Writer, allocator: Allocator) !void {
-            const sct: *const StackingContextTree = @alignCast(@fieldParentPtr("debug", debug));
-            const Context = struct {
-                view: View,
-                writer: *std.Io.Writer,
-            };
-            const callback = struct {
-                fn f(ctx: Context, index: Size, depth: Size) !void {
-                    const item = ctx.view.get(index);
-                    try ctx.writer.splatByteAll(' ', depth * 4);
-                    try ctx.writer.print(
-                        "[{}, {}) id({}) z-index({}) ref({}) ifcs({any})\n",
-                        .{ index, index + item.skip, @intFromEnum(item.id), item.z_index, item.ref, item.ifcs.items },
-                    );
-                }
-            }.f;
-
-            const context = Context{
-                .view = sct.view(),
-                .writer = writer,
-            };
-            try zss.debug.skipArrayIterate(Size, context.view.items(.skip), context, callback, allocator);
-        }
-    };
-};
 
 /// The box(es) each node generated, by node value (node values are dense
 /// and shared by all node groups).
@@ -1053,8 +985,6 @@ pub const Debug = struct {
     pub fn print(debug: *const Debug, writer: *std.Io.Writer, allocator: Allocator) !void {
         const box_tree: *const BoxTree = @alignCast(@fieldParentPtr("debug", debug));
         try box_tree.debug.printBlocks(writer, allocator);
-        try writer.writeAll("\n");
-        try box_tree.sct.debug.print(writer, allocator);
     }
 
     pub fn printBlocks(debug: *const Debug, writer: *std.Io.Writer, allocator: Allocator) !void {
@@ -1100,8 +1030,6 @@ pub const Debug = struct {
             .ifc_container => |ifc_index| try writer.print("ifc_container({}) ", .{ifc_index}),
             .subtree_proxy => |subtree_id| try writer.print("subtree_proxy({}) ", .{@intFromEnum(subtree_id)}),
         }
-
-        if (subtree.items(.stacking_context)[index]) |sc_id| try writer.print("stacking_context({}) ", .{@intFromEnum(sc_id)});
 
         const offset = subtree.items(.offset)[index];
         const bo = subtree.items(.box_offsets)[index];

@@ -4,7 +4,6 @@ const NodeId = zss.Environment.NodeId;
 const StyleComputer = zss.Layout.StyleComputer;
 
 const BoxGen = zss.Layout.BoxGen;
-const SctBuilder = BoxGen.StackingContextTreeBuilder;
 
 const flow = @import("./flow.zig");
 
@@ -24,7 +23,7 @@ pub fn blockElement(box_gen: *BoxGen, node: NodeId, inner_block: BoxTree.BoxStyl
     const layout = box_gen.getLayout();
     const box_style_specified = layout.computer.getSpecifiedValue(.box_gen, .box_style);
     const sizes = flow.solveAllSizes(&layout.computer, position, .{ .normal = layout.viewport.w }, layout.viewport.h, false);
-    const stacking_context = rootBlockSolveStackingContext(&layout.computer);
+    flow.commitZIndex(&layout.computer);
     layout.computer.commitNode(.box_gen);
 
     const font_specified = layout.computer.computedFont(.box_gen);
@@ -41,7 +40,7 @@ pub fn blockElement(box_gen: *BoxGen, node: NodeId, inner_block: BoxTree.BoxStyl
     switch (inner_block) {
         .flow, .flex, .grid => {
             const box_style = BoxTree.BoxStyle{ .outer = .{ .block = inner_block }, .position = position };
-            const ref = try box_gen.pushFlowBlock(box_style, sizes, .normal, stacking_context, node);
+            const ref = try box_gen.pushFlowBlock(box_style, sizes, .normal, node);
             try layout.box_tree.setGeneratedBox(node, .{ .block_ref = ref });
             // The root element can be a flex or grid container as any other block.
             flow.setupContainer(box_gen, inner_block, box_style_specified);
@@ -69,10 +68,3 @@ pub fn beforeInlineMode() BoxGen.SizeMode {
 }
 
 pub fn afterInlineMode() void {}
-
-fn rootBlockSolveStackingContext(computer: *StyleComputer) SctBuilder.Type {
-    const z_index = computer.getSpecifiedValue(.box_gen, .z_index);
-    computer.setComputedValue(.box_gen, .z_index, z_index);
-    // TODO: Use z-index?
-    return .{ .parentable = 0 };
-}

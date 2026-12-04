@@ -31,7 +31,6 @@ const positioned = @import("positioned.zig");
 const table = @import("table.zig");
 const reuse = @import("reuse.zig");
 const relayout = @import("relayout.zig");
-pub const StackingContextTreeBuilder = @import("StackingContextTreeBuilder.zig");
 
 const BoxTree = zss.BoxTree;
 const BackgroundImage = BoxTree.BackgroundImage;
@@ -39,8 +38,6 @@ const BackgroundImages = BoxTree.BackgroundImages;
 const BlockRef = BoxTree.BlockRef;
 const GeneratedBox = BoxTree.GeneratedBox;
 const Ifc = BoxTree.InlineFormattingContext;
-const StackingContext = BoxTree.StackingContext;
-const StackingContextTree = BoxTree.StackingContextTree;
 const Subtree = BoxTree.Subtree;
 
 /// A stack used to keep track of block formatting contexts.
@@ -49,7 +46,6 @@ inline_context: @"inline".Context = .{},
 stf_context: stf.Context = .{},
 table_context: table.Context = .{},
 stacks: Stacks = .{},
-sct_builder: StackingContextTreeBuilder = .{},
 
 /// Per-grid-container info preserved past initial layout so nested grids
 /// can be re-laid-out when their parent grid resolves a smaller cell width.
@@ -179,7 +175,6 @@ pub fn deinit(box_gen: *BoxGen) void {
     box_gen.stacks.block.deinit(allocator);
     box_gen.stacks.block_info.deinit(allocator);
     box_gen.stacks.containing_block_size.deinit(allocator);
-    box_gen.sct_builder.deinit(allocator);
     box_gen.grid_containers.deinit(allocator);
     box_gen.grid_items.deinit(allocator);
     box_gen.flex_containers.deinit(allocator);
@@ -197,7 +192,6 @@ pub fn run(box_gen: *BoxGen) !void {
     const t_abs = Layout.now();
     positioned.run(box_gen.getLayout());
     Layout.profile.abs_ns +|= Layout.now() -| t_abs;
-    box_gen.sct_builder.endFrame();
 }
 
 fn analyzeAllNodes(box_gen: *BoxGen) !void {
@@ -556,7 +550,6 @@ const Block = struct {
 
 pub const BlockInfo = struct {
     sizes: BlockUsedSizes,
-    stacking_context_id: ?StackingContextTree.Id,
     node: NodeId,
     out_of_flow: bool,
     position: BoxTree.BoxStyle.Position = .static,
@@ -647,11 +640,8 @@ pub fn pushInitialContainingBlock(box_gen: *BoxGen, size: math.Size) !BlockRef {
     assert(box_gen.stacks.subtree.top.?.depth == 0);
     box_gen.stacks.subtree.top.?.depth += 1;
 
-    const layout = box_gen.getLayout();
-    const stacking_context_id = try box_gen.sct_builder.pushInitial(layout.box_tree.ptr, ref);
     box_gen.stacks.block_info.top = .{
         .sizes = BlockUsedSizes.icb(size),
-        .stacking_context_id = stacking_context_id,
         .node = undefined,
         .out_of_flow = false,
     };
@@ -664,7 +654,6 @@ pub fn pushInitialContainingBlock(box_gen: *BoxGen, size: math.Size) !BlockRef {
 }
 
 pub fn popInitialContainingBlock(box_gen: *BoxGen) void {
-    box_gen.sct_builder.popInitial();
     const block = box_gen.stacks.block.pop();
     box_gen.stacks.subtree.top.?.depth -= 1;
     assert(box_gen.stacks.subtree.top.?.depth == 0);
@@ -682,7 +671,6 @@ pub fn popInitialContainingBlock(box_gen: *BoxGen) void {
     const height = block_info.sizes.get(.block_size).?;
     subtree.items(.skip)[index] = block.skip;
     subtree.items(.type)[index] = .block;
-    subtree.items(.stacking_context)[index] = block_info.stacking_context_id;
     subtree.items(.node)[index] = null;
     subtree.items(.box_offsets)[index] = .{
         .border_pos = .{ .x = 0, .y = 0 },
@@ -718,16 +706,13 @@ pub fn pushFlowBlock(
         normal,
         stf: math.Unit,
     },
-    stacking_context: StackingContextTreeBuilder.Type,
     node: NodeId,
 ) !BlockRef {
     const ref = try box_gen.pushBlock();
 
     const layout = box_gen.getLayout();
-    const stacking_context_id = try box_gen.sct_builder.push(layout.allocator, stacking_context, layout.box_tree.ptr, ref);
     try box_gen.stacks.block_info.push(layout.allocator, .{
         .sizes = sizes,
-        .stacking_context_id = stacking_context_id,
         .node = node,
         .out_of_flow = box_style.position == .absolute or box_style.position == .fixed,
         .position = box_style.position,
@@ -786,7 +771,7 @@ pub fn registerFloatLeaf(box_gen: *BoxGen) void {
         const width = block_info.sizes.get(.inline_size) orelse return;
         const height = block_info.sizes.get(.block_size) orelse return;
         const inner_block: BoxTree.BoxStyle.InnerBlock = .flow;
-        setDataBlock(subtree, block.index, block_info.sizes, block.skip, width, height, block_info.stacking_context_id, block_info.node, true, inner_block);
+        setDataBlock(subtree, block.index, block_info.sizes, block.skip, width, height, block_info.node, true, inner_block);
         subtree.items(.float_side)[block.index] = block_info.float_side;
         subtree.items(.clear_side)[block.index] = block_info.clear_side;
         subtree.items(.visibility)[block.index] = .visible;
@@ -823,7 +808,6 @@ pub fn popFlowBlock(
     },
 ) void {
     const layout = box_gen.getLayout();
-    box_gen.sct_builder.pop(layout.box_tree.ptr);
     const block = box_gen.popBlock();
     var block_info = box_gen.stacks.block_info.pop();
     _ = box_gen.stacks.containing_block_size.pop();
@@ -952,7 +936,7 @@ pub fn popFlowBlock(
     const height = flow.solveUsedHeight(block_info.sizes, width, natural_height);
     const inner_block: BoxTree.BoxStyle.InnerBlock =
         if (block_info.is_flex_container) .flex else if (block_info.is_grid_container) .grid else .flow;
-    setDataBlock(subtree, block.index, block_info.sizes, block.skip, width, height, block_info.stacking_context_id, block_info.node, block_info.out_of_flow, inner_block);
+    setDataBlock(subtree, block.index, block_info.sizes, block.skip, width, height, block_info.node, block_info.out_of_flow, inner_block);
     subtree.items(.block_margins)[block.index] = .{ specified_margin_top, specified_margin_bottom };
     subtree.items(.bfc_floats)[block.index] = block_info.bfc_has_floats;
     subtree.items(.float_side)[block.index] = block_info.float_side;
@@ -1018,20 +1002,16 @@ pub fn pushStfFlowBlock(
     // box_style: BoxTree.BoxStyle,
     sizes: BlockUsedSizes,
     available_width: math.Unit,
-    stacking_context: StackingContextTreeBuilder.Type,
-) !?StackingContextTree.Id {
+) !void {
     const layout = box_gen.getLayout();
     try box_gen.stacks.containing_block_size.push(layout.allocator, .{
         .width = available_width,
         .height = sizes.get(.block_size),
     });
-    const stacking_context_id = try box_gen.sct_builder.pushWithoutBlock(layout.allocator, stacking_context, layout.box_tree.ptr);
-    return stacking_context_id;
 }
 
 pub fn popStfFlowBlock(box_gen: *BoxGen) void {
     _ = box_gen.stacks.containing_block_size.pop();
-    box_gen.sct_builder.pop(box_gen.getLayout().box_tree.ptr);
 }
 
 pub fn pushStfFlowBlock2(box_gen: *BoxGen) !BlockRef {
@@ -1042,7 +1022,6 @@ pub fn popStfFlowBlock2(
     box_gen: *BoxGen,
     auto_width: math.Unit,
     sizes: BlockUsedSizes,
-    stacking_context_id: ?StackingContextTree.Id,
     node: NodeId,
 ) void {
     const block = box_gen.popBlock();
@@ -1056,15 +1035,12 @@ pub fn popStfFlowBlock2(
     const width = flow.solveUsedWidth(auto_width, sizes.min_inline_size, sizes.max_inline_size); // TODO This is probably redundant
     const height = flow.solveUsedHeight(sizes, width, form_controls.lineIfEmpty(box_gen.getLayout(), node, auto_height));
     // STF flow block: always flow (this is the split-text-flow subtree path).
-    setDataBlock(subtree, block.index, sizes, block.skip, width, height, stacking_context_id, node, false, .flow);
+    setDataBlock(subtree, block.index, sizes, block.skip, width, height, node, false, .flow);
     // Its lines were split against the available width while its own width
     // was being measured: lay its content out in its content box, so that a
     // block's content is always laid out at the block's width (relayout.zig
     // relies on it).
     relayoutAtUsedWidth(box_gen.getLayout(), subtree, subtree_id, block.index, width, sizes, node);
-
-    const ref: BlockRef = .{ .subtree = subtree_id, .index = block.index };
-    if (stacking_context_id) |id| box_gen.sct_builder.setBlock(id, box_tree.ptr, ref);
 }
 
 pub fn addSubtreeProxy(box_gen: *BoxGen, id: Subtree.Id) !void {
@@ -1082,7 +1058,6 @@ pub fn pushIfc(box_gen: *BoxGen) !*Ifc {
     const box_tree = box_gen.getLayout().box_tree;
     const container = try box_gen.pushBlock();
     const ifc = try box_tree.newIfc(container);
-    try box_gen.sct_builder.addIfc(box_tree.ptr, ifc.id);
     return ifc;
 }
 
@@ -1280,14 +1255,12 @@ fn setDataBlock(
     skip: Subtree.Size,
     width: math.Unit,
     height: math.Unit,
-    stacking_context: ?StackingContextTree.Id,
     node: NodeId,
     out_of_flow: bool,
     inner_block: BoxTree.BoxStyle.InnerBlock,
 ) void {
     subtree.items(.skip)[index] = skip;
     subtree.items(.type)[index] = .block;
-    subtree.items(.stacking_context)[index] = stacking_context;
     subtree.items(.node)[index] = node;
     // Initialize insets to zero; cosmetic layout pass will set actual values for positioned elements
     subtree.items(.insets)[index] = .{ .x = 0, .y = 0 };
@@ -1614,7 +1587,6 @@ fn setDataIfcContainer(
 ) void {
     subtree.items(.skip)[index] = skip;
     subtree.items(.type)[index] = .{ .ifc_container = ifc };
-    subtree.items(.stacking_context)[index] = null;
     subtree.items(.box_offsets)[index] = .{
         .border_pos = .{ .x = 0, .y = 0 },
         .border_size = .{ .w = width, .h = height },
@@ -1650,7 +1622,6 @@ fn setDataSubtreeProxy(
 
     subtree.items(.skip)[index] = 1;
     subtree.items(.type)[index] = .{ .subtree_proxy = proxied_subtree.id };
-    subtree.items(.stacking_context)[index] = null;
     subtree.items(.box_offsets)[index] = .{
         .border_pos = .{ .x = 0, .y = 0 },
         .border_size = border_size,

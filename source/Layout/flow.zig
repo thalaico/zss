@@ -11,7 +11,6 @@ const selectors = zss.selectors;
 const BoxGen = zss.Layout.BoxGen;
 const BlockComputedSizes = BoxGen.BlockComputedSizes;
 const BlockUsedSizes = BoxGen.BlockUsedSizes;
-const SctBuilder = BoxGen.StackingContextTreeBuilder;
 const SizeMode = BoxGen.SizeMode;
 const BlockInfo = BoxGen.BlockInfo;
 
@@ -93,7 +92,7 @@ pub fn blockElement(box_gen: *BoxGen, node: NodeId, inner_block: BoxStyle.InnerB
             if (!parent_is_flex_or_grid and position != .absolute) {
                 if (box_gen.stacks.block_info.top) |parent| alignToParentTextAlign(&sizes, containing_block_size.width, parent.text_align);
             }
-            const stacking_context = solveStackingContext(computer, position);
+            commitZIndex(computer);
             const font_specified = computer.computedFont(.box_gen);
             computer.setComputedValue(.box_gen, .font, font_specified);
 
@@ -106,7 +105,7 @@ pub fn blockElement(box_gen: *BoxGen, node: NodeId, inner_block: BoxStyle.InnerB
             computer.setComputedValue(.box_gen, .opacity, computer.getSpecifiedValue(.box_gen, .opacity));
             computer.commitNode(.box_gen);
 
-            try pushBlock(box_gen, node, sizes, stacking_context, position);
+            try pushBlock(box_gen, node, sizes, position);
             box_gen.stacks.block_info.top.?.text_align = font_specified.text_align;
             setupContainer(box_gen, inner_block, box_style_specified);
             // Store per-block flex item properties and float/clear/BFC state
@@ -225,14 +224,13 @@ fn pushBlock(
     box_gen: *BoxGen,
     node: NodeId,
     sizes: BlockUsedSizes,
-    stacking_context: SctBuilder.Type,
     position: BoxStyle.Position,
 ) !void {
     // The operations here must have corresponding reverse operations in `popBlock`.
     box_gen.bfc_stack.top.? += 1;
     const box_style = BoxStyle{ .outer = .{ .block = .flow }, .position = position };
     const cb = box_gen.containingBlockSize();
-    const ref = try box_gen.pushFlowBlock(box_style, sizes, .normal, stacking_context, node);
+    const ref = try box_gen.pushFlowBlock(box_style, sizes, .normal, node);
     box_gen.getLayout().box_tree.ptr.getSubtree(ref.subtree).blocks.items(.containing_block)[ref.index] = .{ cb.width, cb.height orelse -1 };
     try box_gen.getLayout().box_tree.setGeneratedBox(node, .{ .block_ref = ref });
     try box_gen.getLayout().pushNode();
@@ -1211,23 +1209,11 @@ pub fn adjustWidthAndMargins(sizes: *BlockUsedSizes, containing_block_width: Uni
     }
 }
 
-pub fn solveStackingContext(computer: *StyleComputer, position: BoxTree.BoxStyle.Position) SctBuilder.Type {
-    const z_index = computer.getSpecifiedValue(.box_gen, .z_index);
-    computer.setComputedValue(.box_gen, .z_index, z_index);
-
-    switch (position) {
-        .static => return .none,
-        // TODO: Position the block using the values of the 'inset' family of properties.
-        .relative => switch (z_index.z_index) {
-            .integer => |integer| return .{ .parentable = integer },
-            .auto => return .{ .non_parentable = 0 },
-        },
-        .absolute, .fixed => switch (z_index.z_index) {
-            // Absolute positioning creates stacking context when z-index is specified
-            .integer => |integer| return .{ .parentable = integer },
-            .auto => return .{ .non_parentable = 0 },
-        },
-    }
+/// The computed value of `z-index` (CSS 2.1 §9.9.1) is the specified one. The
+/// painting order is made from computed styles by the host; zss keeps no
+/// stacking context tree.
+pub fn commitZIndex(computer: *StyleComputer) void {
+    computer.setComputedValue(.box_gen, .z_index, computer.getSpecifiedValue(.box_gen, .z_index));
 }
 
 /// Stretch-fit sizing (CSS Sizing 3 §4.2) for the sizing properties of `sizes` that

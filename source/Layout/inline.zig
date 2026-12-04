@@ -17,7 +17,6 @@ const BoxGen = Layout.BoxGen;
 const BlockComputedSizes = BoxGen.BlockComputedSizes;
 const BlockUsedSizes = BoxGen.BlockUsedSizes;
 const ContainingBlockSize = BoxGen.ContainingBlockSize;
-const SctBuilder = BoxGen.StackingContextTreeBuilder;
 const SizeMode = BoxGen.SizeMode;
 
 const flow = @import("./flow.zig");
@@ -379,7 +378,7 @@ pub fn inlineElement(box_gen: *BoxGen, node: NodeId, inner_inline: BoxStyle.Inne
             .flow, .flex, .grid => {
                 var sizes = inlineBlockSolveSizes(&layout.computer, position, ifc.containing_block_size);
                 form_controls.applyIntrinsicSizes(layout, node, &sizes);
-                const stacking_context = inlineBlockSolveStackingContext(&layout.computer, position);
+                flow.commitZIndex(&layout.computer);
 
                 const box_style_specified = layout.computer.getSpecifiedValue(.box_gen, .box_style);
                 const ib_font = layout.computer.computedFont(.box_gen);
@@ -406,7 +405,7 @@ pub fn inlineElement(box_gen: *BoxGen, node: NodeId, inner_inline: BoxStyle.Inne
                             sizes.padding_inline_start +| sizes.padding_inline_end), sizes.min_inline_size, sizes.max_inline_size);
                     if (auto_width) sizes.setValue(.inline_size, available);
                     const box_style = BoxTree.BoxStyle{ .outer = .{ .block = .flow }, .position = position };
-                    const ref = try box_gen.pushFlowBlock(box_style, sizes, .normal, stacking_context, node);
+                    const ref = try box_gen.pushFlowBlock(box_style, sizes, .normal, node);
                     // An inline-block is a BFC root (CSS 2.1 §9.4.1).
                     box_gen.stacks.block_info.top.?.is_bfc = true;
                     box_gen.stacks.block_info.top.?.inline_level = true;
@@ -421,7 +420,7 @@ pub fn inlineElement(box_gen: *BoxGen, node: NodeId, inner_inline: BoxStyle.Inne
 
                 if (sizes.get(.inline_size)) |_| {
                     const box_style = BoxTree.BoxStyle{ .outer = .{ .block = .flow }, .position = position };
-                    const ref = try box_gen.pushFlowBlock(box_style, sizes, .normal, stacking_context, node);
+                    const ref = try box_gen.pushFlowBlock(box_style, sizes, .normal, node);
                     // An inline-block is a BFC root (CSS 2.1 §9.4.1).
                     box_gen.stacks.block_info.top.?.is_bfc = true;
                     box_gen.stacks.block_info.top.?.inline_level = true;
@@ -439,7 +438,7 @@ pub fn inlineElement(box_gen: *BoxGen, node: NodeId, inner_inline: BoxStyle.Inne
                     const available_width = solve.clampSize(available_width_unclamped, sizes.min_inline_size, sizes.max_inline_size);
 
                     const box_style = BoxTree.BoxStyle{ .outer = .{ .block = .flow }, .position = position };
-                    const ref = try box_gen.pushFlowBlock(box_style, sizes, .{ .stf = available_width }, stacking_context, node);
+                    const ref = try box_gen.pushFlowBlock(box_style, sizes, .{ .stf = available_width }, node);
                     // An inline-block is a BFC root (CSS 2.1 §9.4.1).
                     box_gen.stacks.block_info.top.?.is_bfc = true;
                     box_gen.stacks.block_info.top.?.stf_available = @max(0, available_width_unclamped);
@@ -597,7 +596,7 @@ pub fn outOfFlowElement(box_gen: *BoxGen, node: NodeId, inner_block: BoxTree.Box
     const box_style_specified = computer.getSpecifiedValue(.box_gen, .box_style);
     var sizes = flow.solveAllSizes(computer, position, .{ .normal = containing_block_size.width }, containing_block_size.height, false);
     form_controls.applyIntrinsicSizes(layout, node, &sizes);
-    const stacking_context = flow.solveStackingContext(computer, position);
+    flow.commitZIndex(computer);
     computer.setComputedValue(.box_gen, .font, computer.computedFont(.box_gen));
     computer.setComputedValue(.box_gen, .color, computer.getSpecifiedValue(.box_gen, .color));
     computer.setComputedValue(.box_gen, .border_colors, computer.getSpecifiedValue(.box_gen, .border_colors));
@@ -609,7 +608,7 @@ pub fn outOfFlowElement(box_gen: *BoxGen, node: NodeId, inner_block: BoxTree.Box
     computer.commitNode(.box_gen);
 
     const box_style = BoxTree.BoxStyle{ .outer = .{ .block = inner_block }, .position = position };
-    const ref = try box_gen.pushFlowBlock(box_style, sizes, .normal, stacking_context, node);
+    const ref = try box_gen.pushFlowBlock(box_style, sizes, .normal, node);
     flow.setupContainer(box_gen, inner_block, box_style_specified);
     try layout.box_tree.setGeneratedBox(node, .{ .block_ref = ref });
     // The hypothetical box is inline-level or block-level by the element's
@@ -1904,24 +1903,6 @@ fn inlineBlockSolveSizes(
     computer.setComputedValue(.box_gen, .border_styles, border_styles);
 
     return used;
-}
-
-fn inlineBlockSolveStackingContext(
-    computer: *StyleComputer,
-    position: BoxTree.BoxStyle.Position,
-) SctBuilder.Type {
-    const z_index = computer.getSpecifiedValue(.box_gen, .z_index);
-    computer.setComputedValue(.box_gen, .z_index, z_index);
-
-    switch (position) {
-        .static => return .{ .non_parentable = 0 },
-        // TODO: Position the block using the values of the 'inset' family of properties.
-        .relative => switch (z_index.z_index) {
-            .integer => |integer| return .{ .parentable = integer },
-            .auto => return .{ .non_parentable = 0 },
-        },
-        .absolute, .fixed => unreachable,
-    }
 }
 
 fn ifcSolveMetrics(ifc: *Ifc, subtree: Subtree.View, fonts: *const Fonts) void {
