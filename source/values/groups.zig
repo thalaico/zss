@@ -270,6 +270,8 @@ pub const Font = struct {
     border_spacing: types.BorderSpacing,
     border_collapse: types.BorderCollapse,
     line_height: types.LineHeight,
+    letter_spacing: types.Spacing,
+    word_spacing: types.Spacing,
     text_transform: types.TextTransform,
     white_space: types.WhiteSpace,
     overflow_wrap: types.OverflowWrap,
@@ -294,6 +296,8 @@ pub const Font = struct {
         .border_spacing = .{ .h = .{ .px = 0 }, .v = .{ .px = 0 } }, // CSS initial value; the UA sheet sets 2px on tables
         .border_collapse = .separate,
         .line_height = .normal,
+        .letter_spacing = .normal,
+        .word_spacing = .normal,
         .white_space = .normal,
         .overflow_wrap = .normal,
         .list_style_type = .disc,

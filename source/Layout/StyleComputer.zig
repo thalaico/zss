@@ -650,6 +650,19 @@ fn computeFont(comptime stage: Stage, specified: SpecifiedValues(.font), sc: *co
         .mixed => |m| result.line_height = .{ .length = @max(m.px + m.em * size + m.rem * rootFontSizePx(stage, sc, node), 0) },
         else => {},
     }
+    // CSS Text 3 §7: `letter-spacing` and `word-spacing` compute to an absolute
+    // length (`normal` to zero); a percentage stays one (Chromium, measured).
+    // Clamped as Blink clamps lengths (`1e9px` computes to 2^25 px).
+    inline for (.{ "letter_spacing", "word_spacing" }) |field| {
+        @field(result, field) = switch (@field(specified, field)) {
+            .normal => .{ .length = .{ .px = 0 } },
+            .length => |l| .{ .length = l },
+            .linear => |l| .{ .length = .{
+                .px = zss.values.calc.clampPx(l.px + l.em * size + (if (l.rem != 0) l.rem * rootFontSizePx(stage, sc, node) else 0)),
+                .percentage = l.percentage,
+            } },
+        };
+    }
     return result;
 }
 

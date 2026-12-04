@@ -25,6 +25,7 @@ const stf = @import("./shrink_to_fit.zig");
 const solve = @import("./solve.zig");
 const replaced = @import("./replaced.zig");
 const relayout = @import("./relayout.zig");
+const line_breaks = @import("./line_breaks.zig");
 const sizing = @import("./sizing.zig");
 
 const groups = zss.values.groups;
@@ -114,6 +115,7 @@ fn endMode(box_gen: *BoxGen) !Result {
 
     const layout = box_gen.getLayout();
     const subtree = layout.box_tree.ptr.getSubtree(box_gen.currentSubtree()).view();
+    try line_breaks.finish(layout.box_tree.ptr.allocator, ifc.ptr);
     // Ensure font is at the cascaded size before solving metrics.
     layout.inputs.fonts.setFontSize(ifc.ptr.font, ifc.ptr.font_size);
     ifcSolveMetrics(ifc.ptr, subtree, layout.inputs.fonts);
@@ -178,6 +180,13 @@ pub const Context = struct {
         /// can realloc during IFC content processing, which would dangle a
         /// pointer captured at beginMode.
         parent_float_ctx: ?flow.FloatContext,
+        /// Soft wrap opportunities beside atomic inlines (CSS Text 3 §5.5: the
+        /// `white-space` of the nearest common ancestor of the atomic inline and
+        /// the content next to it decides): the depth in `inline_box` of the
+        /// shallowest inline box since the last content, and the glyph of an
+        /// atomic inline whose opportunity after it waits for the next content.
+        min_depth: usize = 0,
+        pending_atomic: ?u32 = null,
     }) = .init(undefined),
     inline_box: zss.Stack(InlineBox) = .init(undefined),
     /// The inline boxes a block-level box split (CSS 2.1 §9.2.1.1), whose
@@ -193,6 +202,8 @@ pub const Context = struct {
         /// level its children are walked at.
         node: ?NodeId = null,
         level: usize = 0,
+        /// Whether its `white-space` wraps.
+        wrap: bool = true,
     };
 
     const SplitInline = struct {
@@ -234,15 +245,45 @@ pub const Context = struct {
         assert(ifc.depth == 0);
     }
 
-    fn pushInlineBox(ctx: *Context, allocator: Allocator, index: Ifc.Size) !void {
-        try ctx.inline_box.push(allocator, .{ .index = index, .skip = 1 });
+    fn pushInlineBox(ctx: *Context, allocator: Allocator, index: Ifc.Size, wrap: bool) !void {
+        try ctx.inline_box.push(allocator, .{ .index = index, .skip = 1, .wrap = wrap });
         ctx.ifc.top.?.depth += 1;
     }
 
     fn popInlineBox(ctx: *Context) InlineBox {
         const inline_box = ctx.inline_box.pop();
-        ctx.ifc.top.?.depth -= 1;
+        const ifc = &ctx.ifc.top.?;
+        ifc.depth -= 1;
+        ifc.min_depth = @min(ifc.min_depth, ctx.boxDepth());
         return inline_box;
+    }
+
+    /// The number of inline boxes on the stack (of every IFC being built; the
+    /// stack's bottom item is a placeholder, `.init(undefined)`).
+    fn boxDepth(ctx: *const Context) usize {
+        return ctx.inline_box.rest.items.len;
+    }
+
+    fn boxAt(ctx: *const Context, depth: usize) InlineBox {
+        return if (depth == ctx.boxDepth()) ctx.inline_box.top.? else ctx.inline_box.rest.items[depth];
+    }
+
+    /// Whether the boundary between the last content and what comes now may
+    /// wrap: the `white-space` of the shallowest inline box between them.
+    fn boundaryWraps(ctx: *const Context) bool {
+        const ifc = ctx.ifc.top.?;
+        return ctx.boxAt(@max(1, ifc.min_depth)).wrap;
+    }
+
+    /// Content (text, a forced break) comes next: decide the opportunity after
+    /// an atomic inline before it.
+    fn noteContent(ctx: *Context, allocator: Allocator) !void {
+        const ifc = &ctx.ifc.top.?;
+        if (ifc.pending_atomic != null) {
+            if (ctx.boundaryWraps()) try ifc.ptr.atomic_breaks.append(allocator, breakGlyph(ifc.ptr));
+            ifc.pending_atomic = null;
+        }
+        ifc.min_depth = ctx.boxDepth();
     }
 
     fn accumulateSkip(ctx: *Context, skip: Ifc.Size) void {
@@ -314,6 +355,7 @@ pub fn inlineElement(box_gen: *BoxGen, node: NodeId, inner_inline: BoxStyle.Inne
                         }
                     }
                 }
+                if (text.len > 0) try ctx.noteContent(layout.allocator);
                 try ifc.ptr.text_nodes.append(layout.allocator, .{ .node = node, .glyph_start = glyph_start, .text_len = @intCast(text.len) });
                 try addTextByFace(layout, ifc.ptr, text, font, handle, hb_font);
             }
@@ -333,6 +375,7 @@ pub fn inlineElement(box_gen: *BoxGen, node: NodeId, inner_inline: BoxStyle.Inne
             // herokuapp/checkbox, contact-form layouts, address blocks,
             // etc.
             if (layout.computer.env.nodeTagEql(node, "br")) {
+                try box_gen.inline_context.noteContent(layout.allocator);
                 try ifcAddLineBreak(layout.box_tree, ifc.ptr);
                 ctx.ifc.top.?.has_visible_content = true;
                 layout.advanceNode();
@@ -413,7 +456,7 @@ pub fn inlineElement(box_gen: *BoxGen, node: NodeId, inner_inline: BoxStyle.Inne
                     flow.setupContainer(box_gen, block_inner, box_style_specified);
                     try layout.box_tree.setGeneratedBox(node, .{ .block_ref = ref });
                     ctx.ifc.top.?.has_visible_content = true;
-                    try ifcAddInlineBlock(layout.box_tree, ifc.ptr, ref.index, ib_font.white_space);
+                    try addAtomicInline(box_gen, ref.index);
                     try layout.pushNode();
                     return box_gen.beginFlowMode(.not_root);
                 }
@@ -427,7 +470,7 @@ pub fn inlineElement(box_gen: *BoxGen, node: NodeId, inner_inline: BoxStyle.Inne
                     try layout.box_tree.setGeneratedBox(node, .{ .block_ref = ref });
                     // Inline-block is visible content for whitespace-only IFC discard.
                     ctx.ifc.top.?.has_visible_content = true;
-                    try ifcAddInlineBlock(layout.box_tree, ifc.ptr, ref.index, ib_font.white_space);
+                    try addAtomicInline(box_gen, ref.index);
                     try layout.pushNode();
                     return box_gen.beginFlowMode(.not_root);
                 } else {
@@ -446,7 +489,7 @@ pub fn inlineElement(box_gen: *BoxGen, node: NodeId, inner_inline: BoxStyle.Inne
                     try layout.box_tree.setGeneratedBox(node, .{ .block_ref = ref });
                     // Inline-block is visible content for whitespace-only IFC discard.
                     ctx.ifc.top.?.has_visible_content = true;
-                    try ifcAddInlineBlock(layout.box_tree, ifc.ptr, ref.index, ib_font.white_space);
+                    try addAtomicInline(box_gen, ref.index);
                     try layout.pushNode();
                     return box_gen.beginStfMode(.flow, sizes);
                 }
@@ -645,9 +688,11 @@ fn pushRootInlineBox(box_gen: *BoxGen) !void {
     setDataRootInlineBox(ifc.ptr, index);
     // The root inline box takes the containing block's font (its strut).
     const block_font = if (box_gen.stacks.block_info.top) |info| layout.computer.committedValue(.box_gen, .font, info.node) else null;
-    setInlineBoxMetrics(layout, ifc.ptr, index, block_font orelse layout.computer.computedFont(.box_gen), .baseline, null);
+    const root_font = block_font orelse layout.computer.computedFont(.box_gen);
+    setInlineBoxMetrics(layout, ifc.ptr, index, root_font, .baseline, null);
     try ifcAddBoxStart(layout.box_tree, ifc.ptr, index);
-    try ctx.pushInlineBox(layout.allocator, index);
+    try ctx.pushInlineBox(layout.allocator, index, wraps(root_font.white_space));
+    ctx.ifc.top.?.min_depth = ctx.boxDepth();
 }
 
 /// CSS 2.1 §10.8.1: inline box `index`'s content area and layout box from its
@@ -722,12 +767,14 @@ fn pushInlineBox(box_gen: *BoxGen, node: NodeId) !Ifc.Size {
 
     const index = try layout.box_tree.appendInlineBox(ifc.ptr);
     setDataInlineBox(&layout.computer, ifc.ptr.slice(), index, node, ifc.percentage_base_unit);
+    var wrap = true;
     if (layout.computer.committedValue(.box_gen, .font, node)) |font| {
         const box_style = layout.computer.committedValue(.box_gen, .box_style, node);
         setInlineBoxMetrics(layout, ifc.ptr, index, font, if (box_style) |b| b.vertical_align else .baseline, ctx.inline_box.top.?.index);
+        wrap = wraps(font.white_space);
     }
     try ifcAddBoxStart(layout.box_tree, ifc.ptr, index);
-    try ctx.pushInlineBox(layout.allocator, index);
+    try ctx.pushInlineBox(layout.allocator, index, wrap);
     return index;
 }
 
@@ -736,7 +783,22 @@ fn popInlineBox(box_gen: *BoxGen) !Ifc.Size {
     const ifc = ctx.ifc.top.?;
     const inline_box = ctx.popInlineBox();
     ifc.ptr.slice().items(.skip)[inline_box.index] = inline_box.skip;
-    try ifcAddBoxEnd(box_gen.getLayout().box_tree, ifc.ptr, inline_box.index);
+    const layout = box_gen.getLayout();
+    try ifcAddBoxEnd(layout.box_tree, ifc.ptr, inline_box.index);
+    // An inline box whose text wraps may end the line where it ends, when a
+    // space follows (`line_breaks.zig`).
+    if (inline_box.node) |node| {
+        if (layout.computer.committedValue(.box_gen, .font, node)) |font| {
+            if (font.white_space != .nowrap and font.white_space != .pre) {
+                try ifc.ptr.break_box_ends.append(layout.allocator, .{
+                    .end = @intCast(ifc.ptr.break_text.items.len),
+                    .glyph = @intCast(ifc.ptr.glyphs.len - 1),
+                    .wrap = true,
+                    .node = 0,
+                });
+            }
+        }
+    }
     return inline_box.skip;
 }
 
@@ -748,19 +810,44 @@ fn ifcAddBoxEnd(box_tree: BoxTreeManaged, ifc: *Ifc, inline_box_index: Ifc.Size)
     try box_tree.appendSpecialGlyph(ifc, .BoxEnd, inline_box_index);
 }
 
-/// An atomic inline: a soft wrap opportunity before and after it when
-/// its white-space allows wrapping (CSS Text 3 §5.1, as Chromium does).
-fn ifcAddInlineBlock(box_tree: BoxTreeManaged, ifc: *Ifc, block_box_index: Subtree.Size, white_space: zss.values.types.WhiteSpace) !void {
-    const wrap = white_space != .nowrap and white_space != .pre;
+/// The glyph a soft wrap opportunity at the end of the glyphs so far comes after:
+/// before the inline boxes that start there, after those that end there (CSS
+/// Text 3 §5.5: "the break occurs immediately before/after the box (at its
+/// margin edge)").
+fn breakGlyph(ifc: *const Ifc) u32 {
+    const indices = ifc.glyphs.items(.index);
+    var end = ifc.glyphs.len;
+    while (end >= 4 and indices[end - 2] == 0 and
+        Ifc.Special.decode(indices[end - 1]).kind == .BoxStart) end -= 2;
+    return @intCast(end - 1);
+}
+
+fn wraps(white_space: zss.values.types.WhiteSpace) bool {
+    return white_space != .nowrap and white_space != .pre;
+}
+
+/// An atomic inline: a soft wrap opportunity before and after it (CSS Text 3
+/// §5.5, "for Web-compatibility") where the `white-space` of the nearest common
+/// ancestor of it and the content beside it wraps (as Blink, measured; the
+/// atomic inline's own `white-space` does not count — a text input is `pre`).
+/// The opportunity after it is decided when content follows (`noteContent`).
+fn addAtomicInline(box_gen: *BoxGen, block_box_index: Subtree.Size) !void {
+    const ctx = &box_gen.inline_context;
+    const ifc = &ctx.ifc.top.?;
+    const box_tree = box_gen.getLayout().box_tree;
     const allocator = box_tree.ptr.allocator;
-    if (wrap and ifc.glyphs.len > 0) try ifc.atomic_breaks.append(allocator, @intCast(ifc.glyphs.len - 1));
-    try box_tree.appendSpecialGlyph(ifc, .InlineBlock, block_box_index);
-    ifc.has_inline_blocks = true;
-    if (wrap) try ifc.atomic_breaks.append(allocator, @intCast(ifc.glyphs.len - 1));
-    ifc.ends_in_collapsible_space = false;
+    if (ctx.boundaryWraps()) try ifc.ptr.atomic_breaks.append(allocator, breakGlyph(ifc.ptr));
+    ifc.pending_atomic = null;
+    try ifc.ptr.break_text.appendSlice(allocator, line_breaks.object_replacement);
+    try box_tree.appendSpecialGlyph(ifc.ptr, .InlineBlock, block_box_index);
+    ifc.ptr.has_inline_blocks = true;
+    ifc.ptr.ends_in_collapsible_space = false;
+    ifc.pending_atomic = @intCast(ifc.ptr.glyphs.len - 1);
+    ifc.min_depth = ctx.boxDepth();
 }
 
 fn ifcAddLineBreak(box_tree: BoxTreeManaged, ifc: *Ifc) !void {
+    try ifc.break_text.append(box_tree.ptr.allocator, '\n');
     try box_tree.appendSpecialGlyph(ifc, .LineBreak, {});
 }
 
@@ -835,7 +922,7 @@ fn addFaceText(layout: *Layout, ifc: *Ifc, text: []const u8, begin: usize, stop:
     Fonts.setFaceSize(choice.ft_face, choice.hb_font, size);
     Fonts.setWeightVariation(choice.hb_font, choice.wght);
     const glyph_start: u32 = @intCast(ifc.glyphs.len);
-    try ifcAddText(layout.box_tree, ifc, text, begin, stop, choice.hb_font, font.white_space);
+    try ifcAddText(layout.box_tree, ifc, text, begin, stop, choice.hb_font, font.white_space, .of(font));
     const glyph_end: u32 = @intCast(ifc.glyphs.len);
     if (glyph_end == glyph_start) return;
     const pending_family: zss.values.types.FontFamilyPending = if (choice.pending) |p| @enumFromInt(p.family) else .none;
@@ -876,7 +963,7 @@ fn addFaceText(layout: *Layout, ifc: *Ifc, text: []const u8, begin: usize, stop:
 
 /// Shape `text[begin..stop]` (a text node's text, or the part of it one face draws)
 /// with `font` and append its glyphs; source offsets are into `text`.
-fn ifcAddText(box_tree: BoxTreeManaged, ifc: *Ifc, text: []const u8, begin: usize, stop: usize, font: *hb.hb_font_t, white_space: zss.values.types.WhiteSpace) !void {
+fn ifcAddText(box_tree: BoxTreeManaged, ifc: *Ifc, text: []const u8, begin: usize, stop: usize, font: *hb.hb_font_t, white_space: zss.values.types.WhiteSpace, spacing: TextSpacing) !void {
     const buffer = hb.hb_buffer_create() orelse unreachable;
     defer hb.hb_buffer_destroy(buffer);
     // TODO: Need to put a limit on the length of text
@@ -904,7 +991,7 @@ fn ifcAddText(box_tree: BoxTreeManaged, ifc: *Ifc, text: []const u8, begin: usiz
     // time (Blink shapes a text item whole: kerning and ligatures see the spaces —
     // Liberation Sans kerns " T" by 18/64 px). A segment ends at a tab or a forced
     // break, which are not shaped.
-    var seg: Segment = .{ .pre_wrap = white_space == .pre_wrap };
+    var seg: Segment = .{ .pre_wrap = white_space == .pre_wrap, .spacing = spacing };
     defer seg.deinit(allocator);
     // The text item the runs belong to (Blink: one item per text node, split at
     // forced breaks); its width is rounded up as a whole (`ItemAdvance`).
@@ -934,16 +1021,24 @@ fn ifcAddText(box_tree: BoxTreeManaged, ifc: *Ifc, text: []const u8, begin: usiz
             if (!ifc.ends_in_collapsible_space) {
                 try seg.add(allocator, .collapsed_space, " ", i);
                 ifc.ends_in_collapsible_space = true;
+            } else if (wrap and seg.pieces.items.len == 0) {
+                // Collapsed into the space of text before (another node): the
+                // opportunity after the run is there if either wraps (Blink,
+                // measured: `<span style="white-space: nowrap"> </span> b`).
+                const units = ifc.break_units.items;
+                if (units.len > 0 and ifc.break_text.items[units[units.len - 1].end - 1] == ' ')
+                    units[units.len - 1].wrap = true;
             }
             run_begin = i + 1;
         } else if (ch == '\t') {
             if (try seg.addText(allocator, text, run_begin, i)) ifc.ends_in_collapsible_space = false;
             try seg.flush(box_tree, ifc, buffer, font, &item, wrap);
-            const space = try shapeRun(buffer, font, " ");
+            const space = try shapeRun(buffer, font, " ", true);
             const space_advance: u16 = if (space.len > 0) @intCast(std.math.clamp(unitsCeil(space[0].advance), 0, std.math.maxInt(u16))) else 0;
             try box_tree.appendSpecialGlyph(ifc, .Tab, space_advance);
             setSrc(ifc, 2, i);
-            if (wrap) try ifc.break_opportunities.append(allocator, @intCast(ifc.glyphs.len - 1));
+            try ifc.break_text.append(allocator, '\t');
+            try ifc.break_units.append(allocator, .{ .end = @intCast(ifc.break_text.items.len), .glyph = @intCast(ifc.glyphs.len - 1), .wrap = wrap, .node = @intCast(ifc.text_nodes.items.len) });
             run_begin = i + 1;
         } else if (ch == ' ') {
             // A run of preserved spaces: a soft wrap opportunity after it
@@ -967,6 +1062,8 @@ const Segment = struct {
     pieces: std.ArrayListUnmanaged(Piece) = .{},
     /// `white_space` of the text the pieces came from (spaces entries).
     pre_wrap: bool = false,
+    /// `letter-spacing` / `word-spacing` of the text (CSS Text 3 §7).
+    spacing: TextSpacing = .{},
 
     const Piece = struct {
         kind: enum { text, collapsed_space, preserved_spaces },
@@ -1011,39 +1108,53 @@ const Segment = struct {
         }
         if (seg.pieces.items.len == 0) return;
         const allocator = box_tree.ptr.allocator;
-        const shaped = try shapeRun(buffer, font, seg.text.items);
+        const shaped = try shapeRun(buffer, font, seg.text.items, seg.spacing.letter == 0);
         const t_glyphs = Layout.now();
         defer Layout.profile.glyph_ns +|= Layout.now() -| t_glyphs;
+
+        // The text and its typographic character units, for line breaking
+        // (`line_breaks.zig`): a unit ends where the next cluster starts.
+        const text_base: u32 = @intCast(ifc.break_text.items.len);
+        try ifc.break_text.appendSlice(allocator, seg.text.items);
+        try ifc.break_units.ensureUnusedCapacity(allocator, shaped.len);
 
         const pieces = seg.pieces.items;
         var p: usize = 0;
         // The glyphs of piece `p` begin at IFC glyph `piece_first` (null: none yet).
         var piece_first: ?u32 = null;
-        for (shaped) |sg| {
+        for (shaped, 0..) |sg, k| {
             while (p + 1 < pieces.len and sg.cluster >= pieces[p + 1].offset) {
-                try finishPiece(ifc, allocator, pieces[p], piece_first, wrap, seg.pre_wrap);
+                try finishPiece(ifc, allocator, pieces[p], piece_first, seg.pre_wrap);
                 p += 1;
                 piece_first = null;
             }
             const first: u32 = @intCast(ifc.glyphs.len);
             const src: u32 = pieces[p].src + (sg.cluster -| pieces[p].offset);
-            try appendShapedGlyph(box_tree, ifc, sg.index, item.next(sg.advance), src);
+            // The spacing of a typographic character unit (a HarfBuzz cluster) is
+            // added after it: to its last glyph.
+            const spaced = if (seg.spacing.isNone() or (k + 1 < shaped.len and shaped[k + 1].cluster == sg.cluster))
+                sg.advance
+            else
+                sg.advance +| seg.spacing.after(seg.text.items, sg.cluster);
+            try appendShapedGlyph(box_tree, ifc, sg.index, item.next(spaced), src);
             if (piece_first == null) piece_first = first;
+            if (k + 1 == shaped.len or shaped[k + 1].cluster != sg.cluster) {
+                const unit_end: u32 = if (k + 1 == shaped.len) @intCast(seg.text.items.len) else shaped[k + 1].cluster;
+                ifc.break_units.appendAssumeCapacity(.{ .end = text_base + unit_end, .glyph = @intCast(ifc.glyphs.len - 1), .wrap = wrap, .node = @intCast(ifc.text_nodes.items.len) });
+            }
         }
-        try finishPiece(ifc, allocator, pieces[p], piece_first, wrap, seg.pre_wrap);
+        try finishPiece(ifc, allocator, pieces[p], piece_first, seg.pre_wrap);
     }
 
-    fn finishPiece(ifc: *Ifc, allocator: Allocator, piece: Piece, first: ?u32, wrap: bool, pre_wrap: bool) !void {
+    fn finishPiece(ifc: *Ifc, allocator: Allocator, piece: Piece, first: ?u32, pre_wrap: bool) !void {
         const begin = first orelse return;
         const end: u32 = @intCast(ifc.glyphs.len);
         switch (piece.kind) {
             .text => {},
             .collapsed_space => {
-                if (wrap) try ifc.break_opportunities.append(allocator, end - 1);
                 try ifc.spaces.append(allocator, .{ .glyph = end - 1, .collapsible = true });
             },
             .preserved_spaces => {
-                if (wrap) try ifc.break_opportunities.append(allocator, end - 1);
                 if (pre_wrap) {
                     var g = begin;
                     while (g < end) : (g += 1) try ifc.spaces.append(allocator, .{ .glyph = g, .collapsible = false });
@@ -1067,11 +1178,53 @@ fn dropTrailingCollapsibleSpace(ifc: *Ifc) void {
     if (spaces.len == 0 or !spaces[spaces.len - 1].collapsible or spaces[spaces.len - 1].glyph != ifc.glyphs.len - 1) return;
     _ = ifc.spaces.pop();
     ifc.glyphs.len -= 1;
-    if (ifc.break_opportunities.items.len > 0 and ifc.break_opportunities.items[ifc.break_opportunities.items.len - 1] == ifc.glyphs.len) {
-        _ = ifc.break_opportunities.pop();
+    // And its unit and byte of the break text.
+    if (ifc.break_units.items.len > 0 and ifc.break_units.items[ifc.break_units.items.len - 1].glyph == ifc.glyphs.len) {
+        _ = ifc.break_units.pop();
+        ifc.break_text.shrinkRetainingCapacity(if (ifc.break_units.items.len > 0) ifc.break_units.items[ifc.break_units.items.len - 1].end else 0);
     }
 }
 
+
+/// `letter-spacing` and `word-spacing` of a text (CSS Text 3 §7), in HarfBuzz
+/// positions (`Fonts.hb_units_per_px`).
+///
+/// As Chromium (measured in 1/64 px): the letter spacing goes after every
+/// typographic character unit — a HarfBuzz cluster: a base and its marks, an
+/// emoji — the last one of a line included (§7.2 puts half on each side and
+/// none at a line's ends; Blink does not), a space included; the word spacing
+/// after U+0020 and U+00A0 only (§7.1 also names U+1361, U+10100, U+10101,
+/// U+1039F and U+1091F; Blink spaces none of them). A format character (Unicode
+/// Cf, e.g. U+200B) gets neither (§7.2). The amount is added to the glyph's
+/// advance before the text item's width is rounded (`ItemAdvance`), as Blink
+/// adds it to the glyph's float advance.
+const TextSpacing = struct {
+    letter: i32 = 0,
+    word: i32 = 0,
+
+    fn of(font: zss.values.groups.Tag.ComputedValues(.font)) TextSpacing {
+        const size = font.font_size.px_val();
+        return .{ .letter = positions(font.letter_spacing.px(size)), .word = positions(font.word_spacing.px(size)) };
+    }
+
+    fn positions(px: f32) i32 {
+        // Saturated: a spacing past ±32768 px is past what an i32 advance holds.
+        const v = @round(@as(f64, px) * Fonts.hb_units_per_px);
+        return @intFromFloat(std.math.clamp(v, @as(f64, std.math.minInt(i32)), @as(f64, std.math.maxInt(i32))));
+    }
+
+    fn isNone(s: TextSpacing) bool {
+        return s.letter == 0 and s.word == 0;
+    }
+
+    /// The spacing after the cluster that starts at byte `cluster` of `text`.
+    fn after(s: TextSpacing, text: []const u8, cluster: u32) i32 {
+        const len = std.unicode.utf8ByteSequenceLength(text[cluster]) catch 1;
+        const cp: u21 = std.unicode.utf8Decode(text[cluster..@min(text.len, cluster + len)]) catch std.unicode.replacement_character;
+        if (hb.hb_unicode_general_category(hb.hb_unicode_funcs_get_default(), cp) == hb.HB_UNICODE_GENERAL_CATEGORY_FORMAT) return 0;
+        return if (cp == ' ' or cp == 0xA0) s.letter +| s.word else s.letter;
+    }
+};
 
 /// One shaped glyph as the shaping cache stores it: `advance` in HarfBuzz
 /// positions (`Fonts.hb_units_per_px`, 16.16).
@@ -1124,14 +1277,14 @@ fn fontKey(font: *hb.hb_font_t) FontKey {
     const coords_hash: u64 = if (len == 0 or coords == null) 0 else std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(coords[0..len]));
     return .{ .ptr = @intFromPtr(font), .x_scale = x, .y_scale = y, .coords = coords_hash };
 }
-const ShapeKey = struct { font: FontKey, text: []const u8 };
+const ShapeKey = struct { font: FontKey, ligatures: bool, text: []const u8 };
 const ShapeKeyContext = struct {
     pub fn hash(_: ShapeKeyContext, key: ShapeKey) u64 {
-        const seed = std.hash.Wyhash.hash(0, std.mem.asBytes(&key.font));
+        const seed = std.hash.Wyhash.hash(@intFromBool(key.ligatures), std.mem.asBytes(&key.font));
         return std.hash.Wyhash.hash(seed, key.text);
     }
     pub fn eql(_: ShapeKeyContext, a: ShapeKey, b: ShapeKey) bool {
-        return std.meta.eql(a.font, b.font) and std.mem.eql(u8, a.text, b.text);
+        return std.meta.eql(a.font, b.font) and a.ligatures == b.ligatures and std.mem.eql(u8, a.text, b.text);
     }
 };
 threadlocal var shape_arena: std.heap.ArenaAllocator = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -1148,8 +1301,12 @@ pub fn resetShapeCache() void {
     _ = shape_arena.reset(.retain_capacity);
 }
 
-fn shapeRun(buffer: *hb.hb_buffer_t, font: *hb.hb_font_t, text: []const u8) ![]const ShapedGlyph {
-    const key: ShapeKey = .{ .font = fontKey(font), .text = text };
+/// Shape `text` with `font`. Without `ligatures` the optional (common) ligatures
+/// are off: CSS Text 3 §7.2, "When the effective spacing between two characters
+/// is not zero ... user agents should not apply optional ligatures" (Blink turns
+/// off `liga` and `clig` for a non-zero letter-spacing).
+fn shapeRun(buffer: *hb.hb_buffer_t, font: *hb.hb_font_t, text: []const u8, ligatures: bool) ![]const ShapedGlyph {
+    const key: ShapeKey = .{ .font = fontKey(font), .ligatures = ligatures, .text = text };
     if (shape_cache.get(key)) |hit| return hit;
 
     const arena = shape_arena.allocator();
@@ -1157,7 +1314,12 @@ fn shapeRun(buffer: *hb.hb_buffer_t, font: *hb.hb_font_t, text: []const u8) ![]c
     assert(hb.hb_buffer_set_length(buffer, 0) != 0);
     hb.hb_buffer_add_utf8(buffer, text.ptr, @intCast(text.len), 0, @intCast(text.len));
     if (hb.hb_buffer_allocation_successful(buffer) == 0) return error.OutOfMemory;
-    hb.hb_shape(font, buffer, null, 0);
+    const all: c_uint = std.math.maxInt(c_uint);
+    const no_ligatures = [_]hb.hb_feature_t{
+        .{ .tag = hb.hb_tag_from_string("liga", 4), .value = 0, .start = 0, .end = all },
+        .{ .tag = hb.hb_tag_from_string("clig", 4), .value = 0, .start = 0, .end = all },
+    };
+    if (ligatures) hb.hb_shape(font, buffer, null, 0) else hb.hb_shape(font, buffer, &no_ligatures, no_ligatures.len);
     Layout.profile.shape_ns +|= Layout.now() -| t_shape;
     Layout.profile.shape_calls +|= 1;
 
@@ -1180,7 +1342,7 @@ fn shapeRun(buffer: *hb.hb_buffer_t, font: *hb.hb_font_t, text: []const u8) ![]c
         }
         g.* = .{ .index = glyph_infos[i].codepoint, .advance = advance, .cluster = glyph_infos[i].cluster };
     }
-    try shape_cache.put(arena, .{ .font = key.font, .text = try arena.dupe(u8, text) }, glyphs);
+    try shape_cache.put(arena, .{ .font = key.font, .ligatures = ligatures, .text = try arena.dupe(u8, text) }, glyphs);
     return glyphs;
 }
 
@@ -2607,6 +2769,8 @@ pub fn splitIntoLineBoxes(
         const gi = glyphs.items(.index)[i];
         var metrics = glyphs.items(.metrics)[i];
         const marker = i;
+        // Whether the line held content before this glyph.
+        const line_had_content = !s.at_line_start;
 
         if (gi == 0) {
             i +|= 1;
@@ -2666,9 +2830,19 @@ pub fn splitIntoLineBoxes(
 
         // CSS Text 3 §5: content fits by its advance measure (as Blink
         // compares inline item widths); ink past a glyph's advance does not
-        // count. Items without ink (spaces) never start the break: they hang
-        // or are removed at the end of the line (§4.1.2).
-        if (!overflowing and s.cursor > s.line_box.x_offset and metrics.width > 0 and s.cursor +| metrics.advance > effective_right_mut) {
+        // count. Spaces never start the break: they hang or are removed at
+        // the end of the line (§4.1.2); other glyphs without ink (U+00A0, a
+        // zero-width space) count by their advance, as in Blink. A line with
+        // content that has no advance yet (a zero-width space, an empty atomic
+        // inline) is ended as well (Blink, measured).
+        const counts = metrics.width > 0 or (metrics.advance > 0 and gi != 0 and spaceAt(ifc, i) == null);
+        if (!overflowing and counts and !(s.cursor > s.line_box.x_offset or line_had_content) and
+            s.cursor +| metrics.advance > effective_right_mut and ifc.overflow_wrap != .break_word)
+        {
+            // The line's first content overflows it: the line ends at the next
+            // soft wrap opportunity (Blink, measured).
+            overflowing = true;
+        } else if (!overflowing and (s.cursor > s.line_box.x_offset or line_had_content) and counts and s.cursor +| metrics.advance > effective_right_mut) {
             if (last_break_i != null and last_break_elements_1 > s.line_box.elements[0]) {
                 // End the line at the last soft wrap opportunity and lay
                 // out what follows it again on the next line.
@@ -2732,7 +2906,13 @@ pub fn splitIntoLineBoxes(
 
         if (isBreakAfter(ifc, i)) {
             if (overflowing) {
-                // The overflowing word ends here.
+                // The overflowing word ends here — after the spaces that follow
+                // it when there is an opportunity after them: they hang (§4.1.2;
+                // an opportunity after an atomic inline comes before them).
+                var last_space: ?usize = null;
+                var j = i + 1;
+                while (j < glyphs.len and spaceAt(ifc, j) != null) : (j += 1) last_space = j;
+                if (last_space) |l| if (isBreakAfter(ifc, l)) continue;
                 try lines.next(&s, lc, 0, &line_top, &effective_right_mut);
                 overflowing = false;
                 last_break_i = null;

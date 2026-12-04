@@ -1574,6 +1574,20 @@ pub fn @"line-height"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.
     return .{ .font = .{ .line_height = .{ .declared = value } } };
 }
 
+pub fn @"letter-spacing"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"letter-spacing") {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.spacing(ctx) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .font = .{ .letter_spacing = .{ .declared = value } } };
+}
+
+pub fn @"word-spacing"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"word-spacing") {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.spacing(ctx) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .font = .{ .word_spacing = .{ .declared = value } } };
+}
+
 // --- CSS Grid property parsers ---
 
 fn isNone(ctx: *Context) bool {

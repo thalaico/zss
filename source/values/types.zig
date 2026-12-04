@@ -1093,6 +1093,30 @@ pub const LineHeight = union(enum) {
     mixed: struct { px: f32, em: f32, rem: f32 },
 };
 
+/// `letter-spacing` / `word-spacing` (CSS Text 3 §7.1, §7.2; percentages: CSS
+/// Text 4 §9, relative to the font size of the text they space).
+pub const Spacing = union(enum) {
+    /// No additional spacing; computes to zero (`length` 0).
+    normal,
+    /// The computed value: px plus a percentage of the spaced text's font size
+    /// (the number as written: 10 for `10%`). A percentage stays one, so a
+    /// descendant with another font size resolves it against its own
+    /// (Chromium, measured: `10%` and `calc(10% + 1px)` are inherited as such).
+    length: struct { px: f32, percentage: f32 = 0 },
+    /// Specified only: font-relative terms, computed to `length` at the element
+    /// (StyleComputer.computeFont; an em length is inherited as px).
+    linear: struct { px: f32 = 0, em: f32 = 0, rem: f32 = 0, percentage: f32 = 0 },
+
+    /// The spacing in CSS px for text of `font_size_px` (a computed value).
+    pub fn px(spacing: Spacing, font_size_px: f32) f32 {
+        return switch (spacing) {
+            .normal => 0,
+            .length => |l| l.px + l.percentage / 100.0 * font_size_px,
+            .linear => unreachable,
+        };
+    }
+};
+
 /// CSS content property for generated content (::before/::after).
 /// Drives box generation in insertPseudoElement: .normal/.none suppress generation,
 /// .empty_string creates a leaf block (clearfix), .string creates an IFC with shaped text.

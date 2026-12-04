@@ -622,11 +622,16 @@ pub const InlineFormattingContext = struct {
     /// A node whose text collapsed away entirely has an entry with no glyphs.
     text_nodes: ArrayListUnmanaged(TextNode) = .{},
 
-    /// Sorted list of glyph indices (into `glyphs`) that represent soft-wrap
-    /// break opportunities — typically the last glyph of a CSS-collapsed
-    /// space run. Consumed by splitIntoLineBoxes to prefer word-boundary
-    /// breaks over character-level breaks.
+    /// Soft wrap opportunities in the text (CSS Text 3 §5, UAX #14): sorted
+    /// glyph indices a line may end after (`Layout/line_breaks.zig`).
     break_opportunities: ArrayListUnmanaged(u32) = .{},
+    /// Box generation only: the IFC's collapsed text and its typographic
+    /// character units, the input of `line_breaks.finish` (emptied by it).
+    break_text: ArrayListUnmanaged(u8) = .{},
+    break_units: ArrayListUnmanaged(BreakUnit) = .{},
+    /// Box generation only: the ends of inline boxes whose text wraps (`end`: the
+    /// break text's length there; `glyph`: the box end's).
+    break_box_ends: ArrayListUnmanaged(BreakUnit) = .{},
     /// Soft wrap opportunities after the glyph, beside atomic inlines
     /// (sorted glyph indices).
     atomic_breaks: ArrayListUnmanaged(u32) = .{},
@@ -828,6 +833,11 @@ pub const InlineFormattingContext = struct {
         }
     };
 
+    /// A typographic character unit of `break_text`: the byte it ends at, the glyph
+    /// it ends with, whether its text wraps (`white-space`) and the text node it is
+    /// of (an index of `text_nodes`, when box generation is done).
+    pub const BreakUnit = struct { end: u32, glyph: u32, wrap: bool, node: u32 };
+
     /// A space glyph that line breaking treats specially (CSS Text 3 §4.1.2).
     pub const Space = struct {
         glyph: u32,
@@ -890,6 +900,9 @@ pub const InlineFormattingContext = struct {
         ifc.glyphs.deinit(allocator);
         ifc.text_nodes.deinit(allocator);
         ifc.break_opportunities.deinit(allocator);
+        ifc.break_text.deinit(allocator);
+        ifc.break_units.deinit(allocator);
+        ifc.break_box_ends.deinit(allocator);
         ifc.atomic_breaks.deinit(allocator);
         ifc.spaces.deinit(allocator);
         ifc.line_boxes.deinit(allocator);

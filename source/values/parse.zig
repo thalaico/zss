@@ -1702,6 +1702,38 @@ pub fn lineHeight(ctx: *Context) ?types.LineHeight {
     return .{ .length = px };
 }
 
+/// `letter-spacing` / `word-spacing`: `normal | <length-percentage>` (CSS Text 3
+/// §7, percentages from CSS Text 4 §9, as Chromium parses them), negative values
+/// allowed. A math function that does not fold to a sum (min() / max() over
+/// different units) is rejected.
+pub fn spacing(ctx: *Context) ?types.Spacing {
+    if (keyword(ctx, enum { normal }, &.{.{ "normal", .normal }})) |_| return .normal;
+    const save = ctx.savePoint();
+    const item = ctx.next() orelse return null;
+    if (item.tag == .function) {
+        if (!zss.values.calc.isMathFunction(ctx.source_code, ctx.ast, item.index)) return null;
+        const env = ctx.env orelse return null;
+        const value = (zss.values.calc.parseLength(ctx.ast, ctx.source_code, &env.calc, env.allocator, item.index, .{
+            .percentages = true,
+            .viewport_width_px = ctx.viewport_width_px,
+            .viewport_height_px = ctx.viewport_height_px,
+        }) catch return null) orelse return null;
+        return switch (value) {
+            .linear => |l| .{ .linear = .{ .px = l.px, .em = l.em, .rem = l.rem, .percentage = l.percentage } },
+            .node => null,
+        };
+    }
+    ctx.resetPoint(save);
+    const value = length(ctx, types.LengthPercentage) orelse percentage(ctx, types.LengthPercentage) orelse return null;
+    return switch (value) {
+        .px => |v| .{ .linear = .{ .px = v } },
+        .em => |v| .{ .linear = .{ .em = v } },
+        .rem => |v| .{ .linear = .{ .rem = v } },
+        .percentage => |p| .{ .linear = .{ .percentage = p.number } },
+        .calc => null,
+    };
+}
+
 /// Parse a unitless number factor (CSS <number> for line-height).
 fn parseNumberFactor(ctx: *Context) ?f32 {
     const item = ctx.next() orelse return null;

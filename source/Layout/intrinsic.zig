@@ -218,20 +218,29 @@ fn subtreeSizes(layout: *Layout, subtree_id: Subtree.Id) Sizes {
 }
 
 /// Min/max-content inline size of an inline formatting context. `subtree`
-/// is the subtree holding the IFC's inline-block boxes.
+/// is the subtree holding the IFC's inline-block boxes. The soft wrap
+/// opportunities are those line breaking takes (`Ifc.break_opportunities`,
+/// `Ifc.atomic_breaks`): an unbreakable segment ends after the glyph of one. A
+/// collapsible or `pre-wrap` space (`Ifc.spaces`) is removed at the start of a line
+/// and hangs at the end of a line or of a segment (CSS Text 3 §4.1.2-§4.1.3).
 pub fn ifcSizes(layout: *Layout, ifc: *const Ifc, subtree: Subtree.View, subtree_id: Subtree.Id) Sizes {
     if (ifc.glyphs.len == 0) return .{};
     const glyphs = ifc.glyphs.slice();
     const indices = glyphs.items(.index);
     const metrics = glyphs.items(.metrics);
     const breaks = ifc.break_opportunities.items;
+    const atomic_breaks = ifc.atomic_breaks.items;
+    const spaces = ifc.spaces.items;
 
     var result: Sizes = .{};
     var line: Unit = 0; // current line for max-content
     var line_has_content = false;
     var hanging: Unit = 0; // advance of collapsible spaces ending the line
     var segment: Unit = 0; // current unbreakable segment for min-content
+    var segment_hanging: Unit = 0; // spaces ending the segment
     var next_break: usize = 0;
+    var next_atomic_break: usize = 0;
+    var next_space: usize = 0;
 
     var i: usize = 0;
     while (i < glyphs.len) : (i += 1) {
@@ -246,19 +255,20 @@ pub fn ifcSizes(layout: *Layout, ifc: *const Ifc, subtree: Subtree.View, subtree
                     line = 0;
                     hanging = 0;
                     line_has_content = false;
-                    result.min = @max(result.min, segment);
+                    result.min = @max(result.min, segment -| segment_hanging);
                     segment = 0;
+                    segment_hanging = 0;
                 },
                 .InlineBlock => {
-                    // Atomic inline: soft wrap opportunity on both sides.
+                    // Atomic inline: its min-content size joins the segment it
+                    // is in (opportunities beside it end that, below).
                     const block_index: Subtree.Size = special.data;
                     const atomic = inlineBlockContribution(layout, subtree, subtree_id, block_index);
                     line +|= atomic.max;
                     hanging = 0;
                     line_has_content = true;
-                    result.min = @max(result.min, segment);
-                    result.min = @max(result.min, atomic.min);
-                    segment = 0;
+                    segment +|= atomic.min;
+                    segment_hanging = 0;
                 },
                 // Out of flow: no contribution.
                 .OutOfFlowInline, .OutOfFlowBlock => {},
@@ -268,6 +278,7 @@ pub fn ifcSizes(layout: *Layout, ifc: *const Ifc, subtree: Subtree.View, subtree
                     hanging = 0;
                     line_has_content = true;
                     segment +|= advance;
+                    segment_hanging = 0;
                 },
                 .BoxStart, .BoxEnd => {
                     line +|= advance;
@@ -276,27 +287,37 @@ pub fn ifcSizes(layout: *Layout, ifc: *const Ifc, subtree: Subtree.View, subtree
             }
         } else {
             const advance = metrics[i].advance;
-            // Advance past break opportunities that precede this glyph.
-            while (next_break < breaks.len and breaks[next_break] < i) next_break += 1;
-            if (next_break < breaks.len and breaks[next_break] == i) {
-                // A collapsed space: removed at the start of a line, hangs at
-                // its end, and ends the current unbreakable segment.
+            while (next_space < spaces.len and spaces[next_space].glyph < i) next_space += 1;
+            const space = next_space < spaces.len and spaces[next_space].glyph == i;
+            if (space) {
+                // Removed at the start of a line, hangs at its end.
                 if (line_has_content) {
                     line +|= advance;
                     hanging +|= advance;
+                    segment +|= advance;
+                    segment_hanging +|= advance;
                 }
-                result.min = @max(result.min, segment);
-                segment = 0;
             } else {
                 line +|= advance;
                 hanging = 0;
                 line_has_content = true;
                 segment +|= advance;
+                segment_hanging = 0;
             }
+        }
+        // A soft wrap opportunity after this glyph ends the segment.
+        while (next_break < breaks.len and breaks[next_break] < i) next_break += 1;
+        while (next_atomic_break < atomic_breaks.len and atomic_breaks[next_atomic_break] < i) next_atomic_break += 1;
+        if ((next_break < breaks.len and breaks[next_break] == i) or
+            (next_atomic_break < atomic_breaks.len and atomic_breaks[next_atomic_break] == i))
+        {
+            result.min = @max(result.min, segment -| segment_hanging);
+            segment = 0;
+            segment_hanging = 0;
         }
     }
     result.max = @max(result.max, line -| hanging);
-    result.min = @max(result.min, segment);
+    result.min = @max(result.min, segment -| segment_hanging);
     return result;
 }
 
