@@ -1283,10 +1283,11 @@ pub fn fontFamily(ctx: *Context, env: *Environment) !?FontFamilyValue {
     var name: std.ArrayList(u8) = .empty;
     defer name.deinit(allocator);
     var resolved: ?types.FontFamily = null;
+    // Every available family of the list in order (CSS Fonts 4 §5.3: a character
+    // takes the first that has it), then the UA's standard font, then system
+    // fallback (`Fonts.faceFor`).
     var chain: [16]types.FontFamily = undefined;
     var chain_len: usize = 0;
-    // The chain ends at the first available family that is not an @font-face one.
-    var chain_done = false;
 
     while (true) {
         name.clearRetainingCapacity();
@@ -1345,14 +1346,14 @@ pub fn fontFamily(ctx: *Context, env: *Environment) !?FontFamilyValue {
             try serialized.append(allocator, '"');
         }
 
-        if (!chain_done and chain_len < chain.len) {
+        if (chain_len < chain.len) {
             const in_chain: ?types.FontFamily = if (generic) |g|
                 renderedGenericFamily(g)
             else if (fontFaceFamily(env, name.items)) |idx|
                 .{ .custom = idx }
             else
                 availableNamedFamily(env, name.items);
-            if (in_chain) |family| {
+            if (in_chain) |family| if (!chainHas(chain[0..chain_len], family)) {
                 chain[chain_len] = family;
                 chain_len += 1;
                 const is_font_face = switch (family) {
@@ -1362,11 +1363,8 @@ pub fn fontFamily(ctx: *Context, env: *Environment) !?FontFamilyValue {
                 if (is_font_face) {
                     env.custom_fonts_referenced |= if (referencedBit(family)) |bit| bit else 0;
                     if (resolved == null and !familyPending(env, family)) resolved = family;
-                } else {
-                    chain_done = true;
-                    if (resolved == null) resolved = family;
-                }
-            }
+                } else if (resolved == null) resolved = family;
+            };
         }
 
         const separator = ctx.next() orelse break;
@@ -1374,8 +1372,11 @@ pub fn fontFamily(ctx: *Context, env: *Environment) !?FontFamilyValue {
     }
 
     if (resolved) |family| env.custom_fonts_referenced |= if (referencedBit(family)) |bit| bit else 0;
-    // No available family: the UA's standard font.
-    if (!chain_done and chain_len < chain.len) {
+    // Blink `FontFallbackList`: after the list, the user's standard font (Times New
+    // Roman: the `serif` slot) — measured: `font-family: 'Noto Sans Armenian'` draws a
+    // ☺ it lacks with Liberation Serif, not with the system fallback font. With no
+    // available family it is the only one.
+    if (chain_len < chain.len and !chainHas(chain[0..chain_len], .serif)) {
         chain[chain_len] = .serif;
         chain_len += 1;
     }
@@ -1395,6 +1396,11 @@ const generic_family_names = [_][]const u8{
 fn isGenericFamilyName(lower: ?[]const u8) bool {
     const l = lower orelse return false;
     for (generic_family_names) |g| if (std.mem.eql(u8, l, g)) return true;
+    return false;
+}
+
+fn chainHas(chain: []const types.FontFamily, family: types.FontFamily) bool {
+    for (chain) |f| if (std.meta.eql(f, family)) return true;
     return false;
 }
 

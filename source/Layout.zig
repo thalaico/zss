@@ -37,6 +37,24 @@ box_gen: BoxGen,
 /// which consumes `previous`.
 incremental: ?Incremental = null,
 reuse_state: reuse.State = .{},
+/// Whether a HarfBuzz font has a glyph for every printable ASCII character
+/// (`coversAscii`), by font: text such a face covers needs no per-character face
+/// lookup.
+ascii_cover: std.AutoHashMapUnmanaged(*const anyopaque, bool) = .empty,
+
+/// Whether `font` has a glyph for each of U+0020..U+007E (cached for the layout).
+pub fn coversAscii(layout: *Layout, font: *zss.Fonts.HbFont) bool {
+    const key: *const anyopaque = @ptrCast(font);
+    if (layout.ascii_cover.get(key)) |known| return known;
+    var all = true;
+    var cp: u21 = 0x20;
+    while (cp < 0x7F) : (cp += 1) if (!zss.Fonts.hasGlyph(font, cp)) {
+        all = false;
+        break;
+    };
+    layout.ascii_cover.put(layout.allocator, key, all) catch {};
+    return all;
+}
 
 pub const Inputs = struct {
     width: u32,
@@ -139,6 +157,7 @@ pub fn deinit(layout: *Layout) void {
     layout.computer.deinit();
     layout.node_stack.deinit(layout.allocator);
     layout.contents_levels.deinit(layout.allocator);
+    layout.ascii_cover.deinit(layout.allocator);
     layout.box_gen.deinit();
 }
 

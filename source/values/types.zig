@@ -966,10 +966,11 @@ pub const FontStyle = enum {
 pub const FontFamilyList = enum(u32) { initial = 0, _ };
 
 /// The families the element's text takes its glyphs from, in `font-family` order
-/// (CSS Fonts 4 §5.3 cluster matching): every @font-face family of the list, up to and
-/// including the first other available family (installed or generic) — an id of the
-/// list interned in the Environment (`Environment.internFontChain`). `.initial` is the
-/// UA's standard font alone.
+/// (CSS Fonts 4 §5.3 cluster matching): every available family of the list (@font-face,
+/// installed or generic), then the UA's standard font (`serif`) as Blink's font fallback
+/// list ends; system fallback comes after (`Fonts.faceFor`) — an id of the list
+/// interned in the Environment (`Environment.internFontChain`). `.initial` is the UA's
+/// standard font alone.
 pub const FontChain = enum(u32) { initial = 0, _ };
 
 /// The computed value of one `animation-*` longhand (CSS Animations 1 §4): a

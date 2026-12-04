@@ -1,6 +1,7 @@
 const Fonts = @This();
 
 const std = @import("std");
+const icu_import = @import("icu");
 const hb = @import("harfbuzz").c;
 const types = @import("values/types.zig");
 const font_face = @import("font_face.zig");
@@ -210,6 +211,27 @@ extern fn FT_Set_Var_Blend_Coordinates(face: hb.FT_Face, num_coords: hb.FT_UInt,
 extern fn FT_New_Size(face: hb.FT_Face, size: *hb.FT_Size) hb.FT_Error;
 extern fn FT_Activate_Size(size: hb.FT_Size) hb.FT_Error;
 extern fn FT_Done_Size(size: hb.FT_Size) hb.FT_Error;
+extern fn FT_Select_Size(face: hb.FT_Face, strike_index: hb.FT_Int) hb.FT_Error;
+
+/// A face with bitmap strikes and no outlines (a color bitmap font): the strike
+/// Skia draws `size_26_6` with (`chooseBitmapStrike`: the smallest strike at least
+/// as large, else the largest), as its index and ppem (26.6); null: an outline face.
+fn bitmapStrike(ft: hb.FT_Face, size_26_6: i32) ?struct { index: c_int, ppem: i64 } {
+    if (ft.*.face_flags & hb.FT_FACE_FLAG_SCALABLE != 0 or ft.*.num_fixed_sizes <= 0) return null;
+    const sizes = ft.*.available_sizes[0..@intCast(ft.*.num_fixed_sizes)];
+    var best: ?usize = null;
+    for (sizes, 0..) |s, i| {
+        const ppem: i64 = s.y_ppem;
+        if (best) |b| {
+            const best_ppem: i64 = sizes[b].y_ppem;
+            const fits = ppem >= size_26_6;
+            const best_fits = best_ppem >= size_26_6;
+            if ((fits and (!best_fits or ppem < best_ppem)) or (!fits and !best_fits and ppem > best_ppem)) best = i;
+        } else best = i;
+    }
+    const b = best orelse return null;
+    return .{ .index = @intCast(b), .ppem = sizes[b].y_ppem };
+}
 
 /// How a web font's glyphs are hinted (the host's font configuration: fontconfig
 /// `hintstyle` for the face's family, as Chromium asks it).
@@ -419,6 +441,27 @@ fn hintedAdvance(font: ?*hb.hb_font_t, font_data: ?*anyopaque, glyph: hb.hb_code
     const exact_size = ft.*.size;
     if (FT_Activate_Size(hinted.size) != 0) return 0;
     defer _ = FT_Activate_Size(exact_size);
+    if (bitmapStrike(ft, size_26_6)) |strike| {
+        // The strike's advance scaled to the size, whole pixels (Skia scales a
+        // bitmap strike's metrics; without subpixel positioning the advance is
+        // rounded). Measured: Noto Color Emoji at 16px advances 20px in Chromium.
+        if (hinted.px != -1 - strike.index) {
+            if (FT_Select_Size(ft, strike.index) != 0) return 0;
+            hinted.px = -1 - strike.index;
+        }
+        if (hb.FT_Load_Glyph(ft, glyph, hb.FT_LOAD_DEFAULT) != 0) return 0;
+        if (strike.ppem <= 0) return 0;
+        const scaled = @divFloor(@as(i64, ft.*.glyph.*.advance.x) * size_26_6 + @divFloor(strike.ppem, 2), strike.ppem);
+        const strike_px: i64 = (scaled + 32) >> 6;
+        const strike_advance: hb.hb_position_t = @intCast(std.math.clamp(strike_px * hb_units_per_px, std.math.minInt(i32), std.math.maxInt(i32)));
+        if (key) |k| {
+            table.mutex.lock();
+            defer table.mutex.unlock();
+            if (table.advances.count() >= AdvanceTable.max_advances) table.advances.clearRetainingCapacity();
+            table.advances.put(std.heap.c_allocator, k, strike_advance) catch {};
+        }
+        return strike_advance;
+    }
     if (hinted.px != size_26_6) {
         if (hb.FT_Set_Char_Size(ft, 0, size_26_6, 72, 72) != 0) return 0;
         hinted.px = size_26_6;
@@ -533,8 +576,53 @@ custom_count: u8 = 0,
 /// variant (regular, bold, italic, bold italic). Empty: no composite (an installed
 /// family, or a variant no rule serves). The host owns the slices.
 composites: [MAX_CUSTOM][4][]const SubFace = .{.{ &.{}, &.{}, &.{}, &.{} }} ** MAX_CUSTOM,
+/// CSS Fonts 4 §5.3 step 7, system font fallback: the host's face for a character
+/// no family of a chain covers (null: no installed font has it). Set by the host;
+/// null: no system fallback.
+system_fallback: ?SystemFallback = null,
 
 pub const MAX_CUSTOM = 24;
+
+pub const SystemFallback = struct {
+    ctx: *anyopaque,
+    /// A face with a glyph for `cp` for text of `weight` and `style`, and its
+    /// HarfBuzz font (owned by the host for the layout's lifetime).
+    /// `emoji`: the character has emoji presentation (`emojiPresentation`).
+    find: *const fn (ctx: *anyopaque, cp: u21, weight: types.FontWeight, style: types.FontStyle, emoji: bool) ?FontEntry.Variant,
+};
+
+/// Whether `cp` followed by `next` has emoji presentation (Blink's SymbolsIterator,
+/// UTS #51 §4): an Emoji_Presentation character unless VS15 follows, an Emoji
+/// character when VS16 follows. Its system fallback asks for a color emoji font.
+pub fn emojiPresentation(cp: u21, next: u21) bool {
+    const has = icu_import.func("u_hasBinaryProperty");
+    if (next == 0xFE0E) return false;
+    if (next == 0xFE0F) return has(cp, icu_import.c.UCHAR_EMOJI) != 0;
+    return has(cp, icu_import.c.UCHAR_EMOJI_PRESENTATION) != 0;
+}
+
+/// Whether a character takes a face of its own in cluster matching (§5.3): not a
+/// control or format character (they are collapsed, broken or ignored before any
+/// glyph is drawn: a font need not cover them).
+pub fn needsFace(cp: u21) bool {
+    const category = hb.hb_unicode_general_category(hb.hb_unicode_funcs_get_default(), cp);
+    return category != hb.HB_UNICODE_GENERAL_CATEGORY_CONTROL and category != hb.HB_UNICODE_GENERAL_CATEGORY_FORMAT;
+}
+
+/// The system fallback face for `cp` (§5.3 step 7), null when there is none or `cp`
+/// needs no face. Bold or italic text first tries the regular face of the chain's
+/// first family (Blink `FallbackOnStandardFontStyle`: a bold face may lack a
+/// character its regular face has).
+pub fn systemFallbackFor(fonts: *const Fonts, chain: []const types.FontFamily, weight: types.FontWeight, style: types.FontStyle, cp: u21, emoji: bool) ?FontEntry.Variant {
+    const fallback = fonts.system_fallback orelse return null;
+    if (!needsFace(cp)) return null;
+    if (!emoji and (weight.isBold() or style != .normal) and chain.len > 0) standard: {
+        if (chain[0] == .custom and fonts.compositeFor(chain[0].custom, weight, style) != null) break :standard;
+        const entry = fonts.entryFor(familyToHandle(chain[0])) orelse break :standard;
+        if (hasGlyph(entry.hb_font, cp)) return .{ .hb_font = entry.hb_font, .ft_face = entry.ft_face };
+    }
+    return fallback.find(fallback.ctx, cp, weight, style, emoji);
+}
 
 
 /// One face of a composite face: an @font-face rule's font.
@@ -602,8 +690,18 @@ fn compositeFor(fonts: *const Fonts, custom_index: u8, weight: types.FontWeight,
     return null;
 }
 
+/// Whether a font serves `cp` followed by `next`: an emoji presentation selector
+/// (VS16) asks for the font's glyph of the variation sequence (its cmap format 14).
+/// Measured: Chromium draws ☺ U+FE0F with the color emoji font although Arial has ☺,
+/// and ☺ U+FE0E with Arial.
+fn servesSequence(font: *hb.hb_font_t, cp: u21, next: u21) bool {
+    if (next != 0xFE0F) return true;
+    var glyph: hb.hb_codepoint_t = 0;
+    return hb.hb_font_get_variation_glyph(font, cp, next, &glyph) != 0;
+}
+
 /// Whether a font has a glyph for `cp` in its character map.
-fn hasGlyph(font: *hb.hb_font_t, cp: u21) bool {
+pub fn hasGlyph(font: *hb.hb_font_t, cp: u21) bool {
     var glyph: hb.hb_codepoint_t = 0;
     return hb.hb_font_get_nominal_glyph(font, cp, &glyph) != 0;
 }
@@ -612,9 +710,10 @@ fn hasGlyph(font: *hb.hb_font_t, cp: u21) bool {
 /// matching, a character at a time): the first family of the chain with a face whose
 /// `unicode-range` and character map cover it — for a composite face, its faces in
 /// order. A face whose range covers `cp` but which is not loaded is skipped and
-/// recorded as `pending`. When no family covers `cp`, the `primary` family's face.
+/// recorded as `pending`. When no family covers `cp`, the system fallback face for it
+/// (step 7: `system_fallback`), else the `primary` family's face (its .notdef glyph).
 /// Null only if `primary` has no font either.
-pub fn faceFor(fonts: *const Fonts, chain: []const types.FontFamily, primary: Handle, weight: types.FontWeight, style: types.FontStyle, cp: u21) ?Choice {
+pub fn faceFor(fonts: *const Fonts, chain: []const types.FontFamily, primary: Handle, weight: types.FontWeight, style: types.FontStyle, cp: u21, next: u21) ?Choice {
     var pending: ?Choice.Pending = null;
     for (chain) |family| {
         if (family == .custom) {
@@ -625,7 +724,7 @@ pub fn faceFor(fonts: *const Fonts, chain: []const types.FontFamily, primary: Ha
                         if (pending == null) pending = .{ .family = family.custom, .face = sub.id };
                         continue;
                     };
-                    if (!hasGlyph(hb_font, cp)) continue;
+                    if (!hasGlyph(hb_font, cp) or !servesSequence(hb_font, cp, next)) continue;
                     // CSS Fonts 4 §5.2 / §4.4: a variable face takes the weight, clamped to its
                     // descriptor's range, on its `wght` axis (Blink: the selection request's
                     // weight clamped to the face's capabilities).
@@ -637,9 +736,10 @@ pub fn faceFor(fonts: *const Fonts, chain: []const types.FontFamily, primary: Ha
         }
         const entry = fonts.entryFor(familyToHandle(family)) orelse continue;
         const v = entry.variantFor(weight, style);
-        if (!hasGlyph(v.hb_font, cp)) continue;
+        if (!hasGlyph(v.hb_font, cp) or !servesSequence(v.hb_font, cp, next)) continue;
         return .{ .hb_font = v.hb_font, .ft_face = v.ft_face, .pending = pending };
     }
+    if (fonts.systemFallbackFor(chain, weight, style, cp, emojiPresentation(cp, next))) |v| return .{ .hb_font = v.hb_font, .ft_face = v.ft_face, .pending = pending };
     const entry = fonts.entryFor(primary) orelse return null;
     const v = entry.variantFor(weight, style);
     return .{ .hb_font = v.hb_font, .ft_face = v.ft_face, .pending = pending };
@@ -822,6 +922,11 @@ pub fn setFontSize(fonts: *const Fonts, handle: Handle, size_px: f32) void {
     if (fonts.fonts[slot]) |entry| setFaceSize(entry.ft_face, entry.hb_font, size_px);
 }
 
+/// The handle of a family of a chain.
+pub fn handleOf(family: types.FontFamily) Handle {
+    return familyToHandle(family);
+}
+
 fn familyToHandle(family: types.FontFamily) Handle {
     return switch (family) {
         .sans_serif => .sans_serif,
@@ -937,7 +1042,7 @@ pub fn lineMetrics(fonts: *const Fonts, handle: Handle, font_size_px: f32, chain
     if (face.*.face_flags & hb.FT_FACE_FLAG_MULTIPLE_MASTERS != 0) {
         var fixed: [16]hb.FT_Fixed = undefined;
         var n: usize = 0;
-        if (fonts.faceFor(chain, handle, weight, style, ' ')) |choice| if (choice.ft_face == face) {
+        if (fonts.faceFor(chain, handle, weight, style, ' ', 0)) |choice| if (choice.ft_face == face) {
             setWeightVariation(choice.hb_font, choice.wght);
             var len: c_uint = 0;
             const coords = hb.hb_font_get_var_coords_normalized(choice.hb_font, &len);
@@ -961,6 +1066,33 @@ pub fn lineMetrics(fonts: *const Fonts, handle: Handle, font_size_px: f32, chain
         .descent = @round(@as(f32, @floatFromInt(-face.*.descender)) * scale),
         .line_gap = @round(@as(f32, @floatFromInt(@max(0, line_gap))) * scale),
         .x_height = @as(f32, @floatFromInt(x_height_units)) * scale,
+    };
+}
+
+/// The ascent, descent and line gap of `face` at `font_size_px`, each rounded to whole
+/// pixels as `lineMetrics` rounds them (an outline face's default instance).
+pub fn faceLineMetrics(face: FT_Face, font_size_px: f32) LineMetrics {
+    const size_26_6: i32 = @intFromFloat(std.math.clamp(font_size_px * 64.0, 0, 1 << 24));
+    if (bitmapStrike(face, size_26_6)) |strike| {
+        // A bitmap face: the strike's metrics scaled to the size (Skia scales a
+        // strike's metrics as its advances).
+        if (FT_Select_Size(face, strike.index) != 0 or strike.ppem <= 0) return .{};
+        const m = face.*.size.*.metrics;
+        const scale = @as(f32, @floatFromInt(size_26_6)) / @as(f32, @floatFromInt(strike.ppem)) / 64.0;
+        const gap: i64 = @as(i64, m.height) - @as(i64, m.ascender) + @as(i64, m.descender);
+        return .{
+            .ascent = @round(@as(f32, @floatFromInt(m.ascender)) * scale),
+            .descent = @round(@as(f32, @floatFromInt(-m.descender)) * scale),
+            .line_gap = @round(@as(f32, @floatFromInt(@max(0, gap))) * scale),
+        };
+    }
+    if (face.*.units_per_EM == 0) return .{};
+    const scale = font_size_px / @as(f32, @floatFromInt(face.*.units_per_EM));
+    const line_gap: i32 = @as(i32, face.*.height) - @as(i32, face.*.ascender) + @as(i32, face.*.descender);
+    return .{
+        .ascent = @round(@as(f32, @floatFromInt(face.*.ascender)) * scale),
+        .descent = @round(@as(f32, @floatFromInt(-face.*.descender)) * scale),
+        .line_gap = @round(@as(f32, @floatFromInt(@max(0, line_gap))) * scale),
     };
 }
 

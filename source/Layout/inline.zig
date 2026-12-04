@@ -366,7 +366,7 @@ pub fn inlineElement(box_gen: *BoxGen, node: NodeId, inner_inline: BoxStyle.Inne
                 }
                 if (text.len > 0) try ctx.noteContent(layout.allocator);
                 try ifc.ptr.text_nodes.append(layout.allocator, .{ .node = node, .glyph_start = glyph_start, .text_len = @intCast(text.len) });
-                try addTextByFace(layout, ifc.ptr, text, font, handle, hb_font);
+                try addTextByFace(layout, ifc.ptr, ctx.inline_box.top.?.index, text, font, handle, hb_font);
             }
 
             layout.advanceNode();
@@ -895,18 +895,25 @@ fn ifcAddLineBreak(box_tree: BoxTreeManaged, ifc: *Ifc) !void {
 /// font chain with a face covering it (`Fonts.faceFor`); a combining mark or a format
 /// character (ZWJ, variation selectors) stays with the face before it, as in Blink. A
 /// chain of one family that is not an @font-face family is that family's face
-/// throughout (`primary_font`).
-fn addTextByFace(layout: *Layout, ifc: *Ifc, text: []const u8, font: zss.values.groups.Tag.ComputedValues(.font), primary: Fonts.Handle, primary_font: *hb.hb_font_t) !void {
+/// (`primary_font`) wherever it has a glyph, the system fallback face (§5.3 step 7)
+/// elsewhere.
+fn addTextByFace(layout: *Layout, ifc: *Ifc, box: Ifc.Size, text: []const u8, font: zss.values.groups.Tag.ComputedValues(.font), primary: Fonts.Handle, primary_font: *hb.hb_font_t) !void {
     const fonts = layout.inputs.fonts;
     const chain = layout.computer.env.fontChain(font.font_chain);
-    const single = chain.len == 1 and switch (chain[0]) {
+    const primary_variant = fonts.entryVariant(primary, font.font_weight, font.font_style) orelse return;
+    const primary_face: ?Fonts.FT_Face = primary_variant.ft_face;
+    // The first family is the primary one and not a composite face: a character it
+    // has is its own (cluster matching takes the first family that has it).
+    const first_simple = chain.len > 0 and Fonts.handleOf(chain[0]) == primary and switch (chain[0]) {
         .custom => |idx| fonts.composites[idx][0].len + fonts.composites[idx][1].len + fonts.composites[idx][2].len + fonts.composites[idx][3].len == 0,
         else => true,
     };
-    if (single) {
-        const v = fonts.entryVariant(primary, font.font_weight, font.font_style) orelse return;
-        return addFaceText(layout, ifc, text, 0, text.len, font, .{ .hb_font = primary_font, .ft_face = v.ft_face });
-    }
+    const primary_choice: Fonts.Choice = .{ .hb_font = primary_font, .ft_face = primary_variant.ft_face };
+    const primary_ascii = first_simple and layout.coversAscii(primary_font);
+    // Text the primary face covers whole (the common case: ASCII with a face that has it).
+    var item: ItemAdvance = .{};
+    if (primary_ascii and isPrintableAscii(text))
+        return addFaceText(layout, ifc, box, primary_face, text, 0, text.len, font, primary_choice, &item);
     var begin: usize = 0;
     var current: ?Fonts.Choice = null;
     var i: usize = 0;
@@ -914,19 +921,22 @@ fn addTextByFace(layout: *Layout, ifc: *Ifc, text: []const u8, font: zss.values.
         const len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
         const end = @min(text.len, i + len);
         const cp: u21 = std.unicode.utf8Decode(text[i..end]) catch std.unicode.replacement_character;
+        const next = if (cp >= 0x80) nextCodePoint(text, end) else 0;
         const choice: Fonts.Choice = if (current != null and followsPrevious(cp))
             current.?
+        else if (first_simple and next != 0xFE0F and ((cp < 0x80 and primary_ascii) or !Fonts.needsFace(cp) or Fonts.hasGlyph(primary_font, cp)))
+            primary_choice
         else
             // `primary` has a font (the caller's `getVariant`), so there is a choice.
-            fonts.faceFor(chain, primary, font.font_weight, font.font_style, cp) orelse unreachable;
+            fonts.faceFor(chain, primary, font.font_weight, font.font_style, cp, next) orelse unreachable;
         if (current) |prev| if (!sameFace(prev, choice)) {
-            try addFaceText(layout, ifc, text, begin, i, font, prev);
+            try addFaceText(layout, ifc, box, primary_face, text, begin, i, font, prev, &item);
             begin = i;
         };
         current = choice;
         i = end;
     }
-    if (current) |prev| try addFaceText(layout, ifc, text, begin, text.len, font, prev);
+    if (current) |prev| try addFaceText(layout, ifc, box, primary_face, text, begin, text.len, font, prev, &item);
 }
 
 fn sameFace(a: Fonts.Choice, b: Fonts.Choice) bool {
@@ -946,14 +956,51 @@ fn followsPrevious(cp: u21) bool {
     };
 }
 
+/// The code point at `at` in `text` (0 at its end).
+fn nextCodePoint(text: []const u8, at: usize) u21 {
+    if (at >= text.len) return 0;
+    const len = std.unicode.utf8ByteSequenceLength(text[at]) catch return 0;
+    if (at + len > text.len) return 0;
+    return std.unicode.utf8Decode(text[at .. at + len]) catch 0;
+}
+
+/// Printable ASCII, tabs and line feeds only.
+fn isPrintableAscii(text: []const u8) bool {
+    for (text) |b| if (b >= 0x7F or (b < 0x20 and b != '\t' and b != '\n' and b != '\r')) return false;
+    return true;
+}
+
+/// Blink `InlineBoxState::AccumulateUsedFonts`: with `line-height: normal`, a font a
+/// text item is drawn with besides the box's own (a later family of the list, the
+/// system fallback face) unites its ascent and descent, with its own half-leading,
+/// with the layout bounds of the inline box the text is in. Measured: Armenian text
+/// in a 16px Arial line is 22px high in Chromium (Noto Sans Armenian 17 + 5), 18px
+/// without it.
+fn uniteUsedFont(ifc: *Ifc, box: Ifc.Size, face: Fonts.FT_Face, size: f32) void {
+    const upp: f32 = @floatFromInt(units_per_pixel);
+    const m = Fonts.faceLineMetrics(face, size);
+    const ascent: Unit = zss.math.unitsFromFloat(m.ascent * upp);
+    const descent: Unit = zss.math.unitsFromFloat(m.descent * upp);
+    const content: Unit = ascent +| descent;
+    const line_height: Unit = content +| zss.math.unitsFromFloat(m.line_gap * upp);
+    const half_leading = @divFloor(@divFloor(line_height -| content, 2), units_per_pixel) * units_per_pixel;
+    const above = ascent +| half_leading;
+    const below = line_height -| above;
+    const slice = ifc.inline_boxes.slice();
+    slice.items(.above)[box] = @max(slice.items(.above)[box], above);
+    slice.items(.below)[box] = @max(slice.items(.below)[box], below);
+}
+
 /// Shape `text[begin..stop]` with one face and record its font run (extending the
 /// last run when nothing about the font changes).
-fn addFaceText(layout: *Layout, ifc: *Ifc, text: []const u8, begin: usize, stop: usize, font: zss.values.groups.Tag.ComputedValues(.font), choice: Fonts.Choice) !void {
+fn addFaceText(layout: *Layout, ifc: *Ifc, box: Ifc.Size, primary_face: ?Fonts.FT_Face, text: []const u8, begin: usize, stop: usize, font: zss.values.groups.Tag.ComputedValues(.font), choice: Fonts.Choice, item: *ItemAdvance) !void {
     const size = font.font_size.px_val();
+    if (font.line_height == .normal and primary_face != null and choice.ft_face != primary_face.? and begin < stop)
+        uniteUsedFont(ifc, box, choice.ft_face, size);
     Fonts.setFaceSize(choice.ft_face, choice.hb_font, size);
     Fonts.setWeightVariation(choice.hb_font, choice.wght);
     const glyph_start: u32 = @intCast(ifc.glyphs.len);
-    try ifcAddText(layout.box_tree, ifc, text, begin, stop, choice.hb_font, font.white_space, .of(font));
+    try ifcAddText(layout.box_tree, ifc, text, begin, stop, choice.hb_font, font.white_space, .of(font), item);
     const glyph_end: u32 = @intCast(ifc.glyphs.len);
     if (glyph_end == glyph_start) return;
     const pending_family: zss.values.types.FontFamilyPending = if (choice.pending) |p| @enumFromInt(p.family) else .none;
@@ -994,7 +1041,7 @@ fn addFaceText(layout: *Layout, ifc: *Ifc, text: []const u8, begin: usize, stop:
 
 /// Shape `text[begin..stop]` (a text node's text, or the part of it one face draws)
 /// with `font` and append its glyphs; source offsets are into `text`.
-fn ifcAddText(box_tree: BoxTreeManaged, ifc: *Ifc, text: []const u8, begin: usize, stop: usize, font: *hb.hb_font_t, white_space: zss.values.types.WhiteSpace, spacing: TextSpacing) !void {
+fn ifcAddText(box_tree: BoxTreeManaged, ifc: *Ifc, text: []const u8, begin: usize, stop: usize, font: *hb.hb_font_t, white_space: zss.values.types.WhiteSpace, spacing: TextSpacing, item: *ItemAdvance) !void {
     const buffer = hb.hb_buffer_create() orelse unreachable;
     defer hb.hb_buffer_destroy(buffer);
     // TODO: Need to put a limit on the length of text
@@ -1026,7 +1073,6 @@ fn ifcAddText(box_tree: BoxTreeManaged, ifc: *Ifc, text: []const u8, begin: usiz
     defer seg.deinit(allocator);
     // The text item the runs belong to (Blink: one item per text node, split at
     // forced breaks); its width is rounded up as a whole (`ItemAdvance`).
-    var item: ItemAdvance = .{};
     var run_begin: usize = begin;
     var i: usize = begin;
     while (i < stop) : (i += 1) {
@@ -1035,10 +1081,10 @@ fn ifcAddText(box_tree: BoxTreeManaged, ifc: *Ifc, text: []const u8, begin: usiz
             _ = try seg.addText(allocator, text, run_begin, i);
             // pre-line: a collapsible space right before a segment break is removed.
             if (white_space == .pre_line) seg.dropTrailingCollapsedSpace();
-            try seg.flush(box_tree, ifc, buffer, font, &item, wrap);
+            try seg.flush(box_tree, ifc, buffer, font, item, wrap);
             if (white_space == .pre_line) dropTrailingCollapsibleSpace(ifc);
             try ifcAddLineBreak(box_tree, ifc);
-            item = .{};
+            item.* = .{};
             setSrc(ifc, 2, i);
             // pre-line: spaces after the break collapse away too.
             ifc.ends_in_collapsible_space = collapse;
@@ -1063,7 +1109,7 @@ fn ifcAddText(box_tree: BoxTreeManaged, ifc: *Ifc, text: []const u8, begin: usiz
             run_begin = i + 1;
         } else if (ch == '\t') {
             if (try seg.addText(allocator, text, run_begin, i)) ifc.ends_in_collapsible_space = false;
-            try seg.flush(box_tree, ifc, buffer, font, &item, wrap);
+            try seg.flush(box_tree, ifc, buffer, font, item, wrap);
             const space = try shapeRun(buffer, font, " ", true);
             const space_advance: u16 = if (space.len > 0) @intCast(std.math.clamp(unitsCeil(space[0].advance), 0, std.math.maxInt(u16))) else 0;
             try box_tree.appendSpecialGlyph(ifc, .Tab, space_advance);
@@ -1084,7 +1130,7 @@ fn ifcAddText(box_tree: BoxTreeManaged, ifc: *Ifc, text: []const u8, begin: usiz
         }
     }
     if (try seg.addText(allocator, text, run_begin, stop)) ifc.ends_in_collapsible_space = false;
-    try seg.flush(box_tree, ifc, buffer, font, &item, wrap);
+    try seg.flush(box_tree, ifc, buffer, font, item, wrap);
 }
 
 /// The collapsed text of one shaping segment and where each piece of it came from.

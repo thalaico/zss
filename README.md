@@ -39,7 +39,7 @@ area is measured against Chromium (ZenSurf's `tests/playwright/*-probe.cjs`, in
 | Transforms (2D) | Transforms 1/2 | `values/transform.zig` |
 | Backgrounds, gradients (linear), `box-shadow`, `border-radius` | Backgrounds 3, Images 3 | `values/`, `property/parse.zig` |
 | Animations: `@keyframes`, `animation-*` | Animations 1 | cascade's animations origin |
-| Fonts: `@font-face`, `unicode-range`, per-character matching, variable weights, web-font loading states | Fonts 4 | `Fonts.zig`, `font_face.zig` |
+| Fonts: `@font-face`, `unicode-range`, per-character matching, system font fallback (host hook `Fonts.system_fallback`; emoji presentation, bitmap strikes, used fonts' line metrics), variable weights, web-font loading states | Fonts 4 | `Fonts.zig`, `font_face.zig`, `Layout/inline.zig` |
 | Lists, `::marker`, counters, the predefined counter styles | Lists 3, Counter Styles 3 §6–§7 | `counters.zig`, `values/counter_styles.zig`, `Layout/markers.zig` |
 | `details` boxes (summary, `::details-content`), `content-visibility: hidden` | HTML §15.5.4, Contain 2 §4 | `details.zig`, `Environment.zig` (box order), `Layout/flow.zig` |
 | `::before` / `::after`, `display: contents` | Pseudo 4, Display 3 | `Environment.zig` |
