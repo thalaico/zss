@@ -28,6 +28,9 @@ grid_tracks: std.AutoHashMapUnmanaged(NodeId, GridTracks) = .empty,
 /// node: in the coordinates of its border box (the origin at its top-left
 /// corner). `Layout.run` makes them once the boxes have their sizes.
 transforms: std.AutoHashMapUnmanaged(NodeId, ElementTransform) = .empty,
+/// Some block has `position: sticky` (`IntrinsicFlags.sticky`): where its boxes
+/// are drawn depends on the scroll positions.
+has_sticky: bool = false,
 /// The viewport the tree was laid out for.
 viewport: math.Size = .{ .w = 0, .h = 0 },
 /// Empty block storage with capacity, handed down from the tree before
@@ -167,7 +170,10 @@ pub const BoxStyle = struct {
         /// display: inline-block, inline-grid, etc.
         block: InnerBlock,
     };
-    pub const Position = enum { static, relative, absolute, fixed };
+    /// `sticky` (CSS Position 3 §3.4) is laid out as `relative` without
+    /// offsets; the host shifts it by the scroll position (it reads the insets
+    /// from the computed values).
+    pub const Position = enum { static, relative, absolute, fixed, sticky };
 
     /// Each field represents an "outer" display type, while each value represents an "inner" display type.
     outer: union(enum) {
@@ -410,6 +416,9 @@ pub const IntrinsicFlags = struct {
         /// `translate`, `rotate` or `scale` other than `none`): it establishes a
         /// containing block for all descendants, fixed-position ones included.
         transformed: bool = false,
+        /// `position: sticky` (CSS Position 3 §3.4): shifted by the host at its
+        /// scroll positions, a positioned box otherwise.
+        sticky: bool = false,
         /// A column flex layout changed this auto-height item's height: its
         /// content is laid out again for the natural height before the next.
         flexed_block: bool = false,

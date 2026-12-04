@@ -1362,8 +1362,9 @@ fn writeBlockCosmetic(
 
     subtree.items(.creates_absolute_cb)[index] = switch (position) {
         .static => false,
-        .relative, .absolute, .fixed => true,
+        .relative, .absolute, .fixed, .sticky => true,
     };
+    subtree.items(.intrinsic)[index].sticky = position == .sticky;
     subtree.items(.fixed_position)[index] = position == .fixed;
     // CSS Transforms 1 §2: a transform establishes a containing block for all
     // descendants (abspos and fixed-position ones: `positioned.zig`, the host).
@@ -1398,7 +1399,9 @@ fn writeBlockCosmetic(
     };
     const used_insets = &subtree.items(.insets)[index];
     switch (position) {
-        .static => {},
+        // Sticky offsets depend on the scroll positions: the host's (CSS
+        // Position 3 §3.4).
+        .static, .sticky => {},
         .relative => {
             const insets_spec = bgc.insets orelse return;
             solveInsetsRelative(layout.inputs.env, insets_spec, cb_size, font_size_px, layout.computer.resolvedRootFontSizePx(.box_gen), used_insets);

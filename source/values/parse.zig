@@ -932,6 +932,7 @@ pub fn position(ctx: *Context) ?types.Position {
         .{ "relative", .relative },
         .{ "absolute", .absolute },
         .{ "fixed", .fixed },
+        .{ "sticky", .sticky },
     });
 }
 

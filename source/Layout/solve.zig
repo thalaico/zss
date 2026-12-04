@@ -227,7 +227,7 @@ pub fn boxStyle(specified: SpecifiedValues(.box_style), comptime is_root: zss.La
             position = switch (computed.position) {
                 .static => .static,
                 .relative => .relative,
-                .sticky => .static, // TODO: sticky positioning not yet implemented - treat as static
+                .sticky => .sticky,
                 .absolute, .fixed => unreachable,
             };
         },

@@ -1119,7 +1119,7 @@ pub fn solveInsets(
     sizes: *BlockUsedSizes,
 ) void {
     switch (position) {
-        .static => {
+        .static, .sticky => {
             inline for (.{
                 .inset_inline_start,
                 .inset_inline_end,

@@ -214,6 +214,7 @@ fn elementTransforms(env: *const Environment, box_tree: *BoxTree) !void {
         const view = subtree.view();
         const intrinsic = view.items(.intrinsic);
         for (intrinsic, 0..) |flags, i| {
+            if (flags.sticky) box_tree.has_sticky = true;
             if (!flags.transformed or view.items(.type)[i] != .block) continue;
             const node = view.items(.node)[i] orelse continue;
             const values = box_tree.computed_styles.get(node) orelse continue;
