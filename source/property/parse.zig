@@ -1206,34 +1206,45 @@ pub fn @"border-style"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(
 }
 
 
+/// CSS Backgrounds 3 §5.1: `<length-percentage [0,∞]>{1,4} [ / <length-percentage [0,∞]>{1,4} ]?`
+/// — the horizontal radii, then the vertical ones (the horizontal ones when there is no
+/// `/`), each list completed as `margin` is (top-left, top-right, bottom-right,
+/// bottom-left).
 pub fn @"border-radius"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"border-radius") {
     ctx.initDecl(declaration_index);
-    var radii: [4]types.BorderRadius = undefined;
-    var num: u3 = 0;
-    for (0..4) |i| {
-        radii[i] = values.parse.borderRadius(ctx) orelse break;
-        num += 1;
-    }
+    const ns = struct {
+        fn list(c: *Context) ?[4]types.LengthPercentage {
+            var r: [4]types.LengthPercentage = undefined;
+            var num: usize = 0;
+            while (num < 4) : (num += 1) r[num] = values.parse.borderRadius(c) orelse break;
+            switch (num) {
+                0 => return null,
+                1 => return .{ r[0], r[0], r[0], r[0] },
+                2 => return .{ r[0], r[1], r[0], r[1] },
+                3 => return .{ r[0], r[1], r[2], r[1] },
+                else => return r,
+            }
+        }
+    };
+    const xs = ns.list(ctx) orelse return null;
+    const ys = if (values.parse.slash(ctx)) ns.list(ctx) orelse return null else xs;
     if (!ctx.empty()) return null;
-    switch (num) {
-        0 => return null,
-        1 => return .{ .border_radii = .{ .top_left = .{ .declared = radii[0] }, .top_right = .{ .declared = radii[0] }, .bottom_right = .{ .declared = radii[0] }, .bottom_left = .{ .declared = radii[0] } } },
-        2 => return .{ .border_radii = .{ .top_left = .{ .declared = radii[0] }, .top_right = .{ .declared = radii[1] }, .bottom_right = .{ .declared = radii[0] }, .bottom_left = .{ .declared = radii[1] } } },
-        3 => return .{ .border_radii = .{ .top_left = .{ .declared = radii[0] }, .top_right = .{ .declared = radii[1] }, .bottom_right = .{ .declared = radii[2] }, .bottom_left = .{ .declared = radii[1] } } },
-        4 => return .{ .border_radii = .{ .top_left = .{ .declared = radii[0] }, .top_right = .{ .declared = radii[1] }, .bottom_right = .{ .declared = radii[2] }, .bottom_left = .{ .declared = radii[3] } } },
-        else => unreachable,
-    }
+    return .{ .border_radii = .{
+        .top_left = .{ .declared = .{ .x = xs[0], .y = ys[0] } },
+        .top_right = .{ .declared = .{ .x = xs[1], .y = ys[1] } },
+        .bottom_right = .{ .declared = .{ .x = xs[2], .y = ys[2] } },
+        .bottom_left = .{ .declared = .{ .x = xs[3], .y = ys[3] } },
+    } };
 }
-/// A corner's radius longhand (CSS Backgrounds 3 §5.1: <length-percentage>{1,2}). One
-/// radius per corner is supported: a second, different radius (an elliptical corner) is
-/// rejected.
+/// A corner's radius longhand (CSS Backgrounds 3 §5.1: `<length-percentage [0,∞]>{1,2}`):
+/// the horizontal radius, then the vertical one (the horizontal one if absent).
 fn cornerRadius(ctx: *Context, declaration_index: Ast.Index) ?types.BorderRadius {
     ctx.initDecl(declaration_index);
-    const h = values.parse.borderRadius(ctx) orelse return null;
-    if (ctx.empty()) return h;
-    const v = values.parse.borderRadius(ctx) orelse return null;
-    if (!ctx.empty() or !std.meta.eql(h, v)) return null;
-    return h;
+    const x = values.parse.borderRadius(ctx) orelse return null;
+    if (ctx.empty()) return .{ .x = x, .y = x };
+    const y = values.parse.borderRadius(ctx) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .x = x, .y = y };
 }
 pub fn @"border-top-left-radius"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"border-top-left-radius") {
     return .{ .border_radii = .{ .top_left = .{ .declared = cornerRadius(ctx, declaration_index) orelse return null } } };

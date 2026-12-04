@@ -2065,22 +2065,28 @@ pub fn borderWidth(ctx: *Context) ?types.BorderWidth {
         });
 }
 
-pub fn borderRadius(ctx: *Context) ?types.BorderRadius {
-    const item = ctx.next() orelse return null;
-    if (item.tag == .token_dimension) {
-        if (genericLength(ctx, types.BorderRadius, item.index)) |result| {
-            if (result.number() < 0) return null;
-            return result;
-        }
+/// One radius of a corner (CSS Backgrounds 3 §5.1): `<length-percentage [0,∞]>`. A
+/// negative length or percentage is invalid; a math function is clamped where it is
+/// used. A math function that does not fold to a sum of a length and a percentage
+/// (`min()` / `max()` / `clamp()` with a percentage in it) is rejected: the box tree
+/// keeps a radius as a length plus a percentage of the border box.
+pub fn borderRadius(ctx: *Context) ?types.LengthPercentage {
+    const start = ctx.next() orelse return null;
+    ctx.resetPoint(start.index);
+    const value = lengthPercentage(ctx, types.LengthPercentage) orelse return null;
+    const ok = switch (value) {
+        .px, .em, .rem => |v| v >= 0,
+        .percentage => |p| p.number >= 0,
+        .calc => |c| blk: {
+            const env = ctx.env orelse break :blk false;
+            break :blk env.calc.linearOf(c.id) != null or !env.calc.hasPercentage(c.id);
+        },
+    };
+    if (!ok) {
+        ctx.resetPoint(start.index);
+        return null;
     }
-    // CSS spec: unitless 0 is valid for lengths.
-    if (item.tag == .token_integer) {
-        if (item.index.extra(ctx.ast).integer) |i| {
-            if (i == 0) return .{ .px = 0 };
-        }
-    }
-    ctx.resetPoint(item.index);
-    return null;
+    return value;
 }
 
 // Spec: CSS Backgrounds and Borders Level 3

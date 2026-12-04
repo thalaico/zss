@@ -614,10 +614,10 @@ pub const BorderRadii = struct {
     bottom_left: types.BorderRadius,
 
     pub const initial_values = BorderRadii{
-        .top_left = .{ .px = 0 },
-        .top_right = .{ .px = 0 },
-        .bottom_right = .{ .px = 0 },
-        .bottom_left = .{ .px = 0 },
+        .top_left = .zero,
+        .top_right = .zero,
+        .bottom_right = .zero,
+        .bottom_left = .zero,
     };
 };
 

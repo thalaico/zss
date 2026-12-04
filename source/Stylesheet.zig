@@ -1310,6 +1310,26 @@ fn handleNamespace(
     }
 }
 
+test "border-radius values (CSS Backgrounds 3 §5.1)" {
+    const allocator = std.testing.allocator;
+    var env = Environment.init(allocator, &.empty_document, .all_insensitive, .no_quirks);
+    defer env.deinit();
+    for ([_][2][]const u8{
+        .{ "border-radius", "50%" },                     .{ "border-radius", "10px 20% 3px" },
+        .{ "border-radius", "10px / 20px" },             .{ "border-radius", "1px 2px 3px 4px / 5% 6px" },
+        .{ "border-radius", "0" },                       .{ "border-radius", "calc(50% - 10px)" },
+        .{ "border-radius", "min(10px, 2em)" },          .{ "border-top-left-radius", "10px 20%" },
+        .{ "border-bottom-right-radius", "1em" },
+    }) |ok| try std.testing.expect(try supportsPropertyValue(allocator, &env, ok[0], ok[1]));
+    for ([_][2][]const u8{
+        .{ "border-radius", "-1px" },             .{ "border-radius", "1px 2px 3px 4px 5px" },
+        .{ "border-radius", "1px /" },            .{ "border-radius", "/ 1px" },
+        .{ "border-radius", "1px / 2px / 3px" },  .{ "border-top-left-radius", "1px 2px 3px" },
+        .{ "border-top-left-radius", "1px / 2px" }, .{ "border-radius", "-5%" },
+        .{ "border-radius", "min(50%, 20px)" },
+    }) |bad| try std.testing.expect(!try supportsPropertyValue(allocator, &env, bad[0], bad[1]));
+}
+
 test "create a stylesheet" {
     const allocator = std.testing.allocator;
 

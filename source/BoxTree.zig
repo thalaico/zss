@@ -137,11 +137,66 @@ pub const BorderColors = struct {
     top: math.Color = .transparent,
     bottom: math.Color = .transparent,
 };
+/// One radius of a corner (CSS Backgrounds 3 §5.1): `units` plus `percentage` (the number
+/// as written) of the border box's width or height. Negative sums count as zero.
+pub const Radius = struct {
+    units: math.Unit = 0,
+    percentage: f32 = 0,
+
+    pub fn isZero(r: Radius) bool {
+        return r.units <= 0 and r.percentage <= 0;
+    }
+
+    /// The radius in px for a border box side of `size_px` (Blink: float arithmetic).
+    pub fn px(r: Radius, size_px: f64) f64 {
+        const v = @as(f64, @floatFromInt(r.units)) / math.units_per_pixel + size_px * r.percentage / 100.0;
+        return @max(0, v);
+    }
+};
+
+/// A corner's horizontal and vertical radii.
+pub const CornerRadius = struct {
+    x: Radius = .{},
+    y: Radius = .{},
+};
+
 pub const BorderRadii = struct {
-    top_left: math.Unit = 0,
-    top_right: math.Unit = 0,
-    bottom_right: math.Unit = 0,
-    bottom_left: math.Unit = 0,
+    top_left: CornerRadius = .{},
+    top_right: CornerRadius = .{},
+    bottom_right: CornerRadius = .{},
+    bottom_left: CornerRadius = .{},
+
+    /// Whether every corner is square whatever the box's size.
+    pub fn isZero(r: BorderRadii) bool {
+        inline for (.{ r.top_left, r.top_right, r.bottom_right, r.bottom_left }) |k| {
+            if (!k.x.isZero() and !k.y.isZero()) return false;
+        }
+        return true;
+    }
+
+    /// The used radii in px of a border box `w` × `h` px (top-left, top-right,
+    /// bottom-right, bottom-left; horizontal, vertical): percentages resolved (§5.1), a
+    /// corner with a zero radius square (§5.1), then all scaled by one factor where the
+    /// radii on a side add up to more than its length (§5.5).
+    pub fn used(r: BorderRadii, w: f64, h: f64) [4][2]f64 {
+        var k: [4][2]f64 = undefined;
+        inline for (.{ r.top_left, r.top_right, r.bottom_right, r.bottom_left }, 0..) |corner, i| {
+            const x = corner.x.px(w);
+            const y = corner.y.px(h);
+            k[i] = if (x > 0 and y > 0) .{ x, y } else .{ 0, 0 };
+        }
+        // §5.5: f = min(L / S) over the sides, S the sum of the two radii along side L.
+        var f: f64 = 1;
+        const sums = [4][2]f64{ .{ w, k[0][0] + k[1][0] }, .{ w, k[3][0] + k[2][0] }, .{ h, k[0][1] + k[3][1] }, .{ h, k[1][1] + k[2][1] } };
+        for (sums) |side| {
+            if (side[1] > 0) f = @min(f, @max(0, side[0]) / side[1]);
+        }
+        if (f < 1) for (&k) |*corner| {
+            corner[0] *= f;
+            corner[1] *= f;
+        };
+        return k;
+    }
 };
 
 pub const Margins = struct {
@@ -1124,3 +1179,31 @@ pub const Debug = struct {
         try writer.print("content_rect({}, {}, {}, {})\n", .{ bo.content_pos.x, bo.content_pos.y, bo.content_size.w, bo.content_size.h });
     }
 };
+
+test "used border radii (CSS Backgrounds 3 §5.1, §5.5)" {
+    const expect = std.testing.expectApproxEqAbs;
+    const u = math.units_per_pixel;
+    // 50% of a 200 × 100 box: an ellipse, no scaling.
+    const half: Radius = .{ .percentage = 50 };
+    const ellipse: BorderRadii = .{ .top_left = .{ .x = half, .y = half }, .top_right = .{ .x = half, .y = half }, .bottom_right = .{ .x = half, .y = half }, .bottom_left = .{ .x = half, .y = half } };
+    const e = ellipse.used(200, 100);
+    try expect(100, e[0][0], 1e-9);
+    try expect(50, e[0][1], 1e-9);
+    // 100px / 60px on a 160 × 80 box: the top side has 200px of radii for 160 (0.8), the
+    // left side 120px for 80 (2/3): every radius × 2/3.
+    const big: CornerRadius = .{ .x = .{ .units = 100 * u }, .y = .{ .units = 60 * u } };
+    const scaled = (BorderRadii{ .top_left = big, .top_right = big, .bottom_right = big, .bottom_left = big }).used(160, 80);
+    try expect(100.0 * 2.0 / 3.0, scaled[2][0], 1e-9);
+    try expect(40, scaled[2][1], 1e-9);
+    // A corner with one zero radius is square; it takes no part in the scaling.
+    const flat: BorderRadii = .{ .top_left = .{ .x = .{ .units = 30 * u } }, .bottom_right = .{ .x = .{ .units = 10 * u }, .y = .{ .units = 10 * u } } };
+    const f = flat.used(50, 50);
+    try expect(0, f[0][0], 1e-9);
+    try expect(10, f[2][1], 1e-9);
+    try std.testing.expect(flat.isZero() == false);
+    try std.testing.expect((BorderRadii{ .top_left = .{ .x = .{ .units = 30 * u } } }).isZero());
+    // calc(50% - 10px): the length part is negative, the sum is clamped at use.
+    const lin: Radius = .{ .units = -10 * u, .percentage = 50 };
+    try expect(40, lin.px(100), 1e-9);
+    try expect(0, lin.px(10), 1e-9);
+}

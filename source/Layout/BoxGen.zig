@@ -1364,7 +1364,7 @@ fn writeBlockCosmetic(
         subtree.items(.border_colors)[index] = solve.borderColors(bc, used_color);
     }
     if (bgc.border_radii) |br| {
-        subtree.items(.border_radii)[index] = solve.borderRadii(br);
+        subtree.items(.border_radii)[index] = solve.borderRadii(layout.inputs.env, br);
     }
     if (bgc.opacity) |op| {
         subtree.items(.opacity)[index] = solve.opacity(op);

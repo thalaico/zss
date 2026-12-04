@@ -335,18 +335,35 @@ pub fn borderColors(border_colors: SpecifiedValues(.border_colors), current_colo
     };
 }
 
-pub fn borderRadii(border_radii: SpecifiedValues(.border_radii)) BoxTree.BorderRadii {
+/// The radii of the box tree (CSS Backgrounds 3 §5.1): each a length and a percentage of
+/// the border box's width (horizontal) / height (vertical), resolved and limited when the
+/// box is painted or hit (§5.5), since its height may come later.
+pub fn borderRadii(env: *const zss.Environment, border_radii: SpecifiedValues(.border_radii)) BoxTree.BorderRadii {
     return .{
-        .top_left = resolveRadiusValue(border_radii.top_left),
-        .top_right = resolveRadiusValue(border_radii.top_right),
-        .bottom_right = resolveRadiusValue(border_radii.bottom_right),
-        .bottom_left = resolveRadiusValue(border_radii.bottom_left),
+        .top_left = cornerRadius(env, border_radii.top_left),
+        .top_right = cornerRadius(env, border_radii.top_right),
+        .bottom_right = cornerRadius(env, border_radii.bottom_right),
+        .bottom_left = cornerRadius(env, border_radii.bottom_left),
     };
 }
 
-fn resolveRadiusValue(radius: types.BorderRadius) Unit {
+fn cornerRadius(env: *const zss.Environment, corner: types.BorderRadius) BoxTree.CornerRadius {
+    return .{ .x = radiusValue(env, corner.x), .y = radiusValue(env, corner.y) };
+}
+
+fn radiusValue(env: *const zss.Environment, radius: types.LengthPercentage) BoxTree.Radius {
     return switch (radius) {
-        .px => |px| positiveLength(.px, px),
+        .px => |px| .{ .units = positiveLength(.px, px) },
+        .percentage => |p| .{ .percentage = @max(0, p.number) },
+        .calc => |c| blk: {
+            if (env.calc.linearOf(c.id)) |l| break :blk .{
+                // Blink `LayoutUnit(float)` of the length part; clamped at use.
+                .units = zss.math.unitsFromFloat(zss.values.calc.clampPx(l.lengthPx(c.font_size, c.root_font_size)) * units_per_pixel),
+                .percentage = l.percentage,
+            };
+            const px = env.calc.eval(c.id, c.font_size, c.root_font_size, null) orelse break :blk .{};
+            break :blk .{ .units = positiveLength(.px, px) };
+        },
         // Computed values: StyleComputer.computedBorderRadii.
         .em, .rem => unreachable,
     };

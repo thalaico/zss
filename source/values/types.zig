@@ -874,25 +874,18 @@ pub const BorderWidth = union(enum) {
     }
 };
 
-pub const BorderRadius = union(enum) {
-    px: f32,
-    /// Font-relative lengths (CSS Values 4 §6.1), resolved to px for the computed value.
-    em: f32,
-    rem: f32,
+/// A corner's radii (CSS Backgrounds 3 §5.1, `<length-percentage [0,∞]>{1,2}`): the
+/// horizontal one, then the vertical one (the horizontal one again when one is given).
+/// Percentages are of the border box's width / height; a math function is clamped to
+/// zero where it is used (CSS Values 4 §10.12).
+pub const BorderRadius = struct {
+    x: LengthPercentage,
+    y: LengthPercentage,
+
+    pub const zero: BorderRadius = .{ .x = .{ .px = 0 }, .y = .{ .px = 0 } };
 
     pub fn resolveEm(self: BorderRadius, font_size_px: f32, root_font_size_px: f32) BorderRadius {
-        return switch (self) {
-            .px => self,
-            .em => |v| .{ .px = v * font_size_px },
-            .rem => |v| .{ .px = v * root_font_size_px },
-        };
-    }
-
-    /// The length as written, for the sign check of the parser.
-    pub fn number(self: BorderRadius) f32 {
-        return switch (self) {
-            inline else => |v| v,
-        };
+        return .{ .x = self.x.resolveEm(font_size_px, root_font_size_px), .y = self.y.resolveEm(font_size_px, root_font_size_px) };
     }
 };
 pub const BorderStyle = enum {

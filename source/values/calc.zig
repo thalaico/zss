@@ -177,6 +177,14 @@ pub const Table = struct {
         }
     }
 
+    /// The value as a sum of a length and a percentage, if it is one.
+    pub fn linearOf(table: *const Table, id: Id) ?Linear {
+        return switch (table.nodes.items[@intFromEnum(id)]) {
+            .linear => |l| l,
+            else => null,
+        };
+    }
+
     /// Whether the value depends on the percentage base.
     pub fn hasPercentage(table: *const Table, id: Id) bool {
         switch (table.nodes.items[@intFromEnum(id)]) {
