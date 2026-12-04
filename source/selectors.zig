@@ -145,6 +145,7 @@ pub const Combinator = enum(u8) {
     end_before,
     /// Used only in the last trailing of a complex selector to indicate ::after.
     end_after,
+    end_marker,
     /// Used only in the last trailing of a complex selector to indicate ::slotted().
     end_slotted,
 };
@@ -153,7 +154,7 @@ pub const Combinator = enum(u8) {
 /// pseudo-element entry is followed by an `:is` entry holding the argument
 /// list, which the matcher skips (the cascade checks it on the elements
 /// assigned to the slot the rest of the selector matched).
-pub const PseudoElement = enum { before, after, slotted, unrecognized };
+pub const PseudoElement = enum { before, after, marker, slotted, unrecognized };
 
 pub const PseudoClass = enum {
     root,
@@ -990,6 +991,7 @@ pub fn extractPseudoElement(data: []const Data, complex_selector_index: Data.Lis
     return switch (trailing.combinator) {
         .end_before => .before,
         .end_after => .after,
+        .end_marker => .marker,
         .end_slotted => .slotted,
         .end_none => null,
         // Older data or non-last trailing: no pseudo-element.
@@ -1384,7 +1386,7 @@ pub fn Matcher(comptime Tree: type) type {
                 // columns; no browser implements it, and neither does this.
                 .column => return false,
                 // end_* values only appear in the last trailing and are never reached here.
-                .end_none, .end_before, .end_after, .end_slotted => unreachable,
+                .end_none, .end_before, .end_after, .end_marker, .end_slotted => unreachable,
             }
         }
 
@@ -1504,7 +1506,7 @@ pub fn Matcher(comptime Tree: type) type {
                         const pseudo_element = data[index].pseudo_element_selector;
                         switch (pseudo_element) {
                             // Skip recognized pseudo-elements — the cascade handles them.
-                            .before, .after => {},
+                            .before, .after, .marker => {},
                             // ::slotted(): skip its argument list too (an `:is` entry).
                             .slotted => {
                                 index += 2; // the `.is` tag, then its list entry

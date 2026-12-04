@@ -36,6 +36,7 @@ const BoxGen = Layout.BoxGen;
 const flow = @import("./flow.zig");
 const solve = @import("./solve.zig");
 const grid = @import("./grid.zig");
+const markers = @import("./markers.zig");
 const flex = @import("./flex.zig");
 const table = @import("./table.zig");
 const bfc = @import("./bfc.zig");
@@ -264,7 +265,7 @@ fn relayoutContentAuto(layout: *Layout, subtree: Subtree.View, subtree_id: Subtr
 
     // A formatting context with floats is laid out top-down (bfc.zig).
     if (subtree.items(.bfc_floats)[index]) {
-        const height = bfc.layoutBfc(layout, subtree, subtree_id, index, skip, content_w);
+        const height = @max(bfc.layoutBfc(layout, subtree, subtree_id, index, skip, content_w), markers.place(layout, subtree, index, skip, subtree.items(.box_offsets)[index].content_pos.x));
         contentLaidOut(subtree, index, height);
         if (subtree.items(.intrinsic)[index].height_auto) setContentHeight(subtree, index, height);
         return;
@@ -282,16 +283,19 @@ fn relayoutContentAuto(layout: *Layout, subtree: Subtree.View, subtree_id: Subtr
     const parent_edge = positioningEdge(subtree, index);
     const bfc_root = subtree.items(.is_bfc)[index] or subtree.items(.out_of_flow)[index];
     const result = flow.offsetChildBlocks(subtree, index, skip, content_w, parent_edge, box_tree);
-    contentLaidOut(subtree, index, result.auto_height);
+    // An outside list marker (CSS Lists 3 §3.5), against the new first line.
+    const marker_floor = markers.place(layout, subtree, index, skip, subtree.items(.box_offsets)[index].content_pos.x);
+    const auto_height = @max(result.auto_height, marker_floor);
+    contentLaidOut(subtree, index, auto_height);
     if (!subtree.items(.intrinsic)[index].height_auto) return;
     // The last child's bottom margin collapses with this block's (§8.3.1).
     const end_edges = bo.border_size.h -| bo.content_pos.y -| bo.content_size.h;
-    if (flow.collapsesBottomMargin(bfc_root, subtree.items(.intrinsic)[index].ratio.value == 0, end_edges, result, subtree.items(.min_block_size)[index], subtree.items(.max_block_size)[index])) {
+    if (marker_floor == 0 and flow.collapsesBottomMargin(bfc_root, subtree.items(.intrinsic)[index].ratio.value == 0, end_edges, result, subtree.items(.min_block_size)[index], subtree.items(.max_block_size)[index])) {
         setContentHeight(subtree, index, result.content_end);
         subtree.items(.margins)[index].bottom = result.trailing.with(subtree.items(.block_margins)[index][1]).sum();
         return;
     }
-    setAutoHeight(subtree, index, result.auto_height);
+    setAutoHeight(subtree, index, auto_height);
 }
 
 /// The content of block `index` was laid out and is `content_height` high: the

@@ -381,12 +381,55 @@ pub const OverflowWrap = enum {
     break_word,
 };
 
-pub const ListStyleType = enum {
-    disc,
-    circle,
-    square,
-    decimal,
+/// CSS Lists 3 §3.4 `list-style-type: <counter-style> | <string> | none`.
+pub const ListStyleType = union(enum) {
     none,
+    /// A <counter-style> by name (`CounterStyleName`).
+    counter_style: CounterStyleName,
+    /// The marker string itself.
+    string: @import("../zss.zig").Environment.TextId,
+
+    pub const disc: ListStyleType = .{ .counter_style = counter_styles.lookup("disc").? };
+    pub const decimal: ListStyleType = .{ .counter_style = counter_styles.decimal_index };
+};
+
+pub const counter_styles = @import("counter_styles.zig");
+
+/// A <counter-style-name> (Counter Styles 3 §1): below `counter_styles.table.len` a
+/// predefined style; above, `table.len` + the id of a name in `Environment.idents`
+/// that names no predefined style (it behaves as `decimal`, Lists 3 §3.4, and keeps
+/// its text for serialization).
+pub const CounterStyleName = u32;
+
+/// CSS Lists 3 §3.5.
+pub const ListStylePosition = enum { outside, inside };
+/// How a list marker shows its contents (CSS Lists 3 §2.1): its text, or — for
+/// `disc`, `circle`, `square` and the disclosure styles — a shape, as Blink draws
+/// them (`ListMarker::RendersAsSymbolMarker`; the spec leaves their rendering to
+/// the UA, Counter Styles 3 §6.3).
+pub const MarkerShape = enum(u3) { text, disc, circle, square, disclosure_open, disclosure_closed };
+
+/// A <counter-name> (CSS Lists 3 §4): the id of the name in `Environment.idents`
+/// (`list_item_counter` is `list-item`).
+pub const CounterName = u32;
+pub const list_item_counter: CounterName = 0;
+
+/// One counter of `counter-reset`, `counter-set` or `counter-increment` (CSS Lists 3
+/// §4.1–§4.2). `value` null: none given (0 for reset and set, 1 for increment; a
+/// reversed counter's start is computed at layout, §4.4.2).
+pub const CounterEntry = struct {
+    name: CounterName,
+    value: ?i32,
+    reversed: bool = false,
+};
+
+pub const CounterList = struct { entries: []const CounterEntry };
+
+/// The value of a counter property: `none` or a list (interned by
+/// `Environment.internCounterList`).
+pub const Counters = union(enum) {
+    none,
+    list: *const CounterList,
 };
 
 // --- CSS Grid (CSS Grid Layout 2) ---

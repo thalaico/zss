@@ -396,6 +396,29 @@ pub const Database = struct {
             };
         }
 
+        /// Give `storage` (which has none for `group`) a copy of `src`'s cascaded
+        /// values of `group`; returns the copy, or null when `src` has none.
+        pub fn copyGroup(storage: *Storage, db: *Database, allocator: Allocator, src: *const Storage, comptime group: groups.Tag) !?*group.CascadedValues() {
+            const from = src.getPtr(group) orelse return null;
+            const CascadedValues = group.CascadedValues();
+            const map_value = storage.group_map.putUninitialized(group);
+            switch (comptime canFitWithinUsize(CascadedValues)) {
+                true => {
+                    const values: *CascadedValues = @ptrCast(map_value);
+                    values.* = from.*;
+                    return values;
+                },
+                false => {
+                    var arena = db.arena.promote(allocator);
+                    defer db.arena = arena.state;
+                    const values = try arena.allocator().create(CascadedValues);
+                    values.* = from.*;
+                    map_value.* = @intFromPtr(values);
+                    return values;
+                },
+            }
+        }
+
         pub fn canFitWithinUsize(comptime T: type) bool {
             return (@alignOf(T) <= @alignOf(usize) and @sizeOf(T) <= @sizeOf(usize));
         }
@@ -517,7 +540,7 @@ fn extractRightmostKey(data: []const selectors.Data, complex_selector_index: sel
     return .universal;
 }
 
-const PseudoTag = enum(u3) { none, before, after, slotted, unrecognized };
+const PseudoTag = enum(u3) { none, before, after, marker, slotted, unrecognized };
 const SelectorEntry = struct {
     selector: selectors.Data.ListIndex,
     block: Block,
@@ -533,7 +556,7 @@ const SelectorEntry = struct {
     /// Whether the entry's `@container` condition holds for `node`.
     fn conditionHolds(entry: *const SelectorEntry, env: *const Environment, source: *const Source, node: Environment.NodeId, allocator: Allocator) bool {
         if (entry.condition == 0) return true;
-        return zss.containers.holds(env, source.container_conditions.items, entry.condition, node, entry.pseudo == .before or entry.pseudo == .after, allocator);
+        return zss.containers.holds(env, source.container_conditions.items, entry.condition, node, entry.pseudo == .before or entry.pseudo == .after or entry.pseudo == .marker, allocator);
     }
 };
 
@@ -1608,6 +1631,7 @@ const RuleIndex = struct {
                     .pseudo = if (pe) |p| switch (p) {
                         .before => .before,
                         .after => .after,
+                        .marker => .marker,
                         .slotted => .slotted,
                         .unrecognized => .unrecognized,
                     } else .none,
@@ -2024,6 +2048,7 @@ pub fn restyle(indexes: *const RestyleIndexes, env: *Environment, nodes: []const
                             .none => try ctx.appendDeclBlock(node, entry.block, entry.importance),
                             .before => try ctx.appendPseudoDeclBlock(node, .before, entry.block, entry.importance),
                             .after => try ctx.appendPseudoDeclBlock(node, .after, entry.block, entry.importance),
+                            .marker => try ctx.appendPseudoDeclBlock(node, .marker, entry.block, entry.importance),
                             .unrecognized, .slotted => {},
                         }
                     }
@@ -2086,7 +2111,7 @@ pub fn restyle(indexes: *const RestyleIndexes, env: *Environment, nodes: []const
         // (the declarations applied, in order: `applied_hash`), or one came or
         // went. Unchanged ones say nothing about the element's own change.
         var pseudo_changed = false;
-        inline for (.{ .before, .after }) |pseudo| {
+        inline for (.{ .before, .after, .marker }) |pseudo| {
             const key: Database.PseudoKey = .{ .node = node, .pseudo = pseudo };
             const old_pseudo_hash: ?u64 = if (env.cascade_db.getPseudoStorage(node, pseudo)) |ps| ps.applied_hash else null;
             if (ctx.pseudo_to_decl_block_list.getPtr(key)) |blocks| {
@@ -2301,6 +2326,7 @@ fn applySourceImpl(ctx: *RunContext, source: *const Source, env: *const Environm
         element_blocks: []const RunContext.BlockImportance,
         pseudo_before_blocks: []const RunContext.BlockImportance,
         pseudo_after_blocks: []const RunContext.BlockImportance,
+        pseudo_marker_blocks: []const RunContext.BlockImportance,
     };
     // Blocks are applied first-wins in cascade-priority order (the selector
     // lists arrive sorted winner-first), so an L2 hit must re-merge the shared
@@ -2330,6 +2356,7 @@ fn applySourceImpl(ctx: *RunContext, source: *const Source, env: *const Environm
     var element_collect = std.ArrayListUnmanaged(RunContext.BlockImportance){};
     var pseudo_before_collect = std.ArrayListUnmanaged(RunContext.BlockImportance){};
     var pseudo_after_collect = std.ArrayListUnmanaged(RunContext.BlockImportance){};
+    var pseudo_marker_collect = std.ArrayListUnmanaged(RunContext.BlockImportance){};
     var fast_entries_collect = std.ArrayListUnmanaged(SelectorEntry){};
     var dependent_collect = std.ArrayListUnmanaged(SelectorEntry){};
     var hit_merged = std.ArrayListUnmanaged(SelectorEntry){};
@@ -2408,6 +2435,9 @@ fn applySourceImpl(ctx: *RunContext, source: *const Source, env: *const Environm
                 for (cached.pseudo_after_blocks) |bi| {
                     try ctx.appendPseudoDeclBlock(node, .after, bi.block, bi.importance);
                 }
+                for (cached.pseudo_marker_blocks) |bi| {
+                    try ctx.appendPseudoDeclBlock(node, .marker, bi.block, bi.importance);
+                }
                 full_hit_count += 1;
                 continue;
             }
@@ -2451,6 +2481,7 @@ fn applySourceImpl(ctx: *RunContext, source: *const Source, env: *const Environm
                 element_collect.clearRetainingCapacity();
                 pseudo_before_collect.clearRetainingCapacity();
                 pseudo_after_collect.clearRetainingCapacity();
+        pseudo_marker_collect.clearRetainingCapacity();
                 for (hit_merged.items) |entry| {
                     const bi = RunContext.BlockImportance{ .block = entry.block, .importance = entry.importance };
                     switch (entry.pseudo) {
@@ -2466,6 +2497,10 @@ fn applySourceImpl(ctx: *RunContext, source: *const Source, env: *const Environm
                             try ctx.appendPseudoDeclBlock(node, .after, entry.block, entry.importance);
                             try pseudo_after_collect.append(allocator, bi);
                         },
+                        .marker => {
+                            try ctx.appendPseudoDeclBlock(node, .marker, entry.block, entry.importance);
+                            try pseudo_marker_collect.append(allocator, bi);
+                        },
                         .unrecognized, .slotted => {},
                     }
                 }
@@ -2473,10 +2508,12 @@ fn applySourceImpl(ctx: *RunContext, source: *const Source, env: *const Environm
                 const duped_elem = try allocator.dupe(RunContext.BlockImportance, element_collect.items);
                 const duped_before = try allocator.dupe(RunContext.BlockImportance, pseudo_before_collect.items);
                 const duped_after = try allocator.dupe(RunContext.BlockImportance, pseudo_after_collect.items);
+                const duped_marker = try allocator.dupe(RunContext.BlockImportance, pseudo_marker_collect.items);
                 try full_cache.put(allocator, full_key, .{
                     .element_blocks = duped_elem,
                     .pseudo_before_blocks = duped_before,
                     .pseudo_after_blocks = duped_after,
+                    .pseudo_marker_blocks = duped_marker,
                 });
                 cross_hit_count += 1;
                 continue;
@@ -2489,6 +2526,7 @@ fn applySourceImpl(ctx: *RunContext, source: *const Source, env: *const Environm
         element_collect.clearRetainingCapacity();
         pseudo_before_collect.clearRetainingCapacity();
         pseudo_after_collect.clearRetainingCapacity();
+        pseudo_marker_collect.clearRetainingCapacity();
         fast_entries_collect.clearRetainingCapacity();
         dependent_collect.clearRetainingCapacity();
 
@@ -2536,6 +2574,10 @@ fn applySourceImpl(ctx: *RunContext, source: *const Source, env: *const Environm
                         try ctx.appendPseudoDeclBlock(node, .after, entry.block, entry.importance);
                         try pseudo_after_collect.append(allocator, bi);
                     },
+                    .marker => {
+                        try ctx.appendPseudoDeclBlock(node, .marker, entry.block, entry.importance);
+                        try pseudo_marker_collect.append(allocator, bi);
+                    },
                     .unrecognized, .slotted => {},
                 }
             }
@@ -2546,10 +2588,12 @@ fn applySourceImpl(ctx: *RunContext, source: *const Source, env: *const Environm
             const duped_elem = try allocator.dupe(RunContext.BlockImportance, element_collect.items);
             const duped_before = try allocator.dupe(RunContext.BlockImportance, pseudo_before_collect.items);
             const duped_after = try allocator.dupe(RunContext.BlockImportance, pseudo_after_collect.items);
+                const duped_marker = try allocator.dupe(RunContext.BlockImportance, pseudo_marker_collect.items);
             try full_cache.put(allocator, full_key, .{
                 .element_blocks = duped_elem,
                 .pseudo_before_blocks = duped_before,
                 .pseudo_after_blocks = duped_after,
+                    .pseudo_marker_blocks = duped_marker,
             });
             // Populate L2 (cross cache) if first encounter of this (tag, classes)
             if (!cross_cache.contains(cross_key)) {

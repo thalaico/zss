@@ -74,7 +74,8 @@ fn visit(
     const taken = &layout.reuse_state.range_roots;
     if (layout.reuse_state.active and taken.count() != 0 and taken.contains(.{ .subtree = subtree_id, .index = index })) return;
     const block_type = view.items(.type)[index];
-    const out_of_flow = view.items(.out_of_flow)[index];
+    // An outside list marker is out of flow but placed by its list item (`markers.zig`).
+    const out_of_flow = view.items(.out_of_flow)[index] and !view.items(.intrinsic)[index].marker;
     if (out_of_flow and block_type == .block) place(layout, view, subtree_id, index, parent, parent_content, cb, viewport);
 
     const bo = view.items(.box_offsets)[index];

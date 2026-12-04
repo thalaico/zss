@@ -491,7 +491,7 @@ fn selfContainedIfcCount(previous: *const BoxTree, view: Subtree.View, index: Su
     var cb_until: usize = 0;
     for (index..index + skip) |i| {
         if (floats[i] != .none or fixed[i]) return null;
-        if (out_of_flow[i]) {
+        if (out_of_flow[i] and !view.items(.intrinsic)[i].marker) {
             if (!(inside_cb or i < cb_until)) return null;
             holds_out_of_flow.* = true;
         }

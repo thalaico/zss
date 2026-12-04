@@ -32,6 +32,11 @@ pub const Property = enum {
     overflow,
     opacity,
     @"box-shadow",
+    @"counter-reset",
+    @"counter-increment",
+    @"counter-set",
+    @"list-style-position",
+    @"list-style-image",
     transform,
     translate,
     rotate,
@@ -233,6 +238,11 @@ pub const Property = enum {
             .@"flex-flow"               => &.{.{.box_style       , &.{.flex_direction, .flex_wrap} }},
             .opacity                  => &.{.{.opacity         , &.{.opacity}       }},
             .@"box-shadow"             => &.{.{.box_shadow      , &.{.box_shadow}    }},
+            .@"counter-reset"          => &.{.{.counters        , &.{.counter_reset}     }},
+            .@"counter-increment"      => &.{.{.counters        , &.{.counter_increment} }},
+            .@"counter-set"            => &.{.{.counters        , &.{.counter_set}       }},
+            .@"list-style-position"    => &.{.{.font            , &.{.list_style_position}}},
+            .@"list-style-image"       => &.{.{.font            , &.{.list_style_image}  }},
             .transform                => &.{.{.transform       , &.{.transform}     }},
             .translate                => &.{.{.transform       , &.{.translate}     }},
             .rotate                   => &.{.{.transform       , &.{.rotate}        }},
@@ -368,7 +378,7 @@ pub const Property = enum {
             .@"animation-fill-mode"       => &.{.{.animation, &.{.fill_mode}}},
             .@"animation-play-state"      => &.{.{.animation, &.{.play_state}}},
             .animation                    => &.{.{.animation, &.{.name, .duration, .timing_function, .delay, .iteration_count, .direction, .fill_mode, .play_state}}},
-            .@"list-style"             => &.{.{.font           , &.{.list_style_type}}},
+            .@"list-style"             => &.{.{.font           , &.{.list_style_type, .list_style_position, .list_style_image}}},
             .border                   => &.{
                 .{.horizontal_edges, &.{.border_left, .border_right}},
                 .{.vertical_edges,   &.{.border_top, .border_bottom}},
@@ -693,6 +703,7 @@ fn parseDeclaration(
                     break :blk try parse_fn(ctx, declaration_index, fba, urls);
                 },
                 struct { *ValueContext, Ast.Index, *Environment } => try parse_fn(ctx, declaration_index, env),
+                struct { *ValueContext, Ast.Index, *Environment, Urls.Managed } => try parse_fn(ctx, declaration_index, env, urls),
                 else => |T| @compileError(@typeName(T) ++ " is not a supported argument list for a property parser"),
             };
 

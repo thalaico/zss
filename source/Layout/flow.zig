@@ -89,6 +89,10 @@ pub fn blockElement(box_gen: *BoxGen, node: NodeId, inner_block: BoxStyle.InnerB
             };
             var sizes = solveAllSizesIn(computer, position, layout_width, containing_height, parent_is_flex_or_grid, stretch_margins);
             form_controls.applyIntrinsicSizes(box_gen.getLayout(), node, &sizes);
+            // An outside list marker (`zss.counters`, `markers.zig`): out of the
+            // item's flow, placed by it.
+            const outside_marker = box_gen.getLayout().inputs.env.marker(node) != null;
+            if (outside_marker) sizes.intrinsic.marker = true;
             if (!parent_is_flex_or_grid and position != .absolute) {
                 if (box_gen.stacks.block_info.top) |parent| alignToParentTextAlign(&sizes, containing_block_size.width, parent.text_align);
             }
@@ -106,6 +110,7 @@ pub fn blockElement(box_gen: *BoxGen, node: NodeId, inner_block: BoxStyle.InnerB
             computer.commitNode(.box_gen);
 
             try pushBlock(box_gen, node, sizes, position);
+            if (outside_marker) box_gen.stacks.block_info.top.?.out_of_flow = true;
             box_gen.stacks.block_info.top.?.text_align = font_specified.text_align;
             setupContainer(box_gen, inner_block, box_style_specified);
             // Store per-block flex item properties and float/clear/BFC state

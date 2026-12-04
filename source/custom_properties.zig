@@ -111,7 +111,7 @@ fn mapsEqual(a: ?*const Map, b: ?*const Map) bool {
 /// The ::before / ::after storages of `node`, against its computed custom properties.
 fn resolvePseudoElements(resolver: *Resolver, node: NodeId, map: ?*const Map) !void {
     const env = resolver.env;
-    inline for (.{ .before, .after }) |pseudo| {
+    inline for (.{ .before, .after, .marker }) |pseudo| {
         // Before `Environment.createPseudoNodes` the values are keyed by
         // element; after it (an element a restyle kept), they are the
         // pseudo-element node's.

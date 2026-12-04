@@ -19,6 +19,7 @@ const IsRoot = Layout.IsRoot;
 const flow = @import("flow.zig");
 const form_controls = @import("form_controls.zig");
 const grid = @import("grid.zig");
+const markers = @import("./markers.zig");
 const flex = @import("flex.zig");
 const intrinsic = @import("intrinsic.zig");
 const bfc = @import("bfc.zig");
@@ -688,7 +689,6 @@ pub fn popInitialContainingBlock(box_gen: *BoxGen) void {
     subtree.items(.flex_grow)[index] = 0.0;
     subtree.items(.flex_shrink)[index] = 1.0;
     subtree.items(.align_self)[index] = .auto;
-    subtree.items(.list_style_type)[index] = .none;
     subtree.items(.border_colors)[index] = .{};
     subtree.items(.border_radii)[index] = .{};
     subtree.items(.background)[index] = .{};
@@ -890,17 +890,22 @@ pub fn popFlowBlock(
         if (bfc_root and parent_edge == 0) parent_edge = 1;
         const result = flow.offsetChildBlocks(subtree, block.index, block.skip, container_width, parent_edge, layout.box_tree.ptr);
         // A formatting context with floats is laid out top-down instead.
-        if (block_info.bfc_has_floats) break :blk bfc.layoutBfc(layout, subtree, box_gen.currentSubtree(), block.index, block.skip, container_width);
+        if (block_info.bfc_has_floats) {
+            const height = bfc.layoutBfc(layout, subtree, box_gen.currentSubtree(), block.index, block.skip, container_width);
+            break :blk @max(height, markers.place(layout, subtree, block.index, block.skip, block_info.sizes.border_inline_start +| block_info.sizes.padding_inline_start));
+        }
+        // An outside list marker (CSS Lists 3 §3.5): placed against the first line.
+        const marker_floor = markers.place(layout, subtree, block.index, block.skip, block_info.sizes.border_inline_start +| block_info.sizes.padding_inline_start);
         // Parent-child margin collapsing: adjust parent's margin to absorb
         // the first child's escaped margin (CSS 2.1 Section 8.3.1).
         if (!bfc_root) block_info.sizes.margin_block_start = result.escaped_top.with(block_info.sizes.margin_block_start).sum();
         // The last child's bottom margin collapses with this block's.
         const end_edges = block_info.sizes.border_block_end +| block_info.sizes.padding_block_end;
-        if (flow.collapsesBottomMargin(bfc_root, block_info.sizes.get(.block_size) == null, end_edges, result, block_info.sizes.min_block_size, block_info.sizes.max_block_size)) {
+        if (marker_floor == 0 and flow.collapsesBottomMargin(bfc_root, block_info.sizes.get(.block_size) == null, end_edges, result, block_info.sizes.min_block_size, block_info.sizes.max_block_size)) {
             block_info.sizes.margin_block_end = result.trailing.with(block_info.sizes.margin_block_end).sum();
             break :blk result.content_end;
         }
-        break :blk result.auto_height;
+        break :blk @max(result.auto_height, marker_floor);
     };
     const width = switch (auto_width) {
         .normal => block_info.sizes.get(.inline_size).?,
@@ -954,7 +959,6 @@ pub fn popFlowBlock(
     subtree.items(.flex_shrink)[block.index] = block_info.flex_shrink;
     subtree.items(.align_self)[block.index] = block_info.align_self;
     subtree.items(.intrinsic)[block.index].justify_self = block_info.justify_self;
-    subtree.items(.list_style_type)[block.index] = .none;
 
     // A shrink-to-fit inline-block's content was laid out against the
     // available width, before its own width was known (CSS 2.1 §10.3.9):
@@ -1271,7 +1275,6 @@ fn setDataBlock(
     subtree.items(.flex_grow)[index] = 0.0;
     subtree.items(.flex_shrink)[index] = 1.0;
     subtree.items(.align_self)[index] = .auto;
-    subtree.items(.list_style_type)[index] = .none;
     subtree.items(.inner_block)[index] = inner_block;
     subtree.items(.intrinsic)[index] = used.intrinsic;
     subtree.items(.percent_width)[index] = used.percent_width;
@@ -1384,11 +1387,6 @@ fn writeBlockCosmetic(
 
     if (bgc.font) |font| {
         subtree.items(.visibility)[index] = font.visibility;
-
-        const env = layout.inputs.env;
-        if (env.nodeTagEql(node, "li")) {
-            subtree.items(.list_style_type)[index] = font.list_style_type;
-        }
     }
 
     // Resolve insets for positioned elements.
@@ -1612,7 +1610,6 @@ fn setDataIfcContainer(
     subtree.items(.flex_grow)[index] = 0.0;
     subtree.items(.flex_shrink)[index] = 1.0;
     subtree.items(.align_self)[index] = .auto;
-    subtree.items(.list_style_type)[index] = .none;
 }
 
 fn setDataSubtreeProxy(
@@ -1647,5 +1644,4 @@ fn setDataSubtreeProxy(
     subtree.items(.flex_grow)[index] = 0.0;
     subtree.items(.flex_shrink)[index] = 1.0;
     subtree.items(.align_self)[index] = .auto;
-    subtree.items(.list_style_type)[index] = .none;
 }

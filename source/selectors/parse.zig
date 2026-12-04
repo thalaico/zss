@@ -288,6 +288,7 @@ fn parseComplexOrRelativeSelector(parser: *Parser, data_list: DataListManaged, l
             const pe_combinator: selectors.Combinator = switch (last_valid_pe) {
                 .before => .end_before,
                 .after => .end_after,
+                .marker => .end_marker,
                 .slotted => .end_slotted,
                 .unrecognized => .end_none,
             };
@@ -306,6 +307,7 @@ fn parseComplexOrRelativeSelector(parser: *Parser, data_list: DataListManaged, l
                 const pe_combinator: selectors.Combinator = switch (last_valid_pe) {
                     .before => .end_before,
                     .after => .end_after,
+                    .marker => .end_marker,
                     .slotted => .end_slotted,
                     .unrecognized => .end_none,
                 };
@@ -817,7 +819,7 @@ fn parseListArgument(parser: *Parser, data_list: DataListManaged, kind: ListPseu
     // No pseudo-elements inside these arguments.
     const last_trailing = data_list.list.items[start].next_complex_selector - 1;
     switch (data_list.list.items[last_trailing].trailing.combinator) {
-        .end_before, .end_after, .end_slotted => return false,
+        .end_before, .end_after, .end_marker, .end_slotted => return false,
         else => {},
     }
     // The argument must end here: a comma or the end of the function.
@@ -944,7 +946,7 @@ fn parsePseudo(comptime pseudo: Pseudo, parser: *Parser) ?switch (pseudo) {
                 // pseudo == .element or .legacy_element
                 if (parser.source_code.mapIdentifierEnum(main_component_index.location(parser.ast), selectors.PseudoElement)) |pe| {
                     switch (pe) {
-                        .before, .after => return pe,
+                        .before, .after, .marker => return pe,
                         .unrecognized, .slotted => {},
                     }
                 }

@@ -326,6 +326,15 @@ pub fn inlineElement(box_gen: *BoxGen, node: NodeId, inner_inline: BoxStyle.Inne
             // using the family's face for this run's weight/style (a bold run is
             // measured with the bold face — its advances differ from regular).
             layout.inputs.fonts.setFontSizeVariant(handle, font.font_weight, font.font_style, font.font_size.px_val());
+            // A list marker drawn as a shape (CSS Lists 3 §2.1) has a Symbol glyph
+            // in place of its text.
+            if (layout.inputs.env.markerOfText(node)) |m| if (m.shape != .text) {
+                try ctx.noteContent(layout.allocator);
+                ctx.ifc.top.?.has_visible_content = true;
+                try addSymbol(box_gen, ifc.ptr, m.shape, font, handle);
+                layout.advanceNode();
+                return;
+            };
             if (layout.inputs.fonts.getVariant(handle, font.font_weight, font.font_style)) |hb_font| {
                 // Record glyph range for this text node's font run.
                 const glyph_start: u32 = @intCast(ifc.ptr.glyphs.len);
@@ -844,6 +853,28 @@ fn addAtomicInline(box_gen: *BoxGen, block_box_index: Subtree.Size) !void {
     ifc.ptr.ends_in_collapsible_space = false;
     ifc.pending_atomic = @intCast(ifc.ptr.glyphs.len - 1);
     ifc.min_depth = ctx.boxDepth();
+}
+
+/// A marker shape (Blink `ListMarker`): `WidthOfSymbol` = (a·2/3 + 1) / 2 + 2 px for
+/// disc, circle and square, `DisclosureSymbolSize` = 0.66 × the font size for the
+/// disclosure triangles, with a the font's ascent rounded to whole pixels.
+fn addSymbol(box_gen: *BoxGen, ifc: *Ifc, shape: zss.values.types.MarkerShape, font: zss.values.groups.Tag.ComputedValues(.font), handle: Fonts.Handle) !void {
+    const layout = box_gen.getLayout();
+    const allocator = layout.box_tree.ptr.allocator;
+    const size_px = font.font_size.px_val();
+    const m = layout.inputs.fonts.lineMetrics(handle, size_px, layout.computer.env.fontChain(font.font_chain), font.font_weight, font.font_style);
+    const ascent_px: i32 = @intFromFloat(@round(m.ascent));
+    const third: i32 = @divTrunc(ascent_px * 2, 3);
+    const disclosure_size: Unit = zss.math.unitsFromFloat(size_px * 0.66 * @as(f32, @floatFromInt(units_per_pixel)));
+    const width: Unit = switch (shape) {
+        .disclosure_open, .disclosure_closed => disclosure_size,
+        else => (@divTrunc(third + 1, 2) + 2) * units_per_pixel,
+    };
+    const index = ifc.symbols.items.len;
+    try ifc.symbols.append(allocator, .{ .shape = shape, .width = width, .ascent_px = ascent_px, .size = disclosure_size });
+    try ifc.break_text.appendSlice(allocator, line_breaks.object_replacement);
+    try layout.box_tree.appendSpecialGlyph(ifc, .Symbol, @intCast(index));
+    ifc.ends_in_collapsible_space = false;
 }
 
 fn ifcAddLineBreak(box_tree: BoxTreeManaged, ifc: *Ifc) !void {
@@ -2111,6 +2142,10 @@ fn ifcSolveMetrics(ifc: *Ifc, subtree: Subtree.View, fonts: *const Fonts) void {
                 .Tab => metrics.* = .{ .offset = 0, .advance = 0, .width = 0 },
                 // Out of flow: no space in the line.
                 .OutOfFlowInline, .OutOfFlowBlock => metrics.* = .{ .offset = 0, .advance = 0, .width = 0 },
+                .Symbol => {
+                    const w = ifc.symbols.items[special.data].width;
+                    metrics.* = .{ .offset = 0, .advance = w, .width = w };
+                },
             }
         } else {
             // Advance to the font run covering this glyph; restore its face and size.
@@ -2811,7 +2846,7 @@ pub fn splitIntoLineBoxes(
                     glyphs.items(.metrics)[marker].advance = advance;
                     metrics.advance = advance;
                 },
-                .InlineBlock, .ZeroGlyphIndex => s.at_line_start = false,
+                .InlineBlock, .ZeroGlyphIndex, .Symbol => s.at_line_start = false,
                 // Out of flow: not content of the line (spaces around it
                 // collapse as if it were not there).
                 .OutOfFlowInline, .OutOfFlowBlock => {},

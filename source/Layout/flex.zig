@@ -984,7 +984,7 @@ fn baselines(f: *Flex, line: *Line) void {
 
 /// The distance from the top of the border box of block `index` to its first
 /// baseline: that of its first line box in tree order (CSS Box Alignment 3 §9.1).
-fn firstBaseline(layout: *Layout, subtree: Subtree.View, index: Subtree.Size) ?Unit {
+pub fn firstBaseline(layout: *Layout, subtree: Subtree.View, index: Subtree.Size) ?Unit {
     const box_tree = layout.box_tree.ptr;
     switch (subtree.items(.type)[index]) {
         .ifc_container => |ifc_id| {

@@ -77,6 +77,8 @@ const BoxGenComputedValues = struct {
     generated_content: ?ComputedValues(.generated_content) = null,
     transform: ?ComputedValues(.transform) = null,
     box_shadow: ?ComputedValues(.box_shadow) = null,
+    /// CSS Lists 3 §4 (read by `counters.zig` and getComputedStyle).
+    counters: ?ComputedValues(.counters) = null,
     // Cosmetic groups (merged from CosmeticComputedValues to avoid second pass)
     border_colors: ?ComputedValues(.border_colors) = null,
     border_radii: ?ComputedValues(.border_radii) = null,
@@ -286,6 +288,7 @@ pub fn stageCosmeticValues(sc: *StyleComputer, comptime stage: Stage) void {
     if (cur.background_clip == null) cur.background_clip = sc.getSpecifiedValue(stage, .background_clip);
     if (cur.background == null) cur.background = sc.getSpecifiedValue(stage, .background);
     if (cur.opacity == null) cur.opacity = sc.getSpecifiedValue(stage, .opacity);
+    if (cur.counters == null) cur.counters = sc.getSpecifiedValue(stage, .counters);
     if (cur.box_shadow == null) {
         const specified = sc.getSpecifiedValue(stage, .box_shadow);
         cur.box_shadow = if (specified.box_shadow == .none)
@@ -361,6 +364,7 @@ fn completeComputedValues(sc: *StyleComputer, comptime stage: Stage) void {
     // by the elements that declare it): who reads them resolves `em` / `rem`.
     if (cur.grid_template == null) cur.grid_template = sc.getSpecifiedValue(stage, .grid_template);
     if (cur.transform == null) cur.transform = computeTransform(sc.getSpecifiedValue(stage, .transform), font_px, root_px);
+    if (cur.counters == null) cur.counters = sc.getSpecifiedValue(stage, .counters);
     if (cur.box_shadow == null) cur.box_shadow = computeBoxShadow(sc.getSpecifiedValue(stage, .box_shadow), font_px, root_px);
 }
 
@@ -598,12 +602,15 @@ fn getSpecifiedValueForElement(
 /// and computes to `none`, as in Chromium.
 fn contentsBehavesAsNone(env: *const Environment, node: NodeId, specified: *SpecifiedValues(.box_style)) void {
     if (specified.display != .contents) return;
+    if (displayContentsIsNone(env, node)) specified.display = .none;
+}
+
+/// Whether `display: contents` behaves as `none` on `node` (`contentsBehavesAsNone`).
+pub fn displayContentsIsNone(env: *const Environment, node: NodeId) bool {
     inline for (.{ "br", "wbr", "meter", "progress", "canvas", "embed", "object", "audio", "iframe", "img", "video", "frame", "frameset", "input", "textarea", "select", "svg" }) |tag| {
-        if (env.nodeTagEql(node, tag)) {
-            specified.display = .none;
-            return;
-        }
+        if (env.nodeTagEql(node, tag)) return true;
     }
+    return false;
 }
 
 fn InheritedValue(comptime group: groups.Tag) type {

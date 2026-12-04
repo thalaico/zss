@@ -1,0 +1,93 @@
+//! The place of an outside list marker (CSS Lists 3 §3.5 `outside`: "outside the
+//! principal block box"; where exactly is left to the UA). As Blink places it
+//! (`LayoutOutsideListMarker`, `UnpositionedListMarker::AddToBox`), measured: the
+//! marker is a box of its own, as wide as its content (`width: max-content`, from
+//! the UA rule of `zss.counters`), out of the list item's flow; its inline start is
+//! the item's border box start plus Blink's start margin — a text marker ends at
+//! the border box, a symbol starts (a·2/3 + 8) px before it (a: the font's ascent
+//! in whole pixels; a disclosure triangle: its size + 8 px) —, and its baseline is
+//! the item's first line's, found through in-flow block children. An item without
+//! a line box has its marker at its content box top, and is at least as high
+//! (`place` returns that height).
+//!
+//! Not done (Blink, measured): a marker taller than the first line does not move
+//! the line down (Blink puts it in the line box); floats beside the item do not
+//! push the marker.
+
+const std = @import("std");
+
+const zss = @import("../zss.zig");
+const math = zss.math;
+const Unit = math.Unit;
+const units_per_pixel = math.units_per_pixel;
+
+const Layout = zss.Layout;
+const BoxTree = zss.BoxTree;
+const Subtree = BoxTree.Subtree;
+
+const flex = @import("./flex.zig");
+
+/// Places the outside marker of block `index` (`skip` blocks with its
+/// descendants: box generation has not written it yet; `start_edges` its inline
+/// start border and padding) if it has one (its first child block, flagged
+/// `marker`). Returns the content height the item needs for
+/// it: the marker's height when the item has no line box, else 0.
+pub fn place(layout: *Layout, subtree: Subtree.View, index: Subtree.Size, skip: Subtree.Size, start_edges: Unit) Unit {
+    if (skip < 2) return 0;
+    const marker = index + 1;
+    if (subtree.items(.type)[marker] != .block or !subtree.items(.intrinsic)[marker].marker) return 0;
+    const mbo = subtree.items(.box_offsets)[marker];
+    const start = startMargin(layout, subtree, marker, mbo.border_size.w);
+    const offset = &subtree.items(.offset)[marker];
+    // From the border box start (Blink, measured: padding and border of the item
+    // move the marker away from its text).
+    offset.x = start -| start_edges;
+    const marker_baseline = flex.firstBaseline(layout, subtree, marker);
+    if (contentBaseline(layout, subtree, index, skip)) |baseline| {
+        offset.y = baseline -| mbo.border_pos.y -| (marker_baseline orelse mbo.border_size.h);
+        return 0;
+    }
+    offset.y = 0;
+    return mbo.border_size.h;
+}
+
+/// Blink's `ListMarker::InlineMarginsForOutside` start margin.
+fn startMargin(layout: *Layout, subtree: Subtree.View, marker: Subtree.Size, width: Unit) Unit {
+    const symbol = firstSymbol(layout, subtree, marker) orelse return 0 -| width;
+    const offset: Unit = switch (symbol.shape) {
+        .disclosure_open, .disclosure_closed => symbol.size,
+        else => @divTrunc(symbol.ascent_px * 2, 3) * units_per_pixel,
+    };
+    return 0 -| offset -| 8 * units_per_pixel;
+}
+
+fn firstSymbol(layout: *Layout, subtree: Subtree.View, marker: Subtree.Size) ?BoxTree.InlineFormattingContext.Symbol {
+    const end = marker + subtree.items(.skip)[marker];
+    var child = marker + 1;
+    while (child < end) : (child += 1) {
+        switch (subtree.items(.type)[child]) {
+            .ifc_container => |id| {
+                const ifc = layout.box_tree.ptr.getIfc(id);
+                if (ifc.symbols.items.len > 0) return ifc.symbols.items[0];
+                return null;
+            },
+            else => {},
+        }
+    }
+    return null;
+}
+
+/// The first line's baseline of block `index`, from its content box top: in its
+/// first in-flow child that has one (floats and out-of-flow boxes are not lines of
+/// the item).
+fn contentBaseline(layout: *Layout, subtree: Subtree.View, index: Subtree.Size, skip: Subtree.Size) ?Unit {
+    const end = index + skip;
+    var child = index + 1;
+    while (child < end) : (child += subtree.items(.skip)[child]) {
+        if (subtree.items(.out_of_flow)[child]) continue;
+        if (subtree.items(.type)[child] == .block and subtree.items(.float_side)[child] != .none) continue;
+        const baseline = flex.firstBaseline(layout, subtree, child) orelse continue;
+        return subtree.items(.offset)[child].y +| subtree.items(.box_offsets)[child].border_pos.y +| baseline;
+    }
+    return null;
+}

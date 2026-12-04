@@ -338,11 +338,138 @@ pub fn @"overflow-wrap"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType
     return .{ .font = .{ .overflow_wrap = .{ .declared = value } } };
 }
 
-pub fn @"list-style-type"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"list-style-type") {
+pub fn @"list-style-type"(ctx: *Context, declaration_index: Ast.Index, env: *zss.Environment) !?ReturnType(.@"list-style-type") {
     ctx.initDecl(declaration_index);
-    const value = values.parse.listStyleType(ctx) orelse return null;
+    const value = (try listStyleType(ctx, env)) orelse return null;
     if (!ctx.empty()) return null;
     return .{ .font = .{ .list_style_type = .{ .declared = value } } };
+}
+
+/// CSS Lists 3 §3.4: `<counter-style> | <string> | none`. A <counter-style> is a
+/// <counter-style-name> (a <custom-ident>; predefined names ASCII case-insensitive,
+/// Counter Styles 3 §1); `symbols()` is not supported (rejected).
+fn listStyleType(ctx: *Context, env: *zss.Environment) !?types.ListStyleType {
+    if (values.parse.keyword(ctx, enum { none }, &.{.{ "none", .none }})) |_| return .none;
+    if (values.parse.string(ctx)) |loc| {
+        return .{ .string = try env.addTextFromStringToken(loc, ctx.source_code) };
+    }
+    if (try counterStyleName(ctx, env)) |name| return .{ .counter_style = name };
+    return null;
+}
+
+/// <counter-style-name> (Counter Styles 3 §1): a <custom-ident> that is not `none`.
+fn counterStyleName(ctx: *Context, env: *zss.Environment) !?types.CounterStyleName {
+    const save = ctx.savePoint();
+    const loc = values.parse.identifier(ctx) orelse return null;
+    const name = try ctx.source_code.copyIdentifier(loc, .{ .allocator = env.allocator });
+    defer env.allocator.free(name);
+    if (std.ascii.eqlIgnoreCase(name, "none") or isCssWideKeyword(name)) {
+        ctx.resetPoint(save);
+        return null;
+    }
+    if (types.counter_styles.lookup(name)) |index| return index;
+    return @as(u32, types.counter_styles.table.len) + try env.internIdent(name);
+}
+
+fn isCssWideKeyword(name: []const u8) bool {
+    for ([_][]const u8{ "initial", "inherit", "unset", "revert", "revert-layer", "default" }) |k| {
+        if (std.ascii.eqlIgnoreCase(name, k)) return true;
+    }
+    return false;
+}
+
+/// <counter-name> (CSS Lists 3 §4): a <custom-ident> other than `none`, case-sensitive.
+fn counterName(ctx: *Context, env: *zss.Environment) !?types.CounterName {
+    const save = ctx.savePoint();
+    const loc = values.parse.identifier(ctx) orelse return null;
+    const name = try ctx.source_code.copyIdentifier(loc, .{ .allocator = env.allocator });
+    defer env.allocator.free(name);
+    if (std.ascii.eqlIgnoreCase(name, "none") or isCssWideKeyword(name)) {
+        ctx.resetPoint(save);
+        return null;
+    }
+    return try env.internIdent(name);
+}
+
+/// CSS Lists 3 §4.1 / §4.2: `none | [ <counter-name> <integer>? ]+`, and for
+/// `counter-reset` also `reversed( <counter-name> ) <integer>?`.
+fn counterList(ctx: *Context, declaration_index: Ast.Index, env: *zss.Environment, allow_reversed: bool) !?types.Counters {
+    ctx.initDecl(declaration_index);
+    if (values.parse.keyword(ctx, enum { none }, &.{.{ "none", .none }})) |_| {
+        if (!ctx.empty()) return null;
+        return .none;
+    }
+    var entries: [64]types.CounterEntry = undefined;
+    var len: usize = 0;
+    while (!ctx.empty()) {
+        if (len == entries.len) return null;
+        var entry: types.CounterEntry = undefined;
+        if (try counterName(ctx, env)) |name| {
+            entry = .{ .name = name, .value = null };
+        } else reversed: {
+            if (!allow_reversed) return null;
+            const item = ctx.next() orelse return null;
+            if (item.tag != .function or !ctx.source_code.identifierEqlIgnoreCase(item.index.location(ctx.ast), "reversed")) {
+                ctx.resetPoint(item.index);
+                return null;
+            }
+            const state = ctx.enterSequence(item.index);
+            const name = try counterName(ctx, env);
+            const empty = ctx.empty();
+            ctx.resetState(state);
+            if (name == null or !empty) return null;
+            entry = .{ .name = name.?, .value = null, .reversed = true };
+            break :reversed;
+        }
+        entry.value = values.parse.integer(ctx);
+        entries[len] = entry;
+        len += 1;
+    }
+    if (len == 0) return null;
+    return .{ .list = try env.internCounterList(.{ .entries = entries[0..len] }) };
+}
+
+pub fn @"counter-reset"(ctx: *Context, declaration_index: Ast.Index, env: *zss.Environment) !?ReturnType(.@"counter-reset") {
+    const value = (try counterList(ctx, declaration_index, env, true)) orelse return null;
+    return .{ .counters = .{ .counter_reset = .{ .declared = value } } };
+}
+
+pub fn @"counter-increment"(ctx: *Context, declaration_index: Ast.Index, env: *zss.Environment) !?ReturnType(.@"counter-increment") {
+    const value = (try counterList(ctx, declaration_index, env, false)) orelse return null;
+    return .{ .counters = .{ .counter_increment = .{ .declared = value } } };
+}
+
+pub fn @"counter-set"(ctx: *Context, declaration_index: Ast.Index, env: *zss.Environment) !?ReturnType(.@"counter-set") {
+    const value = (try counterList(ctx, declaration_index, env, false)) orelse return null;
+    return .{ .counters = .{ .counter_set = .{ .declared = value } } };
+}
+
+/// CSS Lists 3 §3.5.
+pub fn @"list-style-position"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"list-style-position") {
+    ctx.initDecl(declaration_index);
+    const value = listStylePosition(ctx) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .font = .{ .list_style_position = .{ .declared = value } } };
+}
+
+fn listStylePosition(ctx: *Context) ?types.ListStylePosition {
+    return values.parse.keyword(ctx, types.ListStylePosition, &.{
+        .{ "inside", .inside },
+        .{ "outside", .outside },
+    });
+}
+
+/// CSS Lists 3 §3.3: `<image> | none`.
+pub fn @"list-style-image"(ctx: *Context, declaration_index: Ast.Index, fba: *Fba, urls: zss.values.parse.Urls.Managed) !?ReturnType(.@"list-style-image") {
+    _ = fba;
+    ctx.initDecl(declaration_index);
+    const save = urls.save();
+    const value = (try values.parse.background.image(ctx, urls)) orelse return null;
+    if (!ctx.empty()) {
+        urls.reset(save);
+        return null;
+    }
+    return .{ .font = .{ .list_style_image = .{ .declared = value } } };
 }
 
 pub fn @"word-wrap"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"word-wrap") {
@@ -352,32 +479,51 @@ pub fn @"word-wrap"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"
     return .{ .font = .{ .overflow_wrap = .{ .declared = value } } };
 }
 
-pub fn @"list-style"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"list-style") {
+/// CSS Lists 3 §3.6: `<'list-style-position'> || <'list-style-image'> ||
+/// <'list-style-type'>`. `none` goes to whichever of image and type the value
+/// does not otherwise set; a value with more `none`s than that is invalid.
+pub fn @"list-style"(ctx: *Context, declaration_index: Ast.Index, env: *zss.Environment, urls: zss.values.parse.Urls.Managed) !?ReturnType(.@"list-style") {
     ctx.initDecl(declaration_index);
-    // list-style shorthand: <type> || <position> || <image> (order-independent).
-    var found_type: ?@import("../values/types.zig").ListStyleType = null;
-    var tokens_consumed: u8 = 0;
-    while (!ctx.empty()) : (tokens_consumed += 1) {
-        if (tokens_consumed >= 3) return null;
-        if (values.parse.listStyleType(ctx)) |t| {
-            if (found_type != null) return null;
-            found_type = t;
+    const save = urls.save();
+    errdefer urls.reset(save);
+    var list_position: ?types.ListStylePosition = null;
+    var image: ?types.BackgroundImage = null;
+    var style_type: ?types.ListStyleType = null;
+    var nones: u8 = 0;
+    while (!ctx.empty()) {
+        if (values.parse.keyword(ctx, enum { none }, &.{.{ "none", .none }})) |_| {
+            nones += 1;
             continue;
         }
-        // Skip position keywords (inside/outside) and url() for image.
-        const save = ctx.savePoint();
-        if (values.parse.identifier(ctx)) |ident| {
-            if (ctx.source_code.mapIdentifierValue(ident, enum { inside, outside }, &.{
-                .{ "inside", .inside },
-                .{ "outside", .outside },
-            })) |_| {
-                continue;
-            }
-        }
-        ctx.resetPoint(save);
-        _ = ctx.next();
+        if (list_position == null) if (listStylePosition(ctx)) |v| {
+            list_position = v;
+            continue;
+        };
+        if (image == null) if (try values.parse.background.image(ctx, urls)) |v| {
+            image = v;
+            continue;
+        };
+        if (style_type == null) if (try listStyleType(ctx, env)) |v| {
+            style_type = v;
+            continue;
+        };
+        urls.reset(save);
+        return null;
     }
-    return .{ .font = .{ .list_style_type = .{ .declared = found_type orelse .none } } };
+    const open = @as(u8, @intFromBool(image == null)) + @intFromBool(style_type == null);
+    if (nones > open) {
+        urls.reset(save);
+        return null;
+    }
+    if (nones > 0) {
+        if (image == null) image = .none;
+        if (style_type == null) style_type = .none;
+    }
+    return .{ .font = .{
+        .list_style_type = .{ .declared = style_type orelse .disc },
+        .list_style_position = .{ .declared = list_position orelse .outside },
+        .list_style_image = .{ .declared = image orelse .none },
+    } };
 }
 
 pub fn opacity(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.opacity) {

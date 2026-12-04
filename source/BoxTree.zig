@@ -426,6 +426,10 @@ pub const IntrinsicFlags = struct {
         /// container's definite height: when the container's height is indefinite
         /// the next time, the height is the content's again (CSS 2.1 §10.5).
         percent_height_resolved: bool = false,
+        /// The box is the ::marker of a list item outside its principal box (CSS
+        /// Lists 3 §3.5 `outside`): out of flow, placed by its list item
+        /// (`Layout/markers.zig`), not by `positioned.zig`.
+        marker: bool = false,
         /// Size containment from `container-type` (CSS Conditional 5 §5.1, CSS
         /// Contain 2 §3.1): the box's intrinsic size on the contained axes is that
         /// of a box without content — `inline_size`: its min- / max-content inline
@@ -528,8 +532,6 @@ pub const IntrinsicFlags = struct {
         /// container's align-items (the common case); any other value wins.
         /// Only read during flex layout — ignored by block/inline.
         align_self: values.types.AlignSelf = .auto,
-        /// List marker style for list-item blocks (.none = no marker)
-        list_style_type: values.types.ListStyleType = .none,
         /// Inner display type for `.block` type entries: flow (normal block layout),
         /// flex (display:flex container), or grid (display:grid container).
         /// Defaults to .flow. Written by BoxGen when the block is committed and
@@ -681,6 +683,8 @@ pub const InlineFormattingContext = struct {
     /// (`OutOfFlowInline` / `OutOfFlowBlock`): with `has_inline_blocks`, what tells a
     /// reuse that glyphs of this context name blocks by index (`reuse.takeBlocks`).
     has_out_of_flow: bool = false,
+    /// The list marker shapes of `Symbol` glyphs.
+    symbols: std.ArrayListUnmanaged(Symbol) = .empty,
 
     /// Longest line-box length produced by splitIntoLineBoxes — i.e. the
     /// max-content width of this IFC. Stored so that consumers needing the
@@ -871,6 +875,19 @@ pub const InlineFormattingContext = struct {
         collapsible: bool,
     };
 
+    /// A marker shape (`Special.Kind.Symbol`): Blink's `ListMarker::WidthOfSymbol` /
+    /// `DisclosureSymbolSize` and the font's ascent rounded to whole pixels, from
+    /// which the painter takes the shape's rectangle (`RelativeSymbolMarkerRect`).
+    pub const Symbol = struct {
+        shape: values.types.MarkerShape,
+        /// The glyph's advance.
+        width: math.Unit,
+        /// The marker font's ascent in whole pixels.
+        ascent_px: i32,
+        /// The disclosure triangle's side (`DisclosureSymbolSize`).
+        size: math.Unit,
+    };
+
     pub const Special = extern struct {
         kind: Kind,
         data: u16,
@@ -905,6 +922,10 @@ pub const InlineFormattingContext = struct {
             /// block box.
             OutOfFlowInline = 7,
             OutOfFlowBlock = 8,
+            /// A list marker's counter style drawn as a shape (CSS Lists 3 §2.1,
+            /// `values.types.MarkerShape`), with the advance Blink gives it.
+            /// data is the index of the symbol in `symbols`.
+            Symbol = 9,
             /// Any other value of this enum should never appear in an end user's code.
             _,
         };
@@ -922,6 +943,7 @@ pub const InlineFormattingContext = struct {
     };
 
     fn deinit(ifc: *InlineFormattingContext, allocator: Allocator) void {
+        ifc.symbols.deinit(allocator);
         ifc.glyphs.deinit(allocator);
         ifc.text_nodes.deinit(allocator);
         ifc.break_opportunities.deinit(allocator);

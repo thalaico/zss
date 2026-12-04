@@ -35,6 +35,7 @@ pub const Tag = enum {
     animation,
     transform,
     box_shadow,
+    counters,
 
     fn Value(comptime tag: Tag) type {
         return switch (tag) {
@@ -59,6 +60,7 @@ pub const Tag = enum {
             .animation => Animation,
             .transform => Transform,
             .box_shadow => BoxShadow,
+            .counters => Counters,
         };
     }
 
@@ -85,6 +87,7 @@ pub const Tag = enum {
             .animation,
             .transform,
             .box_shadow,
+            .counters,
             => .not_inherited,
 
             .color,
@@ -116,6 +119,7 @@ pub const Tag = enum {
             .animation,
             .transform,
             .box_shadow,
+            .counters,
             => .single,
 
             .background_clip,
@@ -284,6 +288,9 @@ pub const Font = struct {
     white_space: types.WhiteSpace,
     overflow_wrap: types.OverflowWrap,
     list_style_type: types.ListStyleType,
+    list_style_position: types.ListStylePosition,
+    /// CSS Lists 3 §3.3: `none` or an <image>.
+    list_style_image: types.BackgroundImage,
     cursor: types.Cursor,
     user_select: types.UserSelect,
     pointer_events: types.PointerEvents,
@@ -309,6 +316,8 @@ pub const Font = struct {
         .white_space = .normal,
         .overflow_wrap = .normal,
         .list_style_type = .disc,
+        .list_style_position = .outside,
+        .list_style_image = .none,
         .cursor = .auto,
         .user_select = .auto,
         .pointer_events = .auto,
@@ -696,6 +705,19 @@ pub const BoxShadow = struct {
 
     pub const initial_values = BoxShadow{
         .box_shadow = .none,
+    };
+};
+
+/// CSS Lists 3 §4.1–§4.2.
+pub const Counters = struct {
+    counter_reset: types.Counters,
+    counter_increment: types.Counters,
+    counter_set: types.Counters,
+
+    pub const initial_values = Counters{
+        .counter_reset = .none,
+        .counter_increment = .none,
+        .counter_set = .none,
     };
 };
 

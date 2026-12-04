@@ -59,6 +59,11 @@ pseudo_links: std.AutoHashMapUnmanaged(usize, PseudoLink) = .empty,
 /// NodeId values of discarded ::before / ::after nodes and their text
 /// nodes, reused by `createPseudoNodes`.
 free_pseudo_values: std.ArrayListUnmanaged(usize) = .empty,
+/// The ::marker of each list item that has one (CSS Lists 3 §2, `zss.counters`), by
+/// its marker node's value: what its contents are and which UA rules it took.
+markers: std.AutoHashMapUnmanaged(usize, Marker) = .empty,
+/// The UA declaration blocks of markers (`zss.counters`), parsed once.
+marker_ua_blocks: ?[4]zss.Declarations.Block = null,
 next_url_id: ?UrlId.Int,
 urls_to_images: std.AutoArrayHashMapUnmanaged(UrlId, zss.Images.Handle),
 /// The text of a declaration's `url()`, as written (the host records and resolves it):
@@ -71,6 +76,12 @@ url_text_images: std.StringHashMapUnmanaged(zss.Images.Handle) = .empty,
 gradients: std.StringHashMapUnmanaged(*const zss.values.types.Gradient) = .empty,
 /// Interned `box-shadow` lists (`internShadowList`).
 shadow_lists: std.StringHashMapUnmanaged(*const zss.values.types.ShadowList) = .empty,
+/// Names of counters and counter styles (<custom-ident>s, case-sensitive) that
+/// declarations used: id = index + 1 (`internIdent`; id 0 is `list-item`).
+idents: std.ArrayListUnmanaged([]const u8) = .empty,
+ident_ids: std.StringHashMapUnmanaged(u32) = .empty,
+/// Interned counter-reset / -set / -increment lists (`internCounterList`).
+counter_lists: std.StringHashMapUnmanaged(*const zss.values.types.CounterList) = .empty,
 /// Interned transform lists (`internTransformList`).
 transform_lists: std.StringHashMapUnmanaged(*const zss.values.types.TransformList) = .empty,
 /// Grid identifiers (line and area names): `grid_idents.items[id - 1]` is the name of
@@ -249,6 +260,7 @@ pub fn deinit(env: *Environment) void {
     env.pseudo_nodes.deinit(env.allocator);
     env.pseudo_links.deinit(env.allocator);
     env.free_pseudo_values.deinit(env.allocator);
+    env.markers.deinit(env.allocator);
     env.ids_to_nodes.deinit(env.allocator);
     env.nodes_to_ids.deinit(env.allocator);
     // Free the class name slices stored in nodes_to_classes, then the map itself.
@@ -291,6 +303,18 @@ pub fn deinit(env: *Environment) void {
             env.allocator.free(entry.key_ptr.*);
         }
         env.shadow_lists.deinit(env.allocator);
+    }
+    {
+        for (env.idents.items) |name| env.allocator.free(name);
+        env.idents.deinit(env.allocator);
+        env.ident_ids.deinit(env.allocator);
+        var it = env.counter_lists.iterator();
+        while (it.next()) |entry| {
+            env.allocator.free(entry.value_ptr.*.entries);
+            env.allocator.destroy(entry.value_ptr.*);
+            env.allocator.free(entry.key_ptr.*);
+        }
+        env.counter_lists.deinit(env.allocator);
     }
     {
         var it = env.transform_lists.iterator();
@@ -790,6 +814,64 @@ pub fn internGradient(env: *Environment, gradient: zss.values.types.Gradient) !*
 }
 
 /// The environment's copy of the shadow list `list` (as `internGradient`).
+/// The id of a counter or counter-style name (`types.CounterName`): 0 is `list-item`.
+pub fn internIdent(env: *Environment, name: []const u8) !u32 {
+    if (std.mem.eql(u8, name, "list-item")) return zss.values.types.list_item_counter;
+    if (env.ident_ids.get(name)) |id| return id;
+    const owned = try env.allocator.dupe(u8, name);
+    errdefer env.allocator.free(owned);
+    try env.idents.append(env.allocator, owned);
+    errdefer _ = env.idents.pop();
+    const id: u32 = @intCast(env.idents.items.len);
+    try env.ident_ids.put(env.allocator, owned, id);
+    return id;
+}
+
+/// The text of a name `internIdent` gave out.
+pub fn identText(env: *const Environment, id: u32) []const u8 {
+    if (id == zss.values.types.list_item_counter) return "list-item";
+    if (id > env.idents.items.len) return "";
+    return env.idents.items[id - 1];
+}
+
+/// The name of a counter style (`types.CounterStyleName`).
+pub fn counterStyleNameText(env: *const Environment, name: zss.values.types.CounterStyleName) []const u8 {
+    const table = zss.values.types.counter_styles.table;
+    if (name < table.len) return table[name].name;
+    return env.identText(name - @as(u32, table.len));
+}
+
+/// The counter style a name refers to: an unknown name is `decimal` (CSS Lists 3 §3.4).
+pub fn counterStyle(env: *const Environment, name: zss.values.types.CounterStyleName) *const zss.values.types.counter_styles.Style {
+    _ = env;
+    const cs = zss.values.types.counter_styles;
+    if (name < cs.table.len) return &cs.table[name];
+    return &cs.table[cs.decimal_index];
+}
+
+/// The environment's copy of a counter list: equal lists are one object.
+pub fn internCounterList(env: *Environment, list: zss.values.types.CounterList) !*const zss.values.types.CounterList {
+    var key: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer key.deinit(env.allocator);
+    const w = key.writer(env.allocator);
+    for (list.entries) |e| try w.print("{d} {?d} {};", .{ e.name, e.value, e.reversed });
+    const entry = try env.counter_lists.getOrPut(env.allocator, key.items);
+    if (entry.found_existing) {
+        key.deinit(env.allocator);
+        return entry.value_ptr.*;
+    }
+    errdefer env.counter_lists.removeByPtr(entry.key_ptr);
+    const owned_key = try key.toOwnedSlice(env.allocator);
+    errdefer env.allocator.free(owned_key);
+    const entries = try env.allocator.dupe(zss.values.types.CounterEntry, list.entries);
+    errdefer env.allocator.free(entries);
+    const copy = try env.allocator.create(zss.values.types.CounterList);
+    copy.* = .{ .entries = entries };
+    entry.key_ptr.* = owned_key;
+    entry.value_ptr.* = copy;
+    return copy;
+}
+
 pub fn internShadowList(env: *Environment, list: zss.values.types.ShadowList) !*const zss.values.types.ShadowList {
     var key: std.ArrayListUnmanaged(u8) = .empty;
     errdefer key.deinit(env.allocator);
@@ -1176,8 +1258,31 @@ pub const PseudoLink = struct {
     /// pseudo-element (for its content text node).
     parent: NodeId,
     child: ?NodeId,
-    kind: enum { before, after, text },
+    kind: enum { before, after, marker, text },
 };
+
+/// A ::marker box's contents (CSS Lists 3 §2.1).
+pub const Marker = struct {
+    /// `text`: the marker string is the text of its text node; otherwise the
+    /// counter style is drawn as a shape (`BoxTree.InlineFormattingContext.Symbol`).
+    shape: zss.values.types.MarkerShape,
+    /// Which UA rules the marker took (`zss.counters.MarkerUa`).
+    ua: u2,
+};
+
+/// The marker of a ::marker node.
+pub fn marker(env: *const Environment, node: NodeId) ?Marker {
+    const link = env.pseudoLink(node) orelse return null;
+    if (link.kind != .marker) return null;
+    return env.markers.get(node.value);
+}
+
+/// The marker node whose text node is `text_node`, if it is one.
+pub fn markerOfText(env: *const Environment, text_node: NodeId) ?Marker {
+    const link = env.pseudoLink(text_node) orelse return null;
+    if (link.kind != .text) return null;
+    return env.marker(link.parent);
+}
 
 pub fn pseudoLink(env: *const Environment, node: NodeId) ?PseudoLink {
     const group = env.pseudo_group orelse return null;
@@ -1191,17 +1296,24 @@ pub fn pseudoElementNode(env: *const Environment, element: NodeId, pseudo: zss.s
     return env.pseudo_nodes.get(.{ .node = element, .pseudo = pseudo });
 }
 
-/// Whether `node` is a ::before / ::after pseudo-element node.
+/// Whether `node` is a ::before / ::after pseudo-element node (a ::marker node
+/// is not one: its `content` is resolved by `zss.counters`).
 pub fn isPseudoElement(env: *const Environment, node: NodeId) bool {
     const link = env.pseudoLink(node) orelse return false;
-    return link.kind != .text;
+    return link.kind == .before or link.kind == .after;
 }
 
 /// The first child of `node` in the box tree's view of the document: its
-/// ::before, then its children, then its ::after (CSS Pseudo 4 §2.6).
+/// ::marker, its ::before, then its children, then its ::after (CSS Pseudo 4
+/// §2.6, CSS Lists 3 §2: the marker comes before ::before).
 pub fn boxFirstChild(env: *const Environment, node: NodeId) ?NodeId {
     if (env.getNodeProperty(.replaced, node) != .no) return null;
     if (env.pseudoLink(node)) |link| return link.child;
+    if (env.markers.count() != 0) if (env.pseudo_nodes.get(.{ .node = node, .pseudo = .marker })) |m| return m;
+    return env.boxChildAfterMarker(node);
+}
+
+fn boxChildAfterMarker(env: *const Environment, node: NodeId) ?NodeId {
     if (env.pseudo_nodes.get(.{ .node = node, .pseudo = .before })) |before| return before;
     return node.firstChild(env) orelse env.pseudo_nodes.get(.{ .node = node, .pseudo = .after });
 }
@@ -1209,6 +1321,7 @@ pub fn boxFirstChild(env: *const Environment, node: NodeId) ?NodeId {
 /// The next sibling of `node` in the box tree's view of the document.
 pub fn boxNextSibling(env: *const Environment, node: NodeId) ?NodeId {
     if (env.pseudoLink(node)) |link| return switch (link.kind) {
+        .marker => env.boxChildAfterMarker(link.parent),
         .before => link.parent.firstChild(env) orelse env.pseudo_nodes.get(.{ .node = link.parent, .pseudo = .after }),
         .after, .text => null,
     };
@@ -1231,7 +1344,8 @@ pub fn createPseudoNodes(env: *Environment) !void {
     {
         var it = env.cascade_db.pseudo_map.iterator();
         while (it.next()) |entry| {
-            if (entry.key_ptr.pseudo == .unrecognized) continue;
+            // ::marker values stay keyed by element: `zss.counters` builds marker nodes.
+            if (entry.key_ptr.pseudo == .unrecognized or entry.key_ptr.pseudo == .marker) continue;
             const declared = entry.value_ptr.getPtr(.generated_content) orelse continue;
             const text: TextId = switch (declared.content) {
                 .declared => |content| switch (content) {
@@ -1524,15 +1638,55 @@ pub fn discardAllPseudoNodes(env: *Environment) void {
     env.pseudo_nodes.clearRetainingCapacity();
 }
 
-/// Remove `element`'s ::before / ::after nodes (before restyling it,
+/// Remove `element`'s ::before / ::after / ::marker nodes (before restyling it,
 /// `cascade.restyle`).
+/// (Its ::marker stays: `zss.counters` updates it in place.)
 pub fn discardPseudoNodesOf(env: *Environment, element: NodeId) void {
     inline for (.{ .before, .after }) |pseudo| {
         if (env.pseudo_nodes.fetchRemove(.{ .node = element, .pseudo = pseudo })) |kv| env.freePseudoNode(kv.value);
     }
 }
 
+/// Remove `element`'s ::marker node (`zss.counters`: it is no list item any more).
+pub fn discardMarkerNode(env: *Environment, element: NodeId) void {
+    if (env.pseudo_nodes.fetchRemove(.{ .node = element, .pseudo = .marker })) |kv| env.freePseudoNode(kv.value);
+}
+
+/// A new ::marker node for `element`, with a text node holding `text`; its
+/// cascaded values are empty (`zss.counters` sets them).
+pub fn createMarkerNode(env: *Environment, element: NodeId, text: TextId) !NodeId {
+    const allocator = env.allocator;
+    const group = env.pseudo_group orelse blk: {
+        const g = try env.addNodeGroup();
+        env.pseudo_group = g;
+        break :blk g;
+    };
+    const total = env.node_count + 2;
+    if (env.node_properties.nodes.len < total) {
+        const old = env.node_properties.nodes.len;
+        env.node_properties.nodes = try allocator.realloc(env.node_properties.nodes, total);
+        @memset(env.node_properties.nodes[old..], .{});
+    }
+    if (env.cascade_db.node_storage.len < total) {
+        const old = env.cascade_db.node_storage.len;
+        env.cascade_db.node_storage = try allocator.realloc(env.cascade_db.node_storage, total);
+        @memset(env.cascade_db.node_storage[old..], .{});
+    }
+    const node: NodeId = .{ .group = group, .value = env.allocPseudoValue() };
+    const text_node: NodeId = .{ .group = group, .value = env.allocPseudoValue() };
+    try env.pseudo_nodes.put(allocator, .{ .node = element, .pseudo = .marker }, node);
+    try env.pseudo_links.put(allocator, node.value, .{ .parent = element, .child = text_node, .kind = .marker });
+    try env.pseudo_links.put(allocator, text_node.value, .{ .parent = node, .child = null, .kind = .text });
+    env.node_properties.nodes[@intCast(node.value)] = .{ .category = .element };
+    env.node_properties.nodes[@intCast(text_node.value)] = .{ .category = .text, .text = text };
+    const slot = &env.cascade_db.node_storage[@intCast(node.value)];
+    slot.custom_properties.deinit(allocator);
+    slot.* = .{};
+    return node;
+}
+
 fn freePseudoNode(env: *Environment, element: NodeId) void {
+    _ = env.markers.remove(element.value);
     const link = env.pseudo_links.fetchRemove(element.value) orelse return;
     if (link.value.child) |text| {
         _ = env.pseudo_links.remove(text.value);
