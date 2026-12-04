@@ -960,8 +960,64 @@ pub const Color = union(enum) {
     rgba: u32,
     current_color,
     transparent,
+    /// A color that keeps its color space in the computed value (CSS Color 4 §8–§10:
+    /// `lab()`, `lch()`, `oklab()`, `oklch()`, `color()`; a `color-mix()` result),
+    /// kept by the environment (`Environment.internFloatColor`).
+    float: *const FloatColor,
+    /// A `color-mix()` with `currentcolor` among its colors (CSS Color 5 §3): mixed
+    /// where it is used, against the element's `color`.
+    mix: *const ColorMix,
 
     pub const black = Color{ .rgba = 0xff };
+
+    /// The color as a `color.Float`, `currentcolor` being `current`.
+    pub fn toFloat(c: Color, current: zss.values.color.Float) zss.values.color.Float {
+        return switch (c) {
+            .rgba => |v| .fromRgba8(v),
+            .transparent => .{ .space = .srgb, .c = .{ 0, 0, 0 }, .alpha = 0 },
+            .current_color => current,
+            .float => |f| f.color,
+            .mix => |m| m.resolve(current),
+        };
+    }
+
+    /// What is painted, as `0xRRGGBBAA`; `currentcolor` is `current`.
+    pub fn toRgba8(c: Color, current: u32) u32 {
+        return switch (c) {
+            .rgba => |v| v,
+            .transparent => 0,
+            .current_color => current,
+            .float => |f| f.rgba,
+            .mix => |m| m.resolve(.fromRgba8(current)).toRgba8(),
+        };
+    }
+};
+
+pub const FloatColor = struct {
+    color: zss.values.color.Float,
+    /// `color.toRgba8()`.
+    rgba: u32,
+};
+
+/// CSS Color 5 §3: the colors with their percentages normalized to sum to 1 and
+/// the alpha multiplier (below 1 when the given percentages summed to less than 100%).
+pub const ColorMix = struct {
+    space: zss.values.color.Space,
+    hue: zss.values.color.HueMethod,
+    a: Color,
+    pa: f32,
+    b: Color,
+    pb: f32,
+    alpha_mult: f32,
+
+    pub fn resolve(m: ColorMix, current: zss.values.color.Float) zss.values.color.Float {
+        const out = zss.values.color.mix(m.a.toFloat(current), m.pa, m.b.toFloat(current), m.pb, m.alpha_mult, m.space, m.hue);
+        // A mix in hsl / hwb is an sRGB color (CSS Color 5 §3.3: legacy spaces serialize as color(srgb …)).
+        return switch (m.space) {
+            .hsl, .hwb => zss.values.color.convert(out, .srgb),
+            else => out,
+        };
+    }
 };
 
 /// A `linear-gradient()` or `repeating-linear-gradient()` (CSS Images 3 §3.1, §3.5;

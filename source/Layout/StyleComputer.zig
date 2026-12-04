@@ -593,6 +593,13 @@ fn getSpecifiedValueForElement(
     }
 
     if (group == .box_style) contentsBehavesAsNone(self.env, node, &specified);
+    if (group == .color) if (specified.color == .mix) {
+        // CSS Color 4 §4.5: currentcolor in the value of `color` is the inherited
+        // color. NOT DONE: the computed value is then the mixed sRGB color, not the
+        // mix in its interpolation space (getComputedStyle prints rgb()).
+        const parent = inherited_value.get(self, stage).color.toFloat(.fromRgba8(0xff));
+        specified.color = .{ .rgba = specified.color.mix.resolve(parent).toRgba8() };
+    };
     return specified;
 }
 

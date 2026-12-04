@@ -125,6 +125,8 @@ pub fn color(col: types.Color, current_color: math.Color) math.Color {
         .rgba => |rgba| math.Color.fromRgbaInt(rgba),
         .transparent => .transparent,
         .current_color => current_color,
+        .float => |f| math.Color.fromRgbaInt(f.rgba),
+        .mix => math.Color.fromRgbaInt(col.toRgba8(current_color.toRgbaInt())),
     };
 }
 
@@ -135,7 +137,10 @@ pub fn colorProperty(specified: SpecifiedValues(.color)) struct { ComputedValues
     const used: math.Color = switch (computed.color) {
         .rgba => |rgba| .fromRgbaInt(rgba),
         .transparent => .transparent,
-        .current_color => .{ .r = 0, .g = 0, .b = 0, .a = 255 }, // TODO: currentColor on color property should inherit - fallback to black
+        // `color: currentcolor` is `inherit` (CSS Color 4 §4.5, the property parser),
+        // and a color-mix() with currentcolor is rejected there.
+        .current_color, .mix => .{ .r = 0, .g = 0, .b = 0, .a = 255 },
+        .float => |f| .fromRgbaInt(f.rgba),
     };
     return .{ computed, used };
 }

@@ -1271,7 +1271,11 @@ pub fn color(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.color) {
     ctx.initDecl(declaration_index);
     const value = values.parse.color(ctx) orelse return null;
     if (!ctx.empty()) return null;
-    return .{ .color = .{ .color = .{ .declared = value } } };
+    return switch (value) {
+        // CSS Color 4 §4.5: `currentcolor` as the value of `color` is `inherit`.
+        .current_color => .{ .color = .{ .color = .inherit } },
+        else => .{ .color = .{ .color = .{ .declared = value } } },
+    };
 }
 
 pub fn @"background-color"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"background-color") {

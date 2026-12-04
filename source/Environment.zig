@@ -79,6 +79,10 @@ url_texts: std.AutoHashMapUnmanaged(UrlId, []const u8) = .empty,
 url_text_images: std.StringHashMapUnmanaged(zss.Images.Handle) = .empty,
 /// Every gradient a declaration named, once each (by its canonical text).
 gradients: std.StringHashMapUnmanaged(*const zss.values.types.Gradient) = .empty,
+/// Colors that keep their color space, and color-mix() values with currentcolor
+/// (`internFloatColor`, `internColorMix`): declared values point at them.
+float_colors: std.StringHashMapUnmanaged(*const zss.values.types.FloatColor) = .empty,
+color_mixes: std.StringHashMapUnmanaged(*const zss.values.types.ColorMix) = .empty,
 /// Interned `box-shadow` lists (`internShadowList`).
 shadow_lists: std.StringHashMapUnmanaged(*const zss.values.types.ShadowList) = .empty,
 /// Names of counters and counter styles (<custom-ident>s, case-sensitive) that
@@ -314,6 +318,14 @@ pub fn deinit(env: *Environment) void {
             env.allocator.free(entry.key_ptr.*);
         }
         env.gradients.deinit(env.allocator);
+    }
+    inline for (.{ &env.float_colors, &env.color_mixes }) |map| {
+        var it = map.iterator();
+        while (it.next()) |entry| {
+            env.allocator.destroy(entry.value_ptr.*);
+            env.allocator.free(entry.key_ptr.*);
+        }
+        map.deinit(env.allocator);
     }
     {
         var it = env.shadow_lists.iterator();
@@ -834,6 +846,47 @@ pub fn internGradient(env: *Environment, gradient: zss.values.types.Gradient) !*
     return copy;
 }
 
+/// The environment's copy of `value` under `key` (a text that tells values apart),
+/// one object per distinct key, living as long as the environment.
+fn internKeyed(env: *Environment, comptime T: type, map: *std.StringHashMapUnmanaged(*const T), key: []const u8, value: T) !*const T {
+    const entry = try map.getOrPut(env.allocator, key);
+    if (entry.found_existing) return entry.value_ptr.*;
+    errdefer map.removeByPtr(entry.key_ptr);
+    const owned = try env.allocator.dupe(u8, key);
+    errdefer env.allocator.free(owned);
+    const copy = try env.allocator.create(T);
+    copy.* = value;
+    entry.key_ptr.* = owned;
+    entry.value_ptr.* = copy;
+    return copy;
+}
+
+fn colorKeyBits(v: f32) u32 {
+    return if (std.math.isNan(v)) 0x7fc00000 else @bitCast(v);
+}
+
+pub fn internFloatColor(env: *Environment, color: zss.values.color.Float) !*const zss.values.types.FloatColor {
+    var buf: [64]u8 = undefined;
+    const key = std.fmt.bufPrint(&buf, "{d} {x} {x} {x} {x}", .{ @intFromEnum(color.space), colorKeyBits(color.c[0]), colorKeyBits(color.c[1]), colorKeyBits(color.c[2]), colorKeyBits(color.alpha) }) catch unreachable;
+    return internKeyed(env, zss.values.types.FloatColor, &env.float_colors, key, .{ .color = color, .rgba = color.toRgba8() });
+}
+
+pub fn internColorMix(env: *Environment, m: zss.values.types.ColorMix) !*const zss.values.types.ColorMix {
+    var buf: [192]u8 = undefined;
+    const Key = struct {
+        fn of(c: zss.values.types.Color) u64 {
+            return switch (c) {
+                .rgba => |v| v,
+                .current_color, .transparent => 0,
+                .float => |f| @intFromPtr(f),
+                .mix => |x| @intFromPtr(x),
+            };
+        }
+    };
+    const key = std.fmt.bufPrint(&buf, "{d} {d} {s}{x} {x} {s}{x} {x} {x}", .{ @intFromEnum(m.space), @intFromEnum(m.hue), @tagName(m.a), Key.of(m.a), colorKeyBits(m.pa), @tagName(m.b), Key.of(m.b), colorKeyBits(m.pb), colorKeyBits(m.alpha_mult) }) catch unreachable;
+    return internKeyed(env, zss.values.types.ColorMix, &env.color_mixes, key, m);
+}
+
 /// The environment's copy of the shadow list `list` (as `internGradient`).
 /// The id of a counter or counter-style name (`types.CounterName`): 0 is `list-item`.
 pub fn internIdent(env: *Environment, name: []const u8) !u32 {
@@ -902,6 +955,8 @@ pub fn internShadowList(env: *Environment, list: zss.values.types.ShadowList) !*
             .rgba => |v| try w.print("c{x}", .{v}),
             .current_color => try w.writeAll("cc"),
             .transparent => try w.writeAll("ct"),
+            .float => |f| try w.print("cf{x}", .{@intFromPtr(f)}),
+            .mix => |m| try w.print("cm{x}", .{@intFromPtr(m)}),
         }
         for ([_]zss.values.types.Length{ s.x, s.y, s.blur, s.spread }) |l| switch (l) {
             inline else => |v, tag| try w.print(" {s}{x}", .{ @tagName(tag), @as(u32, @bitCast(v)) }),

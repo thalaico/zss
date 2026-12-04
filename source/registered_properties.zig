@@ -515,6 +515,14 @@ pub fn serializeColor(arena: Allocator, color: zss.values.types.Color) Allocator
         .rgba => |c| c,
         .transparent => 0,
         .current_color => return "currentcolor",
+        .float => |f| {
+            var out: std.Io.Writer.Allocating = .init(arena);
+            zss.values.color.writeCss(f.color, &out.writer) catch return error.OutOfMemory;
+            return out.toOwnedSlice();
+        },
+        // NOT DONE: a registered <color> value keeps a color-mix() with currentcolor
+        // as its sRGB mix against black.
+        .mix => color.toRgba8(0xff),
     };
     const r: u8 = @truncate(rgba >> 24);
     const g: u8 = @truncate(rgba >> 16);
