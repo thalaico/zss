@@ -1171,6 +1171,78 @@ pub fn contentVisibility(ctx: *Context) ?types.ContentVisibility {
     });
 }
 
+/// `contain` (CSS Contain 2 §2, `inline-size` CSS Contain 3): `none | strict | content |
+/// [ [ size | inline-size ] || layout || style || paint ]`.
+pub fn contain(ctx: *Context) ?types.Contain {
+    const Single = enum { none, strict, content };
+    if (keyword(ctx, Single, &.{ .{ "none", .none }, .{ "strict", .strict }, .{ "content", .content } })) |single| return switch (single) {
+        .none => .none,
+        .strict => .strict,
+        .content => .content,
+    };
+    const Part = enum { size, inline_size, layout, style, paint };
+    var result: types.Contain = .{};
+    var any = false;
+    while (keyword(ctx, Part, &.{
+        .{ "size", .size },
+        .{ "inline-size", .inline_size },
+        .{ "layout", .layout },
+        .{ "style", .style },
+        .{ "paint", .paint },
+    })) |part| {
+        any = true;
+        switch (part) {
+            .size, .inline_size => {
+                if (result.size != .none) return null;
+                result.size = if (part == .size) .size else .inline_size;
+            },
+            .layout => {
+                if (result.layout) return null;
+                result.layout = true;
+            },
+            .style => {
+                if (result.style) return null;
+                result.style = true;
+            },
+            .paint => {
+                if (result.paint) return null;
+                result.paint = true;
+            },
+        }
+    }
+    return if (any) result else null;
+}
+
+/// One axis of `contain-intrinsic-size` (CSS Sizing 4 §5.2): `auto? [ none | <length
+/// [0,∞]> ]`. A math function is clamped to the range (CSS Values 4 §10.12).
+pub fn containIntrinsicSize(ctx: *Context) ?types.ContainIntrinsicSize {
+    const Value = types.ContainIntrinsicSize.Value;
+    const start = ctx.savePoint();
+    const auto = keyword(ctx, enum { auto }, &.{.{ "auto", .auto }}) != null;
+    if (auto) if (ctx.env) |env| {
+        env.uses_contain_intrinsic_auto = true;
+    };
+    if (keyword(ctx, enum { none }, &.{.{ "none", .none }})) |_| return .{ .auto = auto, .length = .none };
+    const length_value: Value = if (mathLengthPercentage(ctx, Value)) |value| clampFolded(Value, value) else blk: {
+        const save = ctx.savePoint();
+        const value = length(ctx, Value) orelse {
+            ctx.resetPoint(start);
+            return null;
+        };
+        const negative = switch (value) {
+            .px, .em, .rem => |v| v < 0,
+            else => false,
+        };
+        if (negative) {
+            ctx.resetPoint(save);
+            ctx.resetPoint(start);
+            return null;
+        }
+        break :blk value;
+    };
+    return .{ .auto = auto, .length = length_value };
+}
+
 pub fn containerType(ctx: *Context) ?types.ContainerType {
     return keyword(ctx, types.ContainerType, &.{
         .{ "normal", .normal },

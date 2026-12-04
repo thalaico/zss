@@ -54,6 +54,18 @@ pub fn calc(env: *const zss.Environment, value: types.Calc, base: ?Unit) ?Unit {
 
 /// `calc` for properties that take no negative values: the result is
 /// clamped to zero (CSS Values 4 §10.12).
+/// The length of one axis of `contain-intrinsic-size` in px (CSS Sizing 4 §5.2), null for
+/// `none`; font-relative units against the element's (root's) font size.
+pub fn containIntrinsicPx(env: *const zss.Environment, value: types.ContainIntrinsicSize.Value, font_size_px: f32, root_font_size_px: f32) ?f32 {
+    return switch (value) {
+        .none => null,
+        .px => |v| @max(0, v),
+        .em => |v| @max(0, v * font_size_px),
+        .rem => |v| @max(0, v * root_font_size_px),
+        .calc => |c| @max(0, env.calc.eval(c.id, font_size_px, root_font_size_px, null) orelse 0),
+    };
+}
+
 pub fn positiveCalc(env: *const zss.Environment, value: types.Calc, base: ?Unit) ?Unit {
     return @max(0, calc(env, value, base) orelse return null);
 }
@@ -165,6 +177,9 @@ pub fn boxStyle(specified: SpecifiedValues(.box_style), comptime is_root: zss.La
         .container_type = specified.container_type,
         .container_name = specified.container_name,
         .content_visibility = specified.content_visibility,
+        .contain = specified.contain,
+        .contain_intrinsic_width = specified.contain_intrinsic_width,
+        .contain_intrinsic_height = specified.contain_intrinsic_height,
     };
 
     if (specified.display == .none) {

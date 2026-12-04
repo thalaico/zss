@@ -77,6 +77,7 @@ pub fn contentSizes(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.
             const w = replaced.contentInlineSize(
                 layout.inputs.env,
                 node,
+                flags,
                 if (flags.replaced_auto_height) null else bo.content_size.h,
                 if (flags.ratio.value != 0) flags.ratio.value else null,
             );
@@ -204,7 +205,7 @@ pub fn atomicInlineSize(layout: *Layout, subtree: Subtree.View, subtree_id: Subt
             break :blk @max(0, if (flags.border_box) resolved -| edges else resolved);
         },
         .auto => blk: {
-            const content: intrinsic.Sizes = if (flags.contain != .normal) .{} else contentSizes(layout, subtree, subtree_id, index);
+            const content: intrinsic.Sizes = if (flags.contain != .normal) intrinsic.containedSizes(layout, subtree, subtree_id, index, index + subtree.items(.skip)[index], flags) else contentSizes(layout, subtree, subtree_id, index);
             break :blk keywordSize(.fit_content, content, stretchFit(cb_width, edges, inlineMargins(subtree, index)));
         },
         .min_content, .max_content, .fit_content, .stretch => unreachable,

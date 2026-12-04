@@ -430,11 +430,29 @@ pub const IntrinsicFlags = struct {
         /// Lists 3 §3.5 `outside`): out of flow, placed by its list item
         /// (`Layout/markers.zig`), not by `positioned.zig`.
         marker: bool = false,
-        /// Size containment from `container-type` (CSS Conditional 5 §5.1, CSS
-        /// Contain 2 §3.1): the box's intrinsic size on the contained axes is that
-        /// of a box without content — `inline_size`: its min- / max-content inline
-        /// sizes; `size`: its `auto` block size too.
+        /// Size containment (CSS Contain 2 §3.1, CSS Contain 3 `inline-size`; from
+        /// `contain`, `container-type` or `content-visibility`:
+        /// `types.Containment.of`): the box's intrinsic size on the contained axes is
+        /// that of a box without content, or its explicit intrinsic size
+        /// (`explicit_width` / `explicit_height`) — `inline_size`: its min- /
+        /// max-content inline sizes; `size`: its `auto` block size too.
         contain: values.types.ContainerType = .normal,
+        /// Layout containment (CSS Contain 2 §3.2): no baseline, the containing block
+        /// of absolutely positioned and fixed-position descendants, a stacking
+        /// context, its contents' overflow is ink overflow.
+        layout_contained: bool = false,
+        /// Paint containment (CSS Contain 2 §3.4): its contents are clipped to its
+        /// overflow clip edge (the host), the containing block of absolutely
+        /// positioned and fixed-position descendants, a stacking context.
+        paint_contained: bool = false,
+        /// The explicit intrinsic inner size of a size-contained box (CSS Sizing 4
+        /// §5.2 `contain-intrinsic-*`), in layout units; -1: none. Width applies with
+        /// size containment on the inline axis, height with it on both.
+        explicit_width: math.Unit = -1,
+        explicit_height: math.Unit = -1,
+        /// A grid container with size containment: its contained sizes are those of
+        /// its empty grid (its explicit tracks), which its layout gives.
+        sized_as_empty_grid: bool = false,
         /// The element skips its contents (CSS Contain 2 §4, `content-visibility:
         /// hidden`): size containment (`contain` = `size`) and layout, style and
         /// paint containment — an independent formatting context, the containing

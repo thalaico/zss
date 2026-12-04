@@ -284,7 +284,11 @@ fn layoutGridInner(
         // An `auto` height that `min-height` / `max-height` limits, or percentage
         // rows (§7.2.1: `auto` while the height depends on them, then resolved
         // against it): the rows are sized again for that height.
-        const used = solve.clampSize(grid_height, min_height, max_height);
+        // Size containment on both axes (CSS Contain 2 §3.1): the height of the
+        // empty grid — its explicit rows without items —, or the explicit intrinsic
+        // height (CSS Sizing 4 §5.2).
+        const content = if (info.contain != .size) grid_height else if (info.explicit_height >= 0) info.explicit_height else try emptyRowsExtent(&g);
+        const used = solve.clampSize(content, min_height, max_height);
         if (used != grid_height or listHasPercentage(g.list(.row)) or listHasPercentage(g.autoList(.row))) {
             const again = try makeTracks(&g, .row, used);
             try sizeTracks(&g, .row, again, .{ .definite = used });
@@ -455,6 +459,17 @@ fn usedSizes(allocator: Allocator, tracks: []const Track) ![]Unit {
 
 /// The min-content and max-content inline sizes of the content box of grid container
 /// `index` (§5.2): its columns sized under each constraint.
+/// The extent of the rows of the grid without its items (CSS Contain 2 §3.1): the
+/// explicit rows sized under a max-content constraint.
+fn emptyRowsExtent(g: *const Grid) !Unit {
+    var empty = g.*;
+    empty.items = &.{};
+    try placeItems(&empty);
+    const rows = try makeTracks(&empty, .row, null);
+    try sizeTracks(&empty, .row, rows, .max_content);
+    return tracksExtent(&empty, .row, rows);
+}
+
 pub fn intrinsicInlineSizes(
     layout: *Layout,
     subtree: Subtree.View,
@@ -471,7 +486,8 @@ pub fn intrinsicInlineSizes(
 
 fn intrinsicInner(g: *Grid, skip: Subtree.Size) !intrinsic.Sizes {
     g.resolveGaps(null, null);
-    try collectItems(g, skip);
+    // Size containment on the inline axis (CSS Contain 2 §3.1): the grid as if empty.
+    if (g.info.contain == .normal) try collectItems(g, skip);
     neutralizePercentInlineLimits(g);
     // §7.2.3.2: the width is indefinite here; a definite `max-width` or `min-width`
     // gives the number of repetitions.

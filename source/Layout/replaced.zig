@@ -36,19 +36,51 @@ const default_height_px: f32 = 150;
 /// `aspect`: the computed `aspect-ratio`; the preferred ratio is the natural one
 /// unless a `<ratio>` without `auto` replaces it (CSS Sizing 4 §4.1; its sizes are
 /// taken as content-box sizes here, whatever `box-sizing` says).
+/// The natural dimensions of a replaced element, in layout units (as floats).
+pub const Natural = struct {
+    w: ?f32 = null,
+    h: ?f32 = null,
+    ratio: ?f32 = null,
+};
+
+/// The natural dimensions of replaced element `node` whose box has `flags`. Under
+/// size containment (CSS Contain 2 §3.1 "sizing as if empty") the element has a
+/// natural width and height of zero and no natural aspect ratio on the contained
+/// axes, or its explicit intrinsic size there (CSS Sizing 4 §5.2). Measured in
+/// Chromium: `<img style="contain: size; width: 100px">` is 100×0, with
+/// `aspect-ratio: 1/1` 100×100, with `contain-intrinsic-size: 30px 15px` 30×15.
+pub fn natural(env: *const zss.Environment, node: NodeId, flags: zss.BoxTree.Subtree.IntrinsicFlags) Natural {
+    const upp: f32 = @floatFromInt(units_per_pixel);
+    var result: Natural = .{
+        .w = if (env.getNodeProperty(.natural_width, node)) |w| w * upp else null,
+        .h = if (env.getNodeProperty(.natural_height, node)) |h| h * upp else null,
+    };
+    switch (flags.contain) {
+        .normal => {
+            result.ratio = env.getNodeProperty(.natural_ratio, node) orelse blk: {
+                const w = result.w orelse break :blk null;
+                const h = result.h orelse break :blk null;
+                break :blk if (w > 0 and h > 0) w / h else null;
+            };
+        },
+        .inline_size, .size => {
+            result.w = @floatFromInt(@max(0, flags.explicit_width));
+            if (flags.contain == .size) result.h = @floatFromInt(@max(0, flags.explicit_height));
+        },
+    }
+    return result;
+}
+
 pub fn applyNaturalSize(env: *const zss.Environment, node: NodeId, sizes: *BlockUsedSizes, width_auto: bool, stretch_width: ?Unit, aspect: zss.values.types.AspectRatio) void {
     switch (env.getNodeProperty(.replaced, node)) {
         .no, .unsized_image => return,
         .object => {},
     }
     const upp: f32 = @floatFromInt(units_per_pixel);
-    const natural_w: ?f32 = if (env.getNodeProperty(.natural_width, node)) |w| w * upp else null;
-    const natural_h: ?f32 = if (env.getNodeProperty(.natural_height, node)) |h| h * upp else null;
-    const natural_ratio: ?f32 = env.getNodeProperty(.natural_ratio, node) orelse blk: {
-        const w = natural_w orelse break :blk null;
-        const h = natural_h orelse break :blk null;
-        break :blk if (w > 0 and h > 0) w / h else null;
-    };
+    const nat = natural(env, node, sizes.intrinsic);
+    const natural_w = nat.w;
+    const natural_h = nat.h;
+    const natural_ratio = nat.ratio;
     const ratio: ?f32 = aspect.preferred(natural_ratio);
     // A ratio that is not the natural one: kept for a later width (`heightForWidth`).
     const replaced_ratio: ?f32 = if (ratio != null and (natural_ratio == null or ratio.? != natural_ratio.?)) ratio else null;
@@ -163,7 +195,7 @@ pub fn applyNaturalSize(env: *const zss.Environment, node: NodeId, sizes: *Block
         w = std.math.clamp(if (ratio) |r| h * r else natural_w orelse default_width_px * upp, min_w, max_w);
     } else {
         w = @floatFromInt(sizes.get(.inline_size).?);
-        h = @floatFromInt(heightForWidth(env, node, sizes.get(.inline_size).?, sizes.min_block_size, sizes.max_block_size, replaced_ratio));
+        h = @floatFromInt(heightForWidth(env, node, sizes.intrinsic, sizes.get(.inline_size).?, sizes.min_block_size, sizes.max_block_size, replaced_ratio));
         if (replaced_ratio) |r| sizes.intrinsic.ratio = .{ .value = r };
         // Laid out again at another width (a grid area, a flex item's size), the
         // height follows (`relayout.relayoutContent`).
@@ -188,15 +220,11 @@ pub fn applyNaturalSize(env: *const zss.Environment, node: NodeId, sizes: *Block
 /// `width`: the width divided by the natural ratio; else the natural height; else
 /// 150px — within the min/max heights.
 /// `preferred`: a preferred aspect ratio that replaces the natural one.
-pub fn heightForWidth(env: *const zss.Environment, node: NodeId, width: Unit, min_block_size: Unit, max_block_size: Unit, preferred: ?f32) Unit {
+pub fn heightForWidth(env: *const zss.Environment, node: NodeId, flags: zss.BoxTree.Subtree.IntrinsicFlags, width: Unit, min_block_size: Unit, max_block_size: Unit, preferred: ?f32) Unit {
     const upp: f32 = @floatFromInt(units_per_pixel);
-    const natural_w: ?f32 = if (env.getNodeProperty(.natural_width, node)) |nw| nw * upp else null;
-    const natural_h: ?f32 = if (env.getNodeProperty(.natural_height, node)) |nh| nh * upp else null;
-    const ratio: ?f32 = preferred orelse env.getNodeProperty(.natural_ratio, node) orelse blk: {
-        const nw = natural_w orelse break :blk null;
-        const nh = natural_h orelse break :blk null;
-        break :blk if (nw > 0 and nh > 0) nw / nh else null;
-    };
+    const nat = natural(env, node, flags);
+    const natural_h = nat.h;
+    const ratio: ?f32 = preferred orelse nat.ratio;
     const min_h: f32 = @floatFromInt(min_block_size);
     const max_h: f32 = @max(min_h, units(max_block_size));
     const w: f32 = @floatFromInt(width);
@@ -208,15 +236,12 @@ pub fn heightForWidth(env: *const zss.Environment, node: NodeId, width: Unit, mi
 /// axis (its min-content and max-content sizes are one): from its definite content
 /// height `block_size` through its ratio (`preferred`, else the natural one); else
 /// the natural width; else the natural height through the ratio; else 300px.
-pub fn contentInlineSize(env: *const zss.Environment, node: NodeId, block_size: ?Unit, preferred: ?f32) Unit {
+pub fn contentInlineSize(env: *const zss.Environment, node: NodeId, flags: zss.BoxTree.Subtree.IntrinsicFlags, block_size: ?Unit, preferred: ?f32) Unit {
     const upp: f32 = @floatFromInt(units_per_pixel);
-    const natural_w: ?f32 = if (env.getNodeProperty(.natural_width, node)) |w| w * upp else null;
-    const natural_h: ?f32 = if (env.getNodeProperty(.natural_height, node)) |h| h * upp else null;
-    const ratio: ?f32 = preferred orelse env.getNodeProperty(.natural_ratio, node) orelse blk: {
-        const w = natural_w orelse break :blk null;
-        const h = natural_h orelse break :blk null;
-        break :blk if (w > 0 and h > 0) w / h else null;
-    };
+    const nat = natural(env, node, flags);
+    const natural_w = nat.w;
+    const natural_h = nat.h;
+    const ratio: ?f32 = preferred orelse nat.ratio;
     const size: f32 = if (block_size != null and ratio != null)
         units(block_size.?) * ratio.?
     else
@@ -227,12 +252,13 @@ pub fn contentInlineSize(env: *const zss.Environment, node: NodeId, block_size: 
 /// The width replaced element `node` has when its width is `auto` and nothing else
 /// sizes it (CSS 2.1 §10.3.2): the natural width; else the natural height through
 /// the natural ratio; else 300px. Null when `node` is no sized replaced element.
-pub fn naturalWidth(env: *const zss.Environment, node: NodeId) ?Unit {
+pub fn naturalWidth(env: *const zss.Environment, node: NodeId, flags: zss.BoxTree.Subtree.IntrinsicFlags) ?Unit {
     if (env.getNodeProperty(.replaced, node) != .object) return null;
     const upp: f32 = @floatFromInt(units_per_pixel);
-    if (env.getNodeProperty(.natural_width, node)) |w| return zss.math.unitsFromFloat(@round(w * upp));
-    if (env.getNodeProperty(.natural_height, node)) |h| {
-        if (env.getNodeProperty(.natural_ratio, node)) |ratio| return zss.math.unitsFromFloat(@round(h * ratio * upp));
+    const nat = natural(env, node, flags);
+    if (nat.w) |w| return zss.math.unitsFromFloat(@round(w));
+    if (nat.h) |h| {
+        if (nat.ratio) |ratio| return zss.math.unitsFromFloat(@round(h * ratio));
     }
     return zss.math.unitsFromFloat(default_width_px * upp);
 }

@@ -231,7 +231,7 @@ fn relayoutContentAuto(layout: *Layout, subtree: Subtree.View, subtree_id: Subtr
     // the new width (CSS 2.1 §10.6.2).
     if (subtree.items(.intrinsic)[index].replaced_auto_height) {
         if (subtree.items(.node)[index]) |node| {
-            setContentHeight(subtree, index, replaced.heightForWidth(layout.inputs.env, node, content_w, subtree.items(.min_block_size)[index], subtree.items(.max_block_size)[index], if (subtree.items(.intrinsic)[index].ratio.value != 0) subtree.items(.intrinsic)[index].ratio.value else null));
+            setContentHeight(subtree, index, replaced.heightForWidth(layout.inputs.env, node, subtree.items(.intrinsic)[index], content_w, subtree.items(.min_block_size)[index], subtree.items(.max_block_size)[index], if (subtree.items(.intrinsic)[index].ratio.value != 0) subtree.items(.intrinsic)[index].ratio.value else null));
         }
         return;
     }
@@ -408,8 +408,9 @@ fn positioningEdge(subtree: Subtree.View, index: Subtree.Size) Unit {
 /// Set an `auto` content height, limited by `min-height` / `max-height`
 /// (CSS 2.1 §10.7); a relayout recomputes the height from the content.
 fn setAutoHeight(subtree: Subtree.View, index: Subtree.Size, content_height: Unit) void {
-    // Size containment on the block axis: the height of a box without content.
-    const height = if (subtree.items(.intrinsic)[index].contain == .size) 0 else content_height;
+    // Size containment on the block axis: the height of a box without content, or its
+    // explicit intrinsic height (CSS Sizing 4 §5.2).
+    const height = if (subtree.items(.intrinsic)[index].contain == .size) flow.containedHeight(subtree.items(.intrinsic)[index], content_height) else content_height;
     setContentHeight(subtree, index, solve.clampSize(height, subtree.items(.min_block_size)[index], subtree.items(.max_block_size)[index]));
 }
 

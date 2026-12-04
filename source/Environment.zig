@@ -144,6 +144,14 @@ container_name_lists: std.ArrayListUnmanaged([]const u8) = .empty,
 container_name_list_ids: std.StringHashMapUnmanaged(u32) = .empty,
 /// The document's query containers as of its last layout (`zss.containers`).
 containers: zss.containers.Map = .{},
+/// The last remembered sizes of elements (CSS Sizing 4 §5.2.1): content-box width and
+/// height in layout units, by node. The host records them at ResizeObserver timing
+/// and keeps them across layouts; an element with `contain-intrinsic-*: auto` that
+/// skips its contents takes them as its explicit intrinsic inner size.
+last_remembered: std.AutoHashMapUnmanaged(NodeId, [2]zss.math.Unit) = .empty,
+/// A declaration with `contain-intrinsic-*: auto` was parsed: the host has sizes to
+/// remember (§5.2.1). Never reset by a parse without one.
+uses_contain_intrinsic_auto: bool = false,
 font_family_list_ids: std.StringHashMapUnmanaged(u32) = .empty,
 /// The math-function values (calc(), min(), ...) that did not fold to a
 /// plain length or percentage at parse time.
@@ -373,6 +381,7 @@ pub fn deinit(env: *Environment) void {
     env.container_name_lists.deinit(env.allocator);
     env.container_name_list_ids.deinit(env.allocator);
     env.containers.deinit(env.allocator);
+    env.last_remembered.deinit(env.allocator);
     env.font_family_list_ids.deinit(env.allocator);
     env.calc.deinit(env.allocator);
     {

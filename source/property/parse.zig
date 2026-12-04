@@ -561,6 +561,56 @@ pub fn @"content-visibility"(ctx: *Context, declaration_index: Ast.Index) ?Retur
     return .{ .box_style = .{ .content_visibility = .{ .declared = value } } };
 }
 
+pub fn contain(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.contain) {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.contain(ctx) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .box_style = .{ .contain = .{ .declared = value } } };
+}
+
+pub fn @"contain-intrinsic-width"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"contain-intrinsic-width") {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.containIntrinsicSize(ctx) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .box_style = .{ .contain_intrinsic_width = .{ .declared = value } } };
+}
+
+pub fn @"contain-intrinsic-height"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"contain-intrinsic-height") {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.containIntrinsicSize(ctx) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .box_style = .{ .contain_intrinsic_height = .{ .declared = value } } };
+}
+
+/// The logical longhands, mapped to the physical ones for a horizontal writing mode
+/// (the only one): inline size = width, block size = height.
+pub fn @"contain-intrinsic-inline-size"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"contain-intrinsic-inline-size") {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.containIntrinsicSize(ctx) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .box_style = .{ .contain_intrinsic_width = .{ .declared = value } } };
+}
+
+pub fn @"contain-intrinsic-block-size"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"contain-intrinsic-block-size") {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.containIntrinsicSize(ctx) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .box_style = .{ .contain_intrinsic_height = .{ .declared = value } } };
+}
+
+/// `contain-intrinsic-size` (CSS Sizing 4 §5.2): `[ auto? [ none | <length [0,∞]> ] ]{1,2}`
+/// — the width, then the height (the width again if omitted).
+pub fn @"contain-intrinsic-size"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"contain-intrinsic-size") {
+    ctx.initDecl(declaration_index);
+    const w = values.parse.containIntrinsicSize(ctx) orelse return null;
+    const h = if (ctx.empty()) w else values.parse.containIntrinsicSize(ctx) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .box_style = .{
+        .contain_intrinsic_width = .{ .declared = w },
+        .contain_intrinsic_height = .{ .declared = h },
+    } };
+}
+
 pub fn @"container-type"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"container-type") {
     ctx.initDecl(declaration_index);
     const value = values.parse.containerType(ctx) orelse return null;
@@ -1913,6 +1963,30 @@ pub fn @"row-gap"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"ro
     const value = values.parse.gap(ctx) orelse return null;
     if (!ctx.empty()) return null;
     return .{ .box_style = .{ .row_gap = .{ .declared = value } } };
+}
+
+// CSS Box Alignment 3 §8.4: `grid-gap`, `grid-row-gap` and `grid-column-gap` are legacy
+// name aliases of `gap`, `row-gap` and `column-gap`.
+pub fn @"grid-gap"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"grid-gap") {
+    ctx.initDecl(declaration_index);
+    const row_value = values.parse.gap(ctx) orelse return null;
+    const col_value = values.parse.gap(ctx) orelse row_value;
+    if (!ctx.empty()) return null;
+    return .{ .box_style = .{ .column_gap = .{ .declared = col_value }, .row_gap = .{ .declared = row_value } } };
+}
+
+pub fn @"grid-row-gap"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"grid-row-gap") {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.gap(ctx) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .box_style = .{ .row_gap = .{ .declared = value } } };
+}
+
+pub fn @"grid-column-gap"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"grid-column-gap") {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.gap(ctx) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .box_style = .{ .column_gap = .{ .declared = value } } };
 }
 
 pub fn content(ctx: *Context, declaration_index: Ast.Index, env: *@import("../zss.zig").Environment) !?ReturnType(.content) {

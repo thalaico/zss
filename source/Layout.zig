@@ -1,7 +1,7 @@
 const Layout = @This();
 
 const std = @import("std");
-const solve = @import("Layout/solve.zig");
+pub const solve = @import("Layout/solve.zig");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 

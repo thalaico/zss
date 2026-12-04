@@ -359,6 +359,9 @@ pub const BoxStyle = struct {
     container_type: types.ContainerType,
     container_name: types.ContainerNames,
     content_visibility: types.ContentVisibility,
+    contain: types.Contain,
+    contain_intrinsic_width: types.ContainIntrinsicSize,
+    contain_intrinsic_height: types.ContainIntrinsicSize,
 
     pub const initial_values = BoxStyle{
         .display = .@"inline",
@@ -388,6 +391,9 @@ pub const BoxStyle = struct {
         .container_type = .normal,
         .container_name = .none,
         .content_visibility = .visible,
+        .contain = .none,
+        .contain_intrinsic_width = .{},
+        .contain_intrinsic_height = .{},
     };
 };
 

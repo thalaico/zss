@@ -698,7 +698,7 @@ fn mainLimits(f: *Flex, item: *Item) void {
             // width gives it through the ratio; a specified height caps it.
             const node = subtree.items(.node)[box].?;
             const preferred: ?f32 = if (flags.ratio.value != 0) flags.ratio.value else null;
-            const content = replaced_layout.heightForWidth(layout.inputs.env, node, bo.content_size.w, subtree.items(.min_block_size)[box], max_h, preferred) +| item.edges;
+            const content = replaced_layout.heightForWidth(layout.inputs.env, node, flags, bo.content_size.w, subtree.items(.min_block_size)[box], max_h, preferred) +| item.edges;
             item.min = @min(@min(content, bo.border_size.h), item.max);
         } else if (flags.height_auto) {
             // The content size suggestion: the min-content height, which is the
@@ -768,11 +768,7 @@ fn replacedMinimum(f: *Flex, item: *const Item) Unit {
     const node = subtree.items(.node)[box].?;
     const flags = subtree.items(.intrinsic)[box];
     const bo = subtree.items(.box_offsets)[box];
-    const ratio: ?f32 = if (flags.ratio.value != 0) flags.ratio.value else env.getNodeProperty(.natural_ratio, node) orelse blk: {
-        const w = env.getNodeProperty(.natural_width, node) orelse break :blk null;
-        const h = env.getNodeProperty(.natural_height, node) orelse break :blk null;
-        break :blk if (w > 0 and h > 0) w / h else null;
-    };
+    const ratio: ?f32 = if (flags.ratio.value != 0) flags.ratio.value else replaced_layout.natural(env, node, flags).ratio;
     const height_definite = if (layout.computer.committedValue(.box_gen, .content_height, node)) |sizes| sizes.height != .auto else false;
     const min_h = subtree.items(.min_block_size)[box];
     const max_h = subtree.items(.max_block_size)[box];
@@ -787,7 +783,7 @@ fn replacedMinimum(f: *Flex, item: *const Item) Unit {
     else if (height_definite and ratio != null)
         through(bo.content_size.h, ratio.?)
     else
-        replaced_layout.naturalWidth(env, node) orelse 0;
+        replaced_layout.naturalWidth(env, node, flags) orelse 0;
     if (ratio) |r| {
         if (max_h != infinity) content = @min(content, through(max_h, r));
         if (min_h > 0) content = @max(content, through(min_h, r));
@@ -998,8 +994,8 @@ pub fn firstBaseline(layout: *Layout, subtree: Subtree.View, index: Subtree.Size
             return firstBaseline(layout, view, 0);
         },
         .block => {
-            // CSS Contain 2 §3.3: a layout containment box has no baseline.
-            if (subtree.items(.intrinsic)[index].skips_contents) return null;
+            // CSS Contain 2 §3.2 item 7: a layout containment box has no baseline.
+            if (subtree.items(.intrinsic)[index].layout_contained) return null;
             const bo = subtree.items(.box_offsets)[index];
             const end = index + subtree.items(.skip)[index];
             var child = index + 1;

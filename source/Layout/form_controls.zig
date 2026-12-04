@@ -15,6 +15,13 @@
 //! - `<select>` (menulist): content width = ceil(widest option text) + the
 //!   arrow area, height = line height + 2.
 //!
+//! Under size containment (CSS Contain 2 §3.1, CSS Sizing 4 §5.2) an explicit
+//! intrinsic size (`contain-intrinsic-*`) is the content box size on its axis, for
+//! every kind; without one, a menulist under `contain: size` is sized as an empty
+//! one (the arrow area wide), while text controls keep their sizes (they come from
+//! `size` / `cols` / `rows`, not from content) — Chromium measured, also that
+//! `contain: inline-size` alone keeps a menulist's option width.
+//!
 //! The sizes replace `auto` `width`/`height` only — an author size wins —
 //! and are content-box sizes, so the UA stylesheet's padding and border add
 //! to them (Chromium's controls are `box-sizing: border-box` for *specified*
@@ -31,6 +38,7 @@ const Layout = zss.Layout;
 const BoxGen = Layout.BoxGen;
 const BlockUsedSizes = BoxGen.BlockUsedSizes;
 const solve = @import("./solve.zig");
+const flow = @import("./flow.zig");
 
 /// Chromium reserves its non-overlay vertical scrollbar in a textarea's
 /// intrinsic width (measured: 16px at 100% zoom on Linux).
@@ -188,6 +196,9 @@ pub fn applyIntrinsicSizes(layout: *Layout, node: NodeId, sizes: *BlockUsedSizes
     if (sizes.get(.inline_size) != null and !sizes.was_auto_inline_size and sizes.get(.block_size) != null) return;
 
     const font = controlFont(layout, node) orelse return;
+    // Size containment: the computer is on `node` at every caller.
+    const containment = flow.containmentOf(&layout.computer);
+    const explicit = flow.explicitSizes(&layout.computer, containment);
     const font_props = font.props;
     const font_size_px = font.size_px;
     const fonts = layout.inputs.fonts;
@@ -214,10 +225,14 @@ pub fn applyIntrinsicSizes(layout: *Layout, node: NodeId, sizes: *BlockUsedSizes
         .select => {
             fonts.setFontSizeVariant(handle, font_props.font_weight, font_props.font_style, font_size_px);
             const hb_font = fonts.getVariant(handle, font_props.font_weight, font_props.font_style);
-            width_px = @ceil(widestOptionWidth(env, node, hb_font)) + select_arrow_area_px;
+            const options: f32 = if (containment.size == .size) 0 else @ceil(widestOptionWidth(env, node, hb_font));
+            width_px = options + select_arrow_area_px;
             height_px = line_height_px + select_block_padding_px;
         },
     }
+    const upp: f32 = @floatFromInt(zss.math.units_per_pixel);
+    if (explicit[0] >= 0) width_px = @as(f32, @floatFromInt(explicit[0])) / upp;
+    if (explicit[1] >= 0) height_px = @as(f32, @floatFromInt(explicit[1])) / upp;
 
     // A block-level control's `width: auto` has already been filled in with
     // the containing block's width by `adjustWidthAndMargins`; the flag says

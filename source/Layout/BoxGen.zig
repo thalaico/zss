@@ -100,6 +100,11 @@ pub const GridContainerInfo = struct {
     /// `align-items` / `justify-items` (CSS Box Alignment 3 §6.1, §6.2).
     align_items: zss.values.types.AlignItems = .normal,
     justify_items: zss.values.types.AlignItems = .normal,
+    /// Size containment (CSS Contain 2 §3.1): the grid is sized as an empty grid —
+    /// its explicit tracks without items — on the contained axes, or by its explicit
+    /// intrinsic height (CSS Sizing 4 §5.2; -1: none).
+    contain: zss.values.types.ContainerType = .normal,
+    explicit_height: math.Unit = -1,
 };
 
 pub const FlexContainerKey = struct {
@@ -789,7 +794,7 @@ pub fn registerFloatLeaf(box_gen: *BoxGen) void {
 fn fitContentWidth(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id, index: Subtree.Size, skip: Subtree.Size, sizes: *BlockUsedSizes, available: math.Unit) void {
     // (The box's flags reach the subtree when it is finished: inline-size
     // containment is read from `sizes`.)
-    const content: intrinsic.Sizes = if (sizes.intrinsic.contain != .normal) .{} else intrinsic.contentBoxSizes(layout, subtree, subtree_id, index, skip);
+    const content: intrinsic.Sizes = if (sizes.intrinsic.contain != .normal) intrinsic.containedSizes(layout, subtree, subtree_id, index, index + skip, sizes.intrinsic) else intrinsic.contentBoxSizes(layout, subtree, subtree_id, index, skip);
     // CSS Sizing 3 §3.2: `min-content` / `max-content` take that size; `auto` and
     // `fit-content` are the shrink-to-fit width. (`setValue` clamps: the limits
     // that are keywords come with `sizing.settleInline`.)
@@ -918,7 +923,7 @@ pub fn popFlowBlock(
             // the available width whenever a line was wrapped.) `min-content` /
             // `max-content` take that size (CSS Sizing 3 §3.2).
             const available = block_info.stf_available orelse break :blk flow.solveUsedWidth(aw, block_info.sizes.min_inline_size, block_info.sizes.max_inline_size);
-            const content: intrinsic.Sizes = if (block_info.sizes.intrinsic.contain != .normal) .{} else intrinsic.contentBoxSizes(layout, subtree, box_gen.currentSubtree(), block.index, block.skip);
+            const content: intrinsic.Sizes = if (block_info.sizes.intrinsic.contain != .normal) intrinsic.containedSizes(layout, subtree, box_gen.currentSubtree(), block.index, block.index + block.skip, block_info.sizes.intrinsic) else intrinsic.contentBoxSizes(layout, subtree, box_gen.currentSubtree(), block.index, block.skip);
             const fit = switch (block_info.sizes.intrinsic.width) {
                 .min_content => content.min,
                 .max_content => content.max,
@@ -1325,14 +1330,16 @@ fn setDataBlock(
     margins.bottom = used.margin_block_end;
 }
 
-/// CSS Overflow 3 §3.3: is `node` the element whose `overflow` the viewport
-/// takes — the root, or the body element (a `body` child of the root) when
-/// the root's computed overflow is visible?
+/// CSS Overflow 3 §3.1.4: is `node` the element whose `overflow` the viewport
+/// takes — the root, or the body element (the first `body` child of an `html`
+/// root) when the root's computed overflow is visible and no containment is
+/// active on either (CSS Contain 2 §2, `propagatingBody`)?
 fn propagatesOverflowToViewport(layout: *Layout, node: NodeId) bool {
     const env = layout.inputs.env;
     const parent = node.parent(env) orelse return true;
     if (parent.parent(env) != null) return false;
-    if (!env.nodeTagEql(node, "body")) return false;
+    const body = propagatingBody(layout, parent) orelse return false;
+    if (body.value != node.value) return false;
     const root_bgc = layout.computer.box_gen_stage.nodes[@intCast(parent.value)];
     const root_bs = root_bgc.box_style orelse return true;
     const computed_root, _ = solve.boxStyle(root_bs, .root, false);
@@ -1416,25 +1423,95 @@ fn writeBlockCosmetic(
     }
 
     // Resolve backgrounds (needs box_offsets which are now set by setDataBlock).
-    if (bgc.background_color) |bg_color| {
-        const bg_clip = bgc.background_clip orelse return;
-        const bg = bgc.background orelse return;
-        const box_offsets_ptr = &subtree.items(.box_offsets)[index];
-        const borders_ptr = &subtree.items(.borders)[index];
-        const background_ptr = &subtree.items(.background)[index];
-        try resolveBlockBackgrounds(
-            layout,
-            box_offsets_ptr,
-            borders_ptr,
-            used_color,
-            font_size_px,
-            layout.computer.resolvedRootFontSizePx(.box_gen),
-            bg_color,
-            bg_clip,
-            bg,
-            background_ptr,
-        );
-    }
+    try writeBlockBackground(layout, subtree, index, node);
+}
+
+/// The background of the block of element `node` (CSS Backgrounds 3 §3), from the
+/// values of the element `backgroundSource` names, resolved against this block's
+/// boxes; none when it names none.
+pub fn writeBlockBackground(layout: *Layout, subtree: Subtree.View, index: Subtree.Size, node: NodeId) !void {
+    const background_ptr = &subtree.items(.background)[index];
+    const source = backgroundSource(layout, node) orelse {
+        background_ptr.* = .{};
+        return;
+    };
+    const entry = layout.computer.box_gen_stage.nodes[@intCast(source.value)];
+    const color = entry.color orelse return;
+    const bg_color = entry.background_color orelse return;
+    const bg_clip = entry.background_clip orelse return;
+    const bg = entry.background orelse return;
+    _, const used_color = solve.colorProperty(color);
+    try resolveBlockBackgrounds(
+        layout,
+        &subtree.items(.box_offsets)[index],
+        &subtree.items(.borders)[index],
+        used_color,
+        if (entry.font) |f| f.font_size.px_val() else 16.0,
+        layout.computer.resolvedRootFontSizePx(.box_gen),
+        bg_color,
+        bg_clip,
+        bg,
+        background_ptr,
+    );
+}
+
+/// The element whose background values the block of element `node` takes (CSS
+/// Backgrounds 3 §2.11.2): for the root element, the body element's when the root is
+/// an `html` element whose `background-image` is `none` and `background-color`
+/// transparent ("the used value of background on the root element is the computed
+/// value of the body's"); for that body element, none ("its used value is as if
+/// initial"); itself otherwise. CSS Contain 2 §2: when any containment is active on
+/// the `html` or the body element, nothing is propagated from the body.
+/// (The root's background is the canvas background: the host paints it over the
+/// whole canvas, §2.11.1.)
+pub fn backgroundSource(layout: *Layout, node: NodeId) ?NodeId {
+    const env = layout.inputs.env;
+    const parent = node.parent(env) orelse {
+        const body = propagatingBody(layout, node) orelse return node;
+        return if (transparentBackground(layout, node)) body else node;
+    };
+    if (parent.parent(env) != null) return node;
+    const body = propagatingBody(layout, parent) orelse return node;
+    if (body.value == node.value and body.group == node.group and transparentBackground(layout, parent)) return null;
+    return node;
+}
+
+/// The body element whose background root element `root` may take (CSS Backgrounds 3
+/// §2.11.2: the first `body` child of an `html` root), unless containment is active
+/// on either (CSS Contain 2 §2).
+pub fn propagatingBody(layout: *Layout, root: NodeId) ?NodeId {
+    const env = layout.inputs.env;
+    if (!env.nodeTagEql(root, "html")) return null;
+    var child = root.firstChild(env);
+    const body = while (child) |ch| : (child = ch.nextSibling(env)) {
+        if (env.nodeTagEql(ch, "body")) break ch;
+    } else return null;
+    if (containmentActive(layout, root, .root) or containmentActive(layout, body, .not_root)) return null;
+    return body;
+}
+
+/// Whether any containment is active on element `node` (CSS Contain 2 §2: `contain`,
+/// or what `content-visibility` and `container-type` turn on).
+fn containmentActive(layout: *Layout, node: NodeId, comptime place: enum { root, not_root }) bool {
+    const entry = layout.computer.box_gen_stage.nodes[@intCast(node.value)];
+    const specified = entry.box_style orelse return false;
+    const computed, _ = solve.boxStyle(specified, switch (place) {
+        .root => .root,
+        .not_root => .not_root,
+    }, false);
+    const c = zss.values.types.Containment.of(computed.display, false, specified.contain, specified.container_type, specified.content_visibility);
+    return c.size != .normal or c.layout or c.style or c.paint;
+}
+
+/// `background-image: none` on every layer and a transparent `background-color`.
+fn transparentBackground(layout: *Layout, node: NodeId) bool {
+    const entry = layout.computer.box_gen_stage.nodes[@intCast(node.value)];
+    const bg = entry.background orelse return true;
+    for (bg.image) |image| if (image != .none) return false;
+    const bg_color = entry.background_color orelse return true;
+    const color = entry.color orelse return true;
+    _, const used_color = solve.colorProperty(color);
+    return solve.color(bg_color.color, used_color).a == 0;
 }
 
 fn solveInsetsRelative(

@@ -162,9 +162,6 @@ pub const BoxSizing = enum {
     border_box,
 };
 
-/// `container-type` (CSS Conditional 5 §5.1): `normal`, or the axes the element is a
-/// query container for container size queries on. `inline_size` and `size` apply size
-/// containment on those axes and make the box an independent formatting context.
 /// `content-visibility` (CSS Contain 2 §4). `auto` is not parsed: whether an
 /// element is relevant to the user is not computed yet.
 pub const ContentVisibility = enum {
@@ -174,6 +171,125 @@ pub const ContentVisibility = enum {
     hidden,
 };
 
+/// `contain` (CSS Contain 2 §2; `inline-size`: CSS Contain 3 §3.2): the containment the
+/// element's own value asks for. What `content-visibility` and `container-type` add is
+/// not part of it (§2: they do not change the computed value); the box takes the union
+/// (`Layout/flow.zig containmentOf`).
+pub const Contain = packed struct(u8) {
+    size: SizeAxes = .none,
+    layout: bool = false,
+    style: bool = false,
+    paint: bool = false,
+    _: u3 = 0,
+
+    /// Size containment and the axes it is on.
+    pub const SizeAxes = enum(u2) { none, inline_size, size };
+
+    pub const none: Contain = .{};
+    /// §2 `strict`: size, layout, paint and style containment.
+    pub const strict: Contain = .{ .size = .size, .layout = true, .style = true, .paint = true };
+    /// §2 `content`: all containment but size.
+    pub const content: Contain = .{ .layout = true, .style = true, .paint = true };
+
+    pub fn eql(a: Contain, b: Contain) bool {
+        return @as(u8, @bitCast(a)) == @as(u8, @bitCast(b));
+    }
+};
+
+/// The containment a box of computed `display` has (CSS Contain 2 §3): what `contain`
+/// asks for, what `content-visibility: hidden` adds (§4: all four, where size
+/// containment can apply) and what `container-type` adds (CSS Conditional 5 §5.1: size
+/// containment on its axes, style containment, an independent formatting context),
+/// each type left out where it has no effect:
+/// - none of them without a principal box (`contents`, `none`; §3);
+/// - size containment not on a table, an internal table box or a non-atomic inline
+///   box (§3.1; a caption takes it);
+/// - layout and paint containment not on an internal table box other than a cell, nor
+///   on a non-atomic inline box (§3.2, §3.4; a table and a cell take them).
+/// The single place these rules live: layout (`Layout/flow.zig`), counters and the
+/// host's painting order read it.
+pub const Containment = struct {
+    /// Size containment and its axes.
+    size: ContainerType = .normal,
+    layout: bool = false,
+    style: bool = false,
+    paint: bool = false,
+    /// `content-visibility: hidden` applies: the contents are skipped (§4).
+    skips: bool = false,
+
+    /// `replaced`: the element is a replaced element — with `display: inline` an atomic
+    /// inline-level box (CSS Display 3 §2.4), which every type applies to.
+    pub fn of(display_in: Display, replaced: bool, contain: Contain, container_type: ContainerType, content_visibility: ContentVisibility) Containment {
+        const display: Display = if (replaced and display_in == .@"inline") .inline_block else display_in;
+        const principal = switch (display) {
+            .contents, .none => false,
+            else => true,
+        };
+        if (!principal) return .{};
+        const size_ok = ContainerType.size.containment(display) == .size;
+        const layout_ok = switch (display) {
+            .@"inline", .table_row, .table_row_group, .table_header_group, .table_footer_group, .table_column_group, .table_column => false,
+            else => true,
+        };
+        const skips = content_visibility == .hidden and size_ok;
+        const own_size: ContainerType = if (!size_ok) .normal else switch (contain.size) {
+            .none => .normal,
+            .inline_size => .inline_size,
+            .size => .size,
+        };
+        const query = container_type.containment(display);
+        const size: ContainerType = if (skips or own_size == .size or query == .size)
+            .size
+        else if (own_size == .inline_size or query == .inline_size)
+            .inline_size
+        else
+            .normal;
+        return .{
+            .size = size,
+            .layout = skips or (contain.layout and layout_ok),
+            .style = skips or contain.style or query != .normal,
+            .paint = skips or (contain.paint and layout_ok),
+            .skips = skips,
+        };
+    }
+
+    /// The box establishes an independent formatting context: layout or paint
+    /// containment (§3.2 item 1, §3.4 item 4), or a size query container (CSS
+    /// Conditional 5 §5.1). Size containment alone does not (measured: a child's
+    /// margin collapses through a `contain: size` box in Chromium).
+    /// The box is the containing block of its absolutely positioned and fixed-position
+    /// descendants (§3.2 item 4, §3.4 item 2).
+    pub fn positionedContainingBlock(c: Containment) bool {
+        return c.layout or c.paint;
+    }
+
+    /// The box is a stacking context (§3.2 item 5, §3.4 item 3).
+    pub fn stackingContext(c: Containment) bool {
+        return c.layout or c.paint;
+    }
+};
+
+/// One axis of `contain-intrinsic-size` (CSS Sizing 4 §5.2): `auto? [ none | <length
+/// [0,∞]> ]`. The length keeps its font-relative units (resolved at layout against the
+/// element's font size, CSS Values 4 §6.1).
+pub const ContainIntrinsicSize = struct {
+    /// `auto`: the last remembered size, if the element has one and skips its
+    /// contents (§5.2.1), else the length.
+    auto: bool = false,
+    length: Value = .none,
+
+    pub const Value = union(enum) {
+        none,
+        px: f32,
+        em: f32,
+        rem: f32,
+        calc: Calc,
+    };
+};
+
+/// `container-type` (CSS Conditional 5 §5.1): `normal`, or the axes the element is a
+/// query container for container size queries on. `inline_size` and `size` apply size
+/// containment on those axes and make the box an independent formatting context.
 pub const ContainerType = enum {
     normal,
     inline_size,

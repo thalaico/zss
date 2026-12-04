@@ -147,9 +147,10 @@ pub fn blockElement(box_gen: *BoxGen, node: NodeId, inner_block: BoxStyle.InnerB
                 if (computer.getComputedValue(.box_gen, .box_style)) |computed_style| {
                     if (computed_style.display == .flow_root) info.is_bfc = true;
                 } else if (box_style_specified.display == .flow_root) info.is_bfc = true;
-                // CSS Conditional 5 §5.1: a size query container establishes an
-                // independent formatting context.
-                if (sizes.intrinsic.contain != .normal) {
+                // CSS Contain 2 §3.2 / §3.4: layout and paint containment establish an
+                // independent formatting context; CSS Conditional 5 §5.1: so does a
+                // size query container. Size containment alone does not.
+                if (sizes.intrinsic.layout_contained or sizes.intrinsic.paint_contained or queryContainer(computer)) {
                     info.is_bfc = true;
                 }
             }
@@ -200,6 +201,9 @@ pub fn setupContainer(box_gen: *BoxGen, inner_block: BoxStyle.InnerBlock, box_st
             .align_items = box_style_specified.align_items,
             .justify_items = box_style_specified.justify_items,
         };
+        const c = containmentOf(computer);
+        info.grid.contain = c.size;
+        info.grid.explicit_height = explicitSizes(computer, c)[1];
     }
 }
 
@@ -524,8 +528,7 @@ pub fn solveAllSizesIn(
     var sizes: BlockUsedSizes = undefined;
     sizes.was_auto_inline_size = false;
     sizes.intrinsic = intrinsicFlags(computer.env, specified_sizes);
-    sizes.intrinsic.contain = containment(computer);
-    sizes.intrinsic.skips_contents = skipsContents(computer);
+    setContainment(computer, &sizes.intrinsic);
     sizes.percent_width = percentWidth(computer.env, specified_sizes);
     sizes.specified_margins = specifiedMargins(computer.env, specified_sizes);
     const env = computer.env;
@@ -1276,34 +1279,81 @@ pub fn solveUsedWidth(width: Unit, min_width: Unit, max_width: Unit) Unit {
     return solve.clampSize(width, min_width, max_width);
 }
 
-/// `width`: the used content width (a ratio-dependent height follows it, CSS
-/// Sizing 4 §4.2).
-/// The size containment `container-type` gives the box of the current node (CSS
-/// Conditional 5 §5.1), by its computed `display` (`ContainerType.containment`).
-/// An element that skips its contents (CSS Contain 2 §4, `content-visibility:
-/// hidden`) has size containment on both axes.
-pub fn containment(computer: *const StyleComputer) zss.values.types.ContainerType {
+/// The containment of the current node's box (`types.Containment.of`).
+pub fn containmentOf(computer: *const StyleComputer) zss.values.types.Containment {
     const specified = computer.getSpecifiedValue(.box_gen, .box_style);
-    if (specified.container_type == .normal and specified.content_visibility == .visible) return .normal;
+    if (specified.container_type == .normal and specified.content_visibility == .visible and specified.contain.eql(.none)) return .{};
     const display = if (computer.getComputedValue(.box_gen, .box_style)) |computed| computed.display else specified.display;
-    if (specified.content_visibility == .hidden) return zss.values.types.ContainerType.size.containment(display);
-    return specified.container_type.containment(display);
+    const is_replaced = computer.env.getNodeProperty(.replaced, computer.current.node) != .no;
+    return .of(display, is_replaced, specified.contain, specified.container_type, specified.content_visibility);
 }
 
-/// Whether the current node skips its contents (CSS Contain 2 §4 `hidden`; the
-/// property applies to elements for which size containment can apply: not to a
-/// table, an internal table box or a non-atomic inline box).
-pub fn skipsContents(computer: *const StyleComputer) bool {
+/// Whether the current node is a size query container (CSS Conditional 5 §5.1): an
+/// independent formatting context.
+fn queryContainer(computer: *const StyleComputer) bool {
     const specified = computer.getSpecifiedValue(.box_gen, .box_style);
-    if (specified.content_visibility == .visible) return false;
+    if (specified.container_type == .normal) return false;
     const display = if (computer.getComputedValue(.box_gen, .box_style)) |computed| computed.display else specified.display;
-    return zss.values.types.ContainerType.size.containment(display) == .size;
+    const is_replaced = computer.env.getNodeProperty(.replaced, computer.current.node) != .no;
+    return specified.container_type.containment(if (is_replaced and display == .@"inline") .inline_block else display) != .normal;
+}
+
+/// Set the containment flags of the current node's box and, under size containment,
+/// its explicit intrinsic inner sizes (CSS Sizing 4 §5.2: the `contain-intrinsic-*`
+/// length; `auto` without a last remembered size is the length too).
+pub fn setContainment(computer: *const StyleComputer, flags: *BoxTree.Subtree.IntrinsicFlags) void {
+    const c = containmentOf(computer);
+    flags.contain = c.size;
+    flags.layout_contained = c.layout;
+    flags.paint_contained = c.paint;
+    flags.skips_contents = c.skips;
+    const explicit = explicitSizes(computer, c);
+    flags.explicit_width = explicit[0];
+    flags.explicit_height = explicit[1];
+    const box_style = computer.getSpecifiedValue(.box_gen, .box_style);
+    flags.sized_as_empty_grid = c.size != .normal and switch (box_style.display) {
+        .grid, .inline_grid => true,
+        else => false,
+    };
+}
+
+/// The explicit intrinsic inner width and height of the current node's box under
+/// containment `c` (CSS Sizing 4 §5.2), in layout units; -1 where there is none or
+/// the axis is not size-contained.
+pub fn explicitSizes(computer: *const StyleComputer, c: zss.values.types.Containment) [2]Unit {
+    var result: [2]Unit = .{ -1, -1 };
+    if (c.size == .normal) return result;
+    const box_style = computer.getSpecifiedValue(.box_gen, .box_style);
+    const font_px = computer.resolvedFontSizePx(.box_gen);
+    const root_px = computer.resolvedRootFontSizePx(.box_gen);
+    const upp: f32 = @floatFromInt(zss.math.units_per_pixel);
+    if (solve.containIntrinsicPx(computer.env, box_style.contain_intrinsic_width.length, font_px, root_px)) |px|
+        result[0] = zss.math.unitsFromFloat(px * upp);
+    if (c.size == .size) if (solve.containIntrinsicPx(computer.env, box_style.contain_intrinsic_height.length, font_px, root_px)) |px| {
+        result[1] = zss.math.unitsFromFloat(px * upp);
+    };
+    // CSS Sizing 4 §5.2 `auto`: an element that has a last remembered size and is
+    // skipping its contents takes it in that axis.
+    if (c.skips) if (computer.env.last_remembered.get(computer.current.node)) |remembered| {
+        if (box_style.contain_intrinsic_width.auto) result[0] = remembered[0];
+        if (box_style.contain_intrinsic_height.auto) result[1] = remembered[1];
+    };
+    return result;
+}
+
+/// The `auto` content height of a box with size containment on both axes (CSS
+/// Contain 2 §3.1): its explicit intrinsic height (CSS Sizing 4 §5.2); else that of
+/// the box without content — 0, or for a grid container the height of its empty grid,
+/// which its layout gave as `content_height`.
+pub fn containedHeight(flags: BoxTree.Subtree.IntrinsicFlags, content_height: Unit) Unit {
+    if (flags.explicit_height >= 0) return flags.explicit_height;
+    return if (flags.sized_as_empty_grid) content_height else 0;
 }
 
 pub fn solveUsedHeight(sizes: BlockUsedSizes, width: Unit, content_height: Unit) Unit {
     // Size containment on the block axis (CSS Contain 2 §3.1): the height of a box
-    // without content.
-    const auto_height = if (sizes.intrinsic.contain == .size) 0 else content_height;
+    // without content, or its explicit intrinsic height (CSS Sizing 4 §5.2).
+    const auto_height = if (sizes.intrinsic.contain == .size) containedHeight(sizes.intrinsic, content_height) else content_height;
     if (sizes.intrinsic.ratio.value != 0) return sizes.intrinsic.ratio.usedBlockSize(
         width,
         sizes.border_inline_start +| sizes.border_inline_end +| sizes.padding_inline_start +| sizes.padding_inline_end,

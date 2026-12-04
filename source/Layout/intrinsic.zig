@@ -47,6 +47,19 @@ const table = @import("./table.zig");
 const sizing = @import("./sizing.zig");
 const solve = @import("./solve.zig");
 
+/// The min- / max-content inline sizes of the content box of a box with size
+/// containment on the inline axis, whose subtree ends before `end`: its explicit
+/// intrinsic width when it has one (CSS Sizing 4 §5.2), else those of the box without
+/// content (CSS Contain 2 §3.1) — zero, for a grid container its empty grid's (its
+/// explicit tracks; measured: `grid-template-columns: 100px 60px` is 160px wide).
+pub fn containedSizes(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id, index: Subtree.Size, end: Subtree.Size, flags: zss.BoxTree.Subtree.IntrinsicFlags) Sizes {
+    if (flags.explicit_width >= 0) return .{ .min = flags.explicit_width, .max = flags.explicit_width };
+    if (layout.box_gen.grid_containers.getPtr(.{ .subtree_id = subtree_id, .block_idx = index })) |info| {
+        return @import("grid.zig").intrinsicInlineSizes(layout, subtree, subtree_id, index, end - index, info);
+    }
+    return .{};
+}
+
 pub const Sizes = struct {
     min: Unit = 0,
     max: Unit = 0,
@@ -109,7 +122,7 @@ pub fn blockBorderBoxSizes(layout: *Layout, subtree: Subtree.View, subtree_id: S
     // natural width, and the element is compressible: its min-content contribution
     // is that of a zero width.
     if (intrinsic.width == .percentage) if (subtree.items(.node)[index]) |node| {
-        if (@import("./replaced.zig").naturalWidth(layout.inputs.env, node)) |natural| return .{ .min = edges, .max = natural +| edges };
+        if (@import("./replaced.zig").naturalWidth(layout.inputs.env, node, intrinsic)) |natural| return .{ .min = edges, .max = natural +| edges };
     };
     // CSS 2.1 §10.4 / CSS Sizing 3 §5.2: `min-width` and `max-width` limit the
     // contributions of a box of automatic width too.
@@ -148,9 +161,9 @@ fn contentSizes(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id, 
 fn contentSizesTo(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id, index: Subtree.Size, end: Subtree.Size) Sizes {
     const box_tree = layout.box_tree.ptr;
     var result: Sizes = .{};
-    // Inline-size containment (CSS Contain 2 §3.1, from `container-type`): the
-    // intrinsic sizes of a box without content.
-    if (subtree.items(.intrinsic)[index].contain != .normal) return result;
+    // Inline-size containment (CSS Contain 2 §3.1): the intrinsic sizes of a box
+    // without content, or its explicit intrinsic width.
+    if (subtree.items(.intrinsic)[index].contain != .normal) return containedSizes(layout, subtree, subtree_id, index, end, subtree.items(.intrinsic)[index]);
     const skips = subtree.items(.skip);
     const types = subtree.items(.type);
     // CSS Grid 2 §5.2: the intrinsic sizes of a grid container are the sums of its

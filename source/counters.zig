@@ -194,11 +194,16 @@ const Walk = struct {
         // §4.5: an element that generates no box changes no counter.
         if (display != .contents) try w.applyCounters(node, &frame.counters, list_item, parent.mark, parent.floor);
         frame.mark = w.active.items.len;
-        // CSS Contain 2 §3.3 (an element that skips its contents, §4, has style
-        // containment; not one without a principal box, §3.3, nor one size
-        // containment cannot apply to, §4 "Applies to").
-        if (field(.box_style, "content_visibility", storage, types.ContentVisibility.visible) == .hidden and
-            types.ContainerType.size.containment(display) == .size) frame.floor = frame.mark;
+        // CSS Contain 2 §3.3: style containment scopes `counter-increment` and
+        // `counter-set` to the subtree (`types.Containment.of`: `contain: style`,
+        // `content-visibility: hidden`, a query container).
+        if (types.Containment.of(
+            display,
+            env.getNodeProperty(.replaced, node) != .no,
+            field(.box_style, "contain", storage, types.Contain.none),
+            field(.box_style, "container_type", storage, types.ContainerType.normal),
+            field(.box_style, "content_visibility", storage, types.ContentVisibility.visible),
+        ).style) frame.floor = frame.mark;
         if (list_item) if (w.wanted) |wanted| try w.marker(node, &frame, wanted);
         return frame;
     }

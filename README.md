@@ -42,6 +42,7 @@ area is measured against Chromium (ZenSurf's `tests/playwright/*-probe.cjs`, in
 | Fonts: `@font-face`, `unicode-range`, per-character matching, system font fallback (host hook `Fonts.system_fallback`; emoji presentation, bitmap strikes, used fonts' line metrics), variable weights, web-font loading states | Fonts 4 | `Fonts.zig`, `font_face.zig`, `Layout/inline.zig` |
 | Lists, `::marker`, counters, the predefined counter styles | Lists 3, Counter Styles 3 §6–§7 | `counters.zig`, `values/counter_styles.zig`, `Layout/markers.zig` |
 | `details` boxes (summary, `::details-content`), `content-visibility: hidden` | HTML §15.5.4, Contain 2 §4 | `details.zig`, `Environment.zig` (box order), `Layout/flow.zig` |
+| `contain` (size, inline-size, layout, style, paint), `contain-intrinsic-*` with the last remembered size, containment and body → viewport propagation | Contain 2 §2–§3, Contain 3, Sizing 4 §5.2 | `values/types.zig` `Containment`, `Layout/flow.zig`, `intrinsic.zig`, `replaced.zig`, `grid.zig` |
 | `::before` / `::after`, `display: contents` | Pseudo 4, Display 3 | `Environment.zig` |
 | Incremental work: restyle of what a change reaches, box reuse from the previous layout, paint-only changes in place | — (measured against full layouts) | `cascade.zig` `restyle`, `Layout/reuse.zig`, `Layout/relayout.zig` |
 

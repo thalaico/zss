@@ -153,6 +153,24 @@ fn repaintNode(layout: *Layout, node: NodeId) !void {
         .inline_box => |b| @import("inline.zig").writeInlineBoxCosmetic(layout, tree.getIfc(b.ifc_id), b.index, node),
         .text => {},
     }
+    // The root and the body element share a background (CSS Backgrounds 3 §2.11.2:
+    // `BoxGen.backgroundSource`): a change of either one's values rewrites both.
+    const other = blk: {
+        const parent = node.parent(env) orelse break :blk BoxGen.propagatingBody(layout, node);
+        if (parent.parent(env) != null) break :blk null;
+        const body = BoxGen.propagatingBody(layout, parent) orelse break :blk null;
+        break :blk if (body.value == node.value) parent else null;
+    } orelse return;
+    const other_ref = switch (tree.node_to_generated_box.get(other) orelse return) {
+        .block_ref => |r| r,
+        else => return,
+    };
+    const view = tree.getSubtree(other_ref.subtree).view();
+    if (view.items(.type)[other_ref.index] != .block) return;
+    const old_images = view.items(.background)[other_ref.index].images;
+    defer keepImageList(tree, old_images, &view.items(.background)[other_ref.index].images);
+    layout.computer.current = .{ .node = other, .cascaded_values = env.cascade_db.getStorage(other) orelse &.{} };
+    try BoxGen.writeBlockBackground(layout, view, other_ref.index, other);
 }
 
 /// The paint fields of an element's block (`BoxGen.writeBlockCosmetic`'s
@@ -169,23 +187,10 @@ fn repaintBlock(layout: *Layout, ref: BlockRef, node: NodeId) !void {
     if (!view.items(.collapsed_borders)[ref.index]) {
         if (entry.border_colors) |bc| view.items(.border_colors)[ref.index] = solve.borderColors(bc, used_color);
     }
-    if (entry.background_color) |bg_color| {
-        if (entry.background_clip) |bg_clip| if (entry.background) |bg| {
-            const old_images = view.items(.background)[ref.index].images;
-            defer keepImageList(tree, old_images, &view.items(.background)[ref.index].images);
-            try BoxGen.resolveBlockBackgrounds(
-                layout,
-                &view.items(.box_offsets)[ref.index],
-                &view.items(.borders)[ref.index],
-                used_color,
-                if (entry.font) |f| f.font_size.px_val() else 16.0,
-                layout.computer.resolvedRootFontSizePx(.box_gen),
-                bg_color,
-                bg_clip,
-                bg,
-                &view.items(.background)[ref.index],
-            );
-        };
+    {
+        const old_images = view.items(.background)[ref.index].images;
+        defer keepImageList(tree, old_images, &view.items(.background)[ref.index].images);
+        try BoxGen.writeBlockBackground(layout, view, ref.index, node);
     }
     // The IFCs of its own content (anonymous blocks among its children).
     const types = view.items(.type);
@@ -373,6 +378,13 @@ pub fn tryReuse(box_gen: *BoxGen, node: NodeId, box_style: BoxTree.BoxStyle) !bo
     const layout = box_gen.getLayout();
     const state = &layout.reuse_state;
     if (!state.active) return false;
+    // The body element's background depends on the root's (CSS Backgrounds 3
+    // §2.11.2, `BoxGen.backgroundSource`), and the root's on the body's values,
+    // which only a visit of the body brings up to date.
+    {
+        const env = layout.inputs.env;
+        if (node.parent(env)) |parent| if (parent.parent(env) == null and env.nodeTagEql(node, "body")) return false;
+    }
     const inc = layout.incremental.?;
     if (node.value >= inc.blocked.len or inc.blocked[node.value]) return false;
     if (box_style.position != .static) return false;
@@ -495,7 +507,7 @@ fn selfContainedIfcCount(previous: *const BoxTree, view: Subtree.View, index: Su
             if (!(inside_cb or i < cb_until)) return null;
             holds_out_of_flow.* = true;
         }
-        if (cbs[i] or view.items(.intrinsic)[i].transformed or view.items(.intrinsic)[i].skips_contents) cb_until = @max(cb_until, i + skips[i]);
+        if (cbs[i] or view.items(.intrinsic)[i].transformed or view.items(.intrinsic)[i].layout_contained or view.items(.intrinsic)[i].paint_contained) cb_until = @max(cb_until, i + skips[i]);
         switch (types[i]) {
             .block => {},
             .ifc_container => ifcs += 1,
