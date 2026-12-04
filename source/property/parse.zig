@@ -2150,6 +2150,13 @@ pub fn animation(ctx: *Context, declaration_index: Ast.Index, env: *Environment)
     } };
 }
 
+// --- CSS Backgrounds 3 §6.1 ---
+
+pub fn @"box-shadow"(ctx: *Context, declaration_index: Ast.Index, env: *Environment) !?ReturnType(.@"box-shadow") {
+    const value = (try values.parse.boxShadow(ctx, declaration_index, env)) orelse return null;
+    return .{ .box_shadow = .{ .box_shadow = .{ .declared = value } } };
+}
+
 // --- CSS Transforms 1 / 2 ---
 
 pub fn transform(ctx: *Context, declaration_index: Ast.Index, env: *Environment) !?ReturnType(.transform) {

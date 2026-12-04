@@ -3299,6 +3299,63 @@ fn transformArguments(ctx: *Context, name: TransformName) ?types.TransformFuncti
     return f;
 }
 
+/// `none | <shadow>#` (CSS Backgrounds 3 §6.1), the whole declaration: `.none`, an
+/// interned list, or null when it is not valid. `<shadow> = <color>? && [<length>{2}
+/// <length [0,∞]>? <length>?] && inset?`.
+pub fn boxShadow(ctx: *Context, declaration_index: Ast.Index, env: *Environment) !?types.BoxShadow {
+    ctx.initDecl(declaration_index);
+    if (keyword(ctx, bool, &.{.{ "none", true }}) != null) {
+        return if (ctx.empty()) .none else null;
+    }
+    ctx.initDeclList(declaration_index) orelse return null;
+    var shadows: std.ArrayListUnmanaged(types.Shadow) = .empty;
+    defer shadows.deinit(env.allocator);
+    while (ctx.nextListItem()) |_| {
+        var color_value: ?types.Color = null;
+        var inset = false;
+        var lengths: [4]types.Length = .{ .{ .px = 0 }, .{ .px = 0 }, .{ .px = 0 }, .{ .px = 0 } };
+        var length_count: usize = 0;
+        while (true) {
+            if (!inset and keyword(ctx, bool, &.{.{ "inset", true }}) != null) {
+                inset = true;
+                continue;
+            }
+            // The lengths are one group: two to four in a row.
+            if (length_count == 0) if (length(ctx, types.Length)) |first| {
+                lengths[0] = first;
+                length_count = 1;
+                while (length_count < 4) : (length_count += 1) {
+                    lengths[length_count] = length(ctx, types.Length) orelse break;
+                }
+                if (length_count < 2) return null;
+                continue;
+            };
+            if (color_value == null) if (color(ctx)) |v| {
+                color_value = v;
+                continue;
+            };
+            break;
+        }
+        if (length_count == 0) return null;
+        ctx.endListItem() orelse return null;
+        // The blur radius is non-negative.
+        const blur_negative = switch (lengths[2]) {
+            inline else => |v| v < 0,
+        };
+        if (blur_negative) return null;
+        try shadows.append(env.allocator, .{
+            .color = color_value orelse .current_color,
+            .x = lengths[0],
+            .y = lengths[1],
+            .blur = lengths[2],
+            .spread = lengths[3],
+            .inset = inset,
+        });
+    }
+    if (shadows.items.len == 0) return null;
+    return .{ .list = .{ .list = try env.internShadowList(.{ .shadows = shadows.items }) } };
+}
+
 const identity16 = [16]f32{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
 
 /// `none | <transform-list>` (Transforms 1 §3) up to the end of the value: `.none`,

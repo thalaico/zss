@@ -536,7 +536,9 @@ fn MultiValueHeader(comptime group: groups.Tag) type {
             var byte_range_start = byteRangeStart(header, field_enum_values[0], importance);
             inline for (group.fields(), 0..) |field, field_index| {
                 const count = counts[field_index];
-                const byte_range_end = byte_range_start + @sizeOf(field.type) * count.num;
+                // `count.num` is a u6: widen it before the product (four 16-byte
+                // background positions are 64 bytes — a panic in the cascade).
+                const byte_range_end = byte_range_start + @sizeOf(field.type) * @as(usize, count.num);
                 defer byte_range_start = std.mem.alignForward(usize, byte_range_end, max_alignment);
 
                 const dest_field = &@field(dest, field.name);

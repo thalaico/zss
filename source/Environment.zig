@@ -69,6 +69,8 @@ url_texts: std.AutoHashMapUnmanaged(UrlId, []const u8) = .empty,
 url_text_images: std.StringHashMapUnmanaged(zss.Images.Handle) = .empty,
 /// Every gradient a declaration named, once each (by its canonical text).
 gradients: std.StringHashMapUnmanaged(*const zss.values.types.Gradient) = .empty,
+/// Interned `box-shadow` lists (`internShadowList`).
+shadow_lists: std.StringHashMapUnmanaged(*const zss.values.types.ShadowList) = .empty,
 /// Interned transform lists (`internTransformList`).
 transform_lists: std.StringHashMapUnmanaged(*const zss.values.types.TransformList) = .empty,
 /// Grid identifiers (line and area names): `grid_idents.items[id - 1]` is the name of
@@ -280,6 +282,15 @@ pub fn deinit(env: *Environment) void {
             env.allocator.free(entry.key_ptr.*);
         }
         env.gradients.deinit(env.allocator);
+    }
+    {
+        var it = env.shadow_lists.iterator();
+        while (it.next()) |entry| {
+            env.allocator.free(entry.value_ptr.*.shadows);
+            env.allocator.destroy(entry.value_ptr.*);
+            env.allocator.free(entry.key_ptr.*);
+        }
+        env.shadow_lists.deinit(env.allocator);
     }
     {
         var it = env.transform_lists.iterator();
@@ -773,6 +784,39 @@ pub fn internGradient(env: *Environment, gradient: zss.values.types.Gradient) !*
     errdefer env.allocator.free(stops);
     const copy = try env.allocator.create(zss.values.types.Gradient);
     copy.* = .{ .repeating = gradient.repeating, .direction = gradient.direction, .stops = stops };
+    entry.key_ptr.* = owned_key;
+    entry.value_ptr.* = copy;
+    return copy;
+}
+
+/// The environment's copy of the shadow list `list` (as `internGradient`).
+pub fn internShadowList(env: *Environment, list: zss.values.types.ShadowList) !*const zss.values.types.ShadowList {
+    var key: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer key.deinit(env.allocator);
+    const w = key.writer(env.allocator);
+    for (list.shadows) |s| {
+        switch (s.color) {
+            .rgba => |v| try w.print("c{x}", .{v}),
+            .current_color => try w.writeAll("cc"),
+            .transparent => try w.writeAll("ct"),
+        }
+        for ([_]zss.values.types.Length{ s.x, s.y, s.blur, s.spread }) |l| switch (l) {
+            inline else => |v, tag| try w.print(" {s}{x}", .{ @tagName(tag), @as(u32, @bitCast(v)) }),
+        };
+        try w.print(" {};", .{s.inset});
+    }
+    const entry = try env.shadow_lists.getOrPut(env.allocator, key.items);
+    if (entry.found_existing) {
+        key.deinit(env.allocator);
+        return entry.value_ptr.*;
+    }
+    errdefer env.shadow_lists.removeByPtr(entry.key_ptr);
+    const owned_key = try key.toOwnedSlice(env.allocator);
+    errdefer env.allocator.free(owned_key);
+    const shadows = try env.allocator.dupe(zss.values.types.Shadow, list.shadows);
+    errdefer env.allocator.free(shadows);
+    const copy = try env.allocator.create(zss.values.types.ShadowList);
+    copy.* = .{ .shadows = shadows };
     entry.key_ptr.* = owned_key;
     entry.value_ptr.* = copy;
     return copy;

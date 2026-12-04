@@ -1155,6 +1155,36 @@ pub const TransformFunction = union(enum) {
     skew: [2]f32,
 };
 
+/// One `<shadow>` of `box-shadow` (CSS Backgrounds 3 §6.1): `<color>? &&
+/// [<length>{2} <length [0,∞]>? <length>?] && inset?`. An omitted color is
+/// `currentcolor`, omitted lengths are 0.
+pub const Shadow = struct {
+    color: Color,
+    x: Length,
+    y: Length,
+    blur: Length,
+    spread: Length,
+    inset: bool,
+};
+
+/// The `<shadow>#` of a `box-shadow` value, front to back, interned by the
+/// environment (`internShadowList`).
+pub const ShadowList = struct {
+    shadows: []const Shadow,
+};
+
+/// The `box-shadow` property. As `Transform`, the computed value keeps the font
+/// sizes the list's `em` / `rem` lengths resolve against (computed value: "any
+/// <length> made absolute").
+pub const BoxShadow = union(enum) {
+    none,
+    list: struct {
+        list: *const ShadowList,
+        font_size: f32 = 0,
+        root_font_size: f32 = 0,
+    },
+};
+
 /// A <transform-list> (Transforms 1 §3), interned by the environment.
 pub const TransformList = struct {
     functions: []const TransformFunction,

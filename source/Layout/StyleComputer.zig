@@ -76,6 +76,7 @@ const BoxGenComputedValues = struct {
     grid_template: ?ComputedValues(.grid_template) = null,
     generated_content: ?ComputedValues(.generated_content) = null,
     transform: ?ComputedValues(.transform) = null,
+    box_shadow: ?ComputedValues(.box_shadow) = null,
     // Cosmetic groups (merged from CosmeticComputedValues to avoid second pass)
     border_colors: ?ComputedValues(.border_colors) = null,
     border_radii: ?ComputedValues(.border_radii) = null,
@@ -231,6 +232,8 @@ pub fn refreshPaintValues(sc: *StyleComputer, comptime stage: Stage, node: NodeI
     entry.background_clip = sc.getSpecifiedValueForElement(stage, .background_clip, node, cascaded);
     entry.background = sc.getSpecifiedValueForElement(stage, .background, node, cascaded);
     entry.opacity = sc.getSpecifiedValueForElement(stage, .opacity, node, cascaded);
+    const font_px: f32 = if (entry.font) |f| f.font_size.px_val() else 16;
+    entry.box_shadow = computeBoxShadow(sc.getSpecifiedValueForElement(stage, .box_shadow, node, cascaded), font_px, rootFontSizePx(stage, sc, node));
 }
 
 /// Whether this layout visited `node` (generated its boxes, or computed its
@@ -283,6 +286,13 @@ pub fn stageCosmeticValues(sc: *StyleComputer, comptime stage: Stage) void {
     if (cur.background_clip == null) cur.background_clip = sc.getSpecifiedValue(stage, .background_clip);
     if (cur.background == null) cur.background = sc.getSpecifiedValue(stage, .background);
     if (cur.opacity == null) cur.opacity = sc.getSpecifiedValue(stage, .opacity);
+    if (cur.box_shadow == null) {
+        const specified = sc.getSpecifiedValue(stage, .box_shadow);
+        cur.box_shadow = if (specified.box_shadow == .none)
+            specified
+        else
+            computeBoxShadow(specified, cur.font.?.font_size.px_val(), rootFontSizePx(stage, sc, sc.current.node));
+    }
     // Box generation reads it (a transformed box is a containing block for all
     // its descendants, CSS Transforms 1 §2).
     if (cur.transform == null) {
@@ -351,6 +361,21 @@ fn completeComputedValues(sc: *StyleComputer, comptime stage: Stage) void {
     // by the elements that declare it): who reads them resolves `em` / `rem`.
     if (cur.grid_template == null) cur.grid_template = sc.getSpecifiedValue(stage, .grid_template);
     if (cur.transform == null) cur.transform = computeTransform(sc.getSpecifiedValue(stage, .transform), font_px, root_px);
+    if (cur.box_shadow == null) cur.box_shadow = computeBoxShadow(sc.getSpecifiedValue(stage, .box_shadow), font_px, root_px);
+}
+
+/// CSS Backgrounds 3 §6.1: lengths made absolute. The list is shared by the elements
+/// that declare it: its value records the font sizes `em` / `rem` resolve against.
+pub fn computeBoxShadow(specified: SpecifiedValues(.box_shadow), font_px: f32, root_px: f32) ComputedValues(.box_shadow) {
+    var v = specified;
+    switch (v.box_shadow) {
+        .none => {},
+        .list => |*l| {
+            l.font_size = font_px;
+            l.root_font_size = root_px;
+        },
+    }
+    return v;
 }
 
 /// CSS Transforms 1 §3-§4, 2 §5: lengths made absolute. A transform list is shared by
@@ -774,6 +799,7 @@ fn specifiedToComputed(comptime stage: Stage, comptime group: groups.Tag, specif
             return resolveEmLengths(group, specified, sc.resolvedFontSizePxForNode(stage, node), rootFontSizePx(stage, sc, node));
         },
         .transform => return computeTransform(specified, sc.resolvedFontSizePxForNode(stage, node), rootFontSizePx(stage, sc, node)),
+        .box_shadow => return computeBoxShadow(specified, sc.resolvedFontSizePxForNode(stage, node), rootFontSizePx(stage, sc, node)),
         .border_radii => {
             var v = specified;
             const font_px = sc.resolvedFontSizePxForNode(stage, node);

@@ -1868,7 +1868,9 @@ pub fn classifyChange(env: *const Environment, change: *const Change) ChangeKind
             // animations read the new values and change what they animate.
             // `opacity` is a field of the element's box, read by the painter
             // only (no box, stacking context or geometry depends on it here).
-            .background_color, .background_clip, .background, .animation, .opacity => {},
+            // `box-shadow` is ink overflow only (§6.1.3: no effect on layout or
+            // scrollable overflow).
+            .background_color, .background_clip, .background, .animation, .opacity, .box_shadow => {},
             else => return .layout,
         };
     }
@@ -1884,7 +1886,7 @@ pub fn layoutChangeName(env: *const Environment, change: *const Change) ?[]const
     if (!eqlCustomProperties(&previous.custom_properties, &storage.custom_properties)) return "custom properties";
     inline for (comptime std.enums.values(zss.values.groups.Tag)) |tag| {
         if (!groupEql(tag, previous.group_map, storage.group_map)) switch (tag) {
-            .color, .border_colors, .background_color, .background_clip, .background, .animation, .opacity => {},
+            .color, .border_colors, .background_color, .background_clip, .background, .animation, .opacity, .box_shadow => {},
             else => return @tagName(tag),
         };
     }

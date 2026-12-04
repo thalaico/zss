@@ -34,6 +34,7 @@ pub const Tag = enum {
     generated_content,
     animation,
     transform,
+    box_shadow,
 
     fn Value(comptime tag: Tag) type {
         return switch (tag) {
@@ -57,6 +58,7 @@ pub const Tag = enum {
             .generated_content => GeneratedContent,
             .animation => Animation,
             .transform => Transform,
+            .box_shadow => BoxShadow,
         };
     }
 
@@ -82,6 +84,7 @@ pub const Tag = enum {
             .generated_content,
             .animation,
             .transform,
+            .box_shadow,
             => .not_inherited,
 
             .color,
@@ -112,6 +115,7 @@ pub const Tag = enum {
             .generated_content,
             .animation,
             .transform,
+            .box_shadow,
             => .single,
 
             .background_clip,
@@ -686,6 +690,15 @@ pub const GeneratedContent = struct {
 /// scale -> scale
 /// origin -> transform-origin
 /// box -> transform-box
+/// box_shadow -> box-shadow
+pub const BoxShadow = struct {
+    box_shadow: types.BoxShadow,
+
+    pub const initial_values = BoxShadow{
+        .box_shadow = .none,
+    };
+};
+
 pub const Transform = struct {
     transform: types.Transform,
     translate: types.Translate,
