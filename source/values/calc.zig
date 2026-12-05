@@ -419,8 +419,8 @@ const Parser = struct {
             .token_dimension => {
                 var children = index.children(p.ast);
                 const unit_index = children.nextSkipSpaces(p.ast) orelse return error.Invalid;
-                const number: f32 = index.extra(p.ast).number orelse
-                    @floatFromInt(index.extra(p.ast).integer orelse return error.Invalid);
+                // A dimension's extra is its number (null when it has none).
+                const number: f32 = index.extra(p.ast).number orelse return error.Invalid;
                 if (angleFactor(p.source_code, p.ast, unit_index)) |factor| return .{ .angle = number * factor };
                 const unit = unit_index.extra(p.ast).unit orelse return error.Invalid;
                 const linear: Linear = switch (unit) {

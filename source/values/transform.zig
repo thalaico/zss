@@ -190,12 +190,19 @@ pub const Context = struct {
 /// A <length-percentage> in px against `base` (the reference box's width or height).
 pub fn lengthPercentage(ctx: Context, v: types.LengthPercentage, base: f64) f64 {
     return switch (v) {
-        .px => |px| px,
-        .em => |em| @as(f64, em) * ctx.font_size,
-        .rem => |rem| @as(f64, rem) * ctx.root_font_size,
+        .px => |px| clampLength(px),
+        .em => |em| clampLength(@as(f64, em) * ctx.font_size),
+        .rem => |rem| clampLength(@as(f64, rem) * ctx.root_font_size),
         .percentage => |p| @as(f64, p.number) / 100.0 * base,
         .calc => |c| ctx.table.eval(c.id, if (c.font_size != 0) c.font_size else ctx.font_size, if (c.root_font_size != 0) c.root_font_size else ctx.root_font_size, @floatCast(base)) orelse 0,
     };
+}
+
+/// A computed length within the range layout units hold, as Blink clamps a `Length`
+/// (±(INT_MAX / 64 − 2) px, `ClampToCSSLengthRange`; measured: `translateX(1e10px)` is
+/// `matrix(1, 0, 0, 1, 3.35544e+07, 0)`).
+fn clampLength(px: f64) f64 {
+    return std.math.clamp(px, -33554429, 33554429);
 }
 
 /// The matrix of one transform function in a reference box of `w` × `h`.

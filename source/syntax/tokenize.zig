@@ -379,6 +379,7 @@ pub fn consumeNumericToken(source_code: []const u8, location: *Location) !Token 
                 .number = switch (value) {
                     .integer => |integer| if (integer) |int| @floatFromInt(int) else null,
                     .number => |number| number,
+                    .large_integer => |float| float,
                 },
                 .unit = unit,
                 .unit_location = @enumFromInt(unit_location),
@@ -394,6 +395,7 @@ pub fn consumeNumericToken(source_code: []const u8, location: *Location) !Token 
                 // reader that wants the fraction divides by 100 itself.
                 .integer => |integer| if (integer) |int| @as(Token.Float, @floatFromInt(int)) else null,
                 .number => |number| number,
+                .large_integer => |float| float,
             },
         };
     }
@@ -401,12 +403,17 @@ pub fn consumeNumericToken(source_code: []const u8, location: *Location) !Token 
     return switch (value) {
         .integer => |integer| .{ .token_integer = integer },
         .number => |number| .{ .token_number = number },
+        .large_integer => |float| .{ .token_integer = if (float > 0) std.math.maxInt(i32) else std.math.minInt(i32) },
     };
 }
 
 const ConsumeNumber = union(enum) {
     integer: ?i32,
     number: ?Token.Float,
+    /// An integer outside `i32`: still a number of type integer (CSS Syntax 3 §4.3.12).
+    /// An <integer> token takes it clamped to `i32` (as Blink clamps), a dimension or a
+    /// percentage its value (`9999999999px` was a dimension without a number).
+    large_integer: Token.Float,
 };
 
 const NumberBuffer = struct {
@@ -483,7 +490,12 @@ pub fn consumeNumber(source_code: []const u8, location: *Location) !ConsumeNumbe
     switch (number_type) {
         .integer => {
             if (is_negative) integral_part.negate();
-            const integer = integral_part.unwrap() catch return .{ .integer = null };
+            const integer = integral_part.unwrap() catch {
+                if (buffer.overflow()) return .{ .integer = null };
+                const float = std.fmt.parseFloat(Token.Float, buffer.slice()) catch return .{ .integer = null };
+                if (!std.math.isFinite(float)) return .{ .integer = null };
+                return .{ .large_integer = float };
+            };
             return .{ .integer = integer };
         },
         .number => {
@@ -499,6 +511,7 @@ pub fn consumeNumber(source_code: []const u8, location: *Location) !ConsumeNumbe
             }
             return .{ .number = float };
         },
+        .large_integer => unreachable, // not a type the digits are read as
     }
 }
 

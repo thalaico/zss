@@ -2040,8 +2040,8 @@ pub fn lineHeight(ctx: *Context) ?types.LineHeight {
         .token_dimension => {
             var children = item.index.children(ctx.ast);
             if (children.nextSkipSpaces(ctx.ast)) |unit_index| {
-                const number: f32 = item.index.extra(ctx.ast).number orelse
-                    @floatFromInt(item.index.extra(ctx.ast).integer orelse return null);
+                // A dimension's extra is its number (null when it has none).
+                const number: f32 = item.index.extra(ctx.ast).number orelse return null;
                 if (number < 0) return null;
                 switch (unit_index.extra(ctx.ast).unit orelse return null) {
                     .em => return .{ .em = number },
