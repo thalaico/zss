@@ -732,9 +732,21 @@ pub const GridTrackList = struct {
     repeated: []const GridTrackSize = &.{},
     trailing: []const GridTrackSize = &.{},
     names: []const LineName = &.{},
+    /// The integer `repeat()`s of the leading and trailing sections, expanded in
+    /// them: track sizing takes the tracks of one as sets (CSS Grid 2 §12 as Blink
+    /// runs it: a track written out is a repeater of its own).
+    repeats: []const Repeat = &.{},
 
     pub const AutoRepeat = enum(u8) { none, auto_fill, auto_fit };
     pub const Section = enum(u8) { leading, repeated, trailing };
+
+    /// `repeat(count, …)` of `size` tracks, from track `start` of `section`.
+    pub const Repeat = struct {
+        section: Section,
+        start: u16,
+        size: u16,
+        count: u16,
+    };
 
     /// A line name: the line `line` of `section` (0 is the line before the section's
     /// first track, the section's track count the line after its last). The last

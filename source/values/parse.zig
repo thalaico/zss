@@ -2772,12 +2772,14 @@ const GridTrackListBuilder = struct {
     allocator: Allocator,
     sections: [3]std.ArrayListUnmanaged(types.GridTrackSize) = .{ .empty, .empty, .empty },
     names: std.ArrayListUnmanaged(types.GridTrackList.LineName) = .empty,
+    repeats: std.ArrayListUnmanaged(types.GridTrackList.Repeat) = .empty,
     auto_repeat: types.GridTrackList.AutoRepeat = .none,
     section: types.GridTrackList.Section = .leading,
 
     fn deinit(b: *GridTrackListBuilder) void {
         for (&b.sections) |*section| section.deinit(b.allocator);
         b.names.deinit(b.allocator);
+        b.repeats.deinit(b.allocator);
     }
 
     fn current(b: *GridTrackListBuilder) *std.ArrayListUnmanaged(types.GridTrackSize) {
@@ -2806,6 +2808,7 @@ const GridTrackListBuilder = struct {
             .repeated = b.sections[1].items,
             .trailing = b.sections[2].items,
             .names = b.names.items,
+            .repeats = b.repeats.items,
         });
     }
 };
@@ -2859,6 +2862,12 @@ fn gridRepeat(ctx: *Context, env: *Environment, function: Ast.Index, builder: *G
         .integer => |n| {
             const room = types.grid_max_tracks -| builder.total();
             const repetitions = @min(n, room / tracks.len);
+            if (repetitions > 0) try builder.repeats.append(builder.allocator, .{
+                .section = builder.section,
+                .start = @intCast(builder.current().items.len),
+                .size = @intCast(tracks.len),
+                .count = @intCast(repetitions),
+            });
             for (0..repetitions) |_| {
                 const base = builder.current().items.len;
                 for (one.names.items) |name| try builder.names.append(builder.allocator, .{ .name = name.name, .section = builder.section, .line = @intCast(base + name.line) });

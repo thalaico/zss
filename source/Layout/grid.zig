@@ -75,6 +75,13 @@ const Track = struct {
     /// An empty track of `repeat(auto-fit, …)` (§7.2.3.2): zero wide, and its
     /// gutters collapse.
     collapsed: bool = false,
+    /// The number of tracks of a set (`TrackSets`): its sizes are those of all of
+    /// them together. A track is a set of one.
+    count: Unit = 1,
+    /// The used size reported as the resolved value of the track list (§7.2.6):
+    /// the size of its set divided by its count, truncated (Blink drops the
+    /// remainder there; layout keeps it, `TrackSets.expand`).
+    reported: Unit = 0,
 
     fn flex(self: Track) f32 {
         return switch (self.max) {
@@ -258,8 +265,7 @@ fn layoutGridInner(
 
     // §12.1 step 1: the columns.
     const columns = try makeTracks(&g, .column, container_width);
-    try sizeTracks(&g, .column, columns, .{ .definite = container_width });
-    if (stretchesTracks(info.justify_content)) stretchAutoTracks(&g, .column, columns, container_width);
+    _ = try sizeTracks(&g, .column, columns, .{ .definite = container_width }, if (stretchesTracks(info.justify_content)) container_width else null);
     const column_positions = try trackPositions(&g, .column, columns, container_width, info.justify_content, .none);
 
     // The items in their columns (§10.3): the grid area is the containing block.
@@ -280,11 +286,9 @@ fn layoutGridInner(
 
     // §12.1 step 2: the rows, from the heights the items have at those widths.
     const rows = try makeTracks(&g, .row, container_height);
-    try sizeTracks(&g, .row, rows, if (container_height) |h| .{ .definite = h } else .max_content);
-    var grid_height = tracksExtent(&g, .row, rows);
-    if (container_height) |h| {
-        if (stretchesTracks(info.align_content)) stretchAutoTracks(&g, .row, rows, h);
-    } else {
+    const row_stretch: ?Unit = if (container_height != null and stretchesTracks(info.align_content)) container_height.? else null;
+    var grid_height = try sizeTracks(&g, .row, rows, if (container_height) |h| .{ .definite = h } else .max_content, row_stretch);
+    if (container_height == null) {
         // An `auto` height that `min-height` / `max-height` limits, or percentage
         // rows (§7.2.1: `auto` while the height depends on them, then resolved
         // against it): the rows are sized again for that height.
@@ -295,8 +299,7 @@ fn layoutGridInner(
         const used = solve.clampSize(content, min_height, max_height);
         if (used != grid_height or listHasPercentage(g.list(.row)) or listHasPercentage(g.autoList(.row))) {
             const again = try makeTracks(&g, .row, used);
-            try sizeTracks(&g, .row, again, .{ .definite = used });
-            if (stretchesTracks(info.align_content)) stretchAutoTracks(&g, .row, again, used);
+            _ = try sizeTracks(&g, .row, again, .{ .definite = used }, if (stretchesTracks(info.align_content)) used else null);
             @memcpy(rows, again);
             // The container keeps that height (§7.2.1: the percentages resolve
             // against the size they were `auto` for); the rows may overflow it.
@@ -457,7 +460,7 @@ fn layoutGridInner(
 
 fn usedSizes(allocator: Allocator, tracks: []const Track) ![]Unit {
     const sizes = try allocator.alloc(Unit, tracks.len);
-    for (sizes, tracks) |*size, track| size.* = track.base;
+    for (sizes, tracks) |*size, track| size.* = track.reported;
     return sizes;
 }
 
@@ -470,7 +473,7 @@ fn emptyRowsExtent(g: *const Grid) !Unit {
     empty.items = &.{};
     try placeItems(&empty);
     const rows = try makeTracks(&empty, .row, null);
-    try sizeTracks(&empty, .row, rows, .max_content);
+    _ = try sizeTracks(&empty, .row, rows, .max_content, null);
     return tracksExtent(&empty, .row, rows);
 }
 
@@ -501,7 +504,7 @@ fn intrinsicInner(g: *Grid, skip: Subtree.Size) !intrinsic.Sizes {
     var result: [2]Unit = undefined;
     for ([_]Space{ .min_content, .max_content }, &result) |space, *size| {
         const columns = try makeTracks(g, .column, null);
-        try sizeTracks(g, .column, columns, space);
+        _ = try sizeTracks(g, .column, columns, space, null);
         size.* = tracksExtent(g, .column, columns);
     }
     return .{ .min = result[0], .max = result[1] };
@@ -973,7 +976,7 @@ fn gutterBefore(g: *const Grid, axis: Axis, tracks: []const Track, i: usize) Uni
 fn guttersIn(g: *const Grid, axis: Axis, tracks: []const Track, start: usize, end: usize) Unit {
     var visible: Unit = 0;
     for (tracks[start..end]) |track| {
-        if (!track.collapsed) visible += 1;
+        if (!track.collapsed) visible +|= track.count;
     }
     return if (visible > 1) g.gap(axis) *| (visible - 1) else 0;
 }
@@ -1142,7 +1145,7 @@ fn contribution(g: *const Grid, item: *const Item, axis: Axis, tracks: []const T
 fn limited(g: *const Grid, axis: Axis, tracks: []const Track, first: usize, span: usize, size: Unit, minimum: Unit) Unit {
     var sum: Unit = guttersIn(g, axis, tracks, first, first + span);
     for (tracks[first .. first + span]) |track| switch (track.max) {
-        .fixed => |max| sum +|= max,
+        .fixed => |max| sum +|= max *| track.count,
         // The argument of `fit-content()` is such a limit.
         else => sum +|= track.fit_content orelse return @max(size, minimum),
     };
@@ -1177,33 +1180,48 @@ const Phase = enum {
     }
 };
 
-fn sizeTracks(g: *Grid, axis: Axis, tracks: []Track, space: Space) !void {
-    if (tracks.len == 0) return;
+/// Sizes `tracks` (§12.3 – §12.8), and with `stretch` (the container's size in the
+/// axis) also stretches its `auto` tracks (§12.8). Returns the extent of the tracks
+/// before stretching.
+///
+/// The algorithm runs on track sets, as Blink runs it (`GridSizingTrackCollection`):
+/// the tracks are cut into ranges at the lines where an item starts or ends and at
+/// the edges of each repeater (a `repeat()`, the auto-repeat, the implicit tracks; a
+/// track written out is a repeater of its own), and a range has one set per track
+/// definition of its repeater. A set has the sizes of all of its tracks together,
+/// shares of free space are weighted by its track count, and a track is the size of
+/// its set divided by the count (measured, grid-layout-probe "track sets": the 12
+/// columns of `repeat(12, minmax(0, 1fr))` in 752px are 2602 units each, written out
+/// they are 2602, 2603, 2603, …). The items always cover whole ranges, so their
+/// areas keep the full size of the sets.
+fn sizeTracks(g: *Grid, axis: Axis, tracks: []Track, space: Space, stretch: ?Unit) !Unit {
+    if (tracks.len == 0) return 0;
+
+    const contributions = try g.arena.alloc(Contribution, g.items.len);
+    for (g.items, contributions) |*item, *out| out.* = contribution(g, item, axis, tracks);
+    const ts = try TrackSets.build(g, axis, tracks);
+    const sets = ts.sets;
+    const places = ts.places;
 
     // §12.4 Initialize track sizes.
-    for (tracks) |*track| {
-        track.base = switch (track.min) {
-            .fixed => |size| size,
+    for (sets) |*set| {
+        set.base = switch (set.min) {
+            .fixed => |size| size *| set.count,
             else => 0,
         };
-        track.limit = switch (track.max) {
-            .fixed => |size| size,
+        set.limit = switch (set.max) {
+            .fixed => |size| size *| set.count,
             else => infinity,
         };
-        if (track.limit < track.base) track.limit = track.base;
-        track.infinitely_growable = false;
+        if (set.limit < set.base) set.limit = set.base;
+        set.infinitely_growable = false;
     }
 
     // §12.5 Resolve intrinsic track sizes.
-    const contributions = try g.arena.alloc(Contribution, g.items.len);
-    for (g.items, contributions) |*item, *out| out.* = contribution(g, item, axis, tracks);
-
     // 2. The items that span one track.
-    for (g.items, contributions) |*item, c| {
-        const place = item.place(axis).*;
-        if (place.span != 1) continue;
-        const first: usize = @intCast(place.start.?);
-        const track = &tracks[first];
+    for (places, contributions) |place, c| {
+        if (place.tracks != 1) continue;
+        const track = &sets[place.start];
         // The items of a flexible track are taken with those that span one (step 4).
         if (track.isFlexible()) continue;
         switch (track.min) {
@@ -1213,7 +1231,7 @@ fn sizeTracks(g: *Grid, axis: Axis, tracks: []Track, space: Space) !void {
                 .definite => c.minimum,
                 // Under a min-content / max-content constraint: the limited
                 // min-content contribution.
-                .min_content, .max_content => limited(g, axis, tracks, first, 1, c.min_content, c.minimum),
+                .min_content, .max_content => limited(g, axis, sets, place.start, 1, c.min_content, c.minimum),
             }),
             .fixed, .fr => {},
         }
@@ -1229,41 +1247,196 @@ fn sizeTracks(g: *Grid, axis: Axis, tracks: []Track, space: Space) !void {
         if (track.limit < track.base) track.limit = track.base;
     }
 
-    // 3. The items that span several tracks, none of them flexible, by span.
+    // 3. The items that span several tracks, none of them flexible, by the number
+    //    of tracks they span (not of sets: Blink's `SpanSize`).
     var span: u32 = 2;
     while (true) {
         var next_span: ?u32 = null;
         var any = false;
-        for (g.items) |*item| {
-            const place = item.place(axis).*;
-            if (place.span < span or spansFlexible(tracks, place)) continue;
-            if (place.span == span) any = true else next_span = if (next_span) |n| @min(n, place.span) else place.span;
+        for (places) |place| {
+            if (place.tracks < span or spansFlexible(sets, place)) continue;
+            if (place.tracks == span) any = true else next_span = if (next_span) |n| @min(n, place.tracks) else place.tracks;
         }
-        if (any) try accommodate(g, axis, tracks, contributions, space, span, false);
+        if (any) try accommodate(g, axis, sets, places, contributions, space, span, false);
         span = next_span orelse break;
     }
     // 4. The items that span a flexible track, together: only the flexible tracks grow.
-    try accommodate(g, axis, tracks, contributions, space, 0, true);
+    try accommodate(g, axis, sets, places, contributions, space, 0, true);
 
     // 5. A growth limit that is still infinite is the base size.
-    for (tracks) |*track| {
-        if (track.limit == infinity) track.limit = track.base;
+    for (sets) |*set| {
+        if (set.limit == infinity) set.limit = set.base;
     }
 
     // §12.6 Maximize tracks.
-    try maximize(g, axis, tracks, space);
+    try maximize(g, axis, sets, space);
 
     // §12.7 Expand flexible tracks.
-    expandFlexible(g, axis, tracks, contributions, space);
+    expandFlexible(g, axis, sets, places, contributions, space);
+
+    const extent = tracksExtent(g, axis, sets);
+    if (stretch) |container| try stretchAutoTracks(g, axis, sets, container);
+    ts.expand(tracks);
+    return extent;
 }
+
+/// Where an item lies in the track sets: its first set, the number of sets and the
+/// number of tracks it spans.
+const SetPlace = struct {
+    start: usize,
+    span: usize,
+    tracks: u32,
+};
+
+const TrackSets = struct {
+    sets: []Track,
+    ranges: []const Range,
+    /// Per item of the grid.
+    places: []const SetPlace,
+
+    const Range = struct {
+        start: usize,
+        len: usize,
+        first_set: usize,
+        set_count: usize,
+    };
+
+    fn build(g: *Grid, axis: Axis, tracks: []const Track) !TrackSets {
+        const n = tracks.len;
+        const cut = try g.arena.alloc(bool, n + 1);
+        @memset(cut, false);
+        cut[0] = true;
+        cut[n] = true;
+        const first = g.before(axis);
+        const reps = g.repetitions(axis);
+        const l = g.list(axis);
+        const listed: usize = if (l) |list| list.trackCount(reps) else 0;
+        cut[@min(n, first)] = true;
+        cut[@min(n, first + listed)] = true;
+        cut[@min(n, first + g.explicitCount(axis))] = true;
+        if (l) |list| {
+            // Every line of the track list cuts, but the lines inside a repeater.
+            for (0..listed + 1) |i| cut[@min(n, first + i)] = true;
+            for (list.repeats) |r| {
+                const s = sectionStart(list, r.section, reps) + r.start;
+                for (s + 1..s + @as(usize, r.size) * r.count) |i| cut[@min(n, first + i)] = false;
+            }
+            if (list.auto_repeat != .none) {
+                const s = list.leading.len;
+                for (s + 1..s + list.repeated.len * reps) |i| cut[@min(n, first + i)] = false;
+            }
+        }
+        for (g.items) |*item| {
+            const place = item.place(axis).*;
+            const start: usize = @intCast(place.start.?);
+            cut[@min(n, start)] = true;
+            cut[@min(n, start + place.span)] = true;
+        }
+
+        var range_count: usize = 0;
+        for (cut[1..]) |c| {
+            if (c) range_count += 1;
+        }
+        const ranges = try g.arena.alloc(Range, range_count);
+        const range_of = try g.arena.alloc(u32, n);
+        var set_total: usize = 0;
+        {
+            var a: usize = 0;
+            var r: usize = 0;
+            for (1..n + 1) |b| {
+                if (!cut[b]) continue;
+                const size = repeaterSize(g, axis, l, listed, a);
+                ranges[r] = .{ .start = a, .len = b - a, .first_set = set_total, .set_count = @min(size, b - a) };
+                set_total += ranges[r].set_count;
+                @memset(range_of[a..b], @intCast(r));
+                r += 1;
+                a = b;
+            }
+        }
+        const sets = try g.arena.alloc(Track, set_total);
+        for (ranges) |range| {
+            const size = repeaterSize(g, axis, l, listed, range.start);
+            for (0..range.set_count) |i| {
+                // Set `i` has the definition of the range's track `i`: the repeater's
+                // definitions in order from the range's offset in it.
+                var set = tracks[range.start + i];
+                set.count = @intCast(range.len / size + @intFromBool(i < range.len % size));
+                if (set.fit_content) |fit| set.fit_content = fit *| set.count;
+                sets[range.first_set + i] = set;
+            }
+        }
+        const places = try g.arena.alloc(SetPlace, g.items.len);
+        for (g.items, places) |*item, *out| {
+            const place = item.place(axis).*;
+            const start: usize = @intCast(place.start.?);
+            const end = @min(n, start + place.span);
+            const first_range = ranges[range_of[start]];
+            const last_range = ranges[range_of[end - 1]];
+            out.* = .{
+                .start = first_range.first_set,
+                .span = last_range.first_set + last_range.set_count - first_range.first_set,
+                .tracks = @intCast(end - start),
+            };
+        }
+        return .{ .sets = sets, .ranges = ranges, .places = places };
+    }
+
+    /// The number of track definitions of the repeater that track `a` is in.
+    fn repeaterSize(g: *const Grid, axis: Axis, l: ?*const types.GridTrackList, listed: usize, a: usize) usize {
+        const first = g.before(axis);
+        if (a >= first and a - first < listed) {
+            const list = l.?;
+            const reps = g.repetitions(axis);
+            const i = a - first;
+            for (list.repeats) |r| {
+                const s = sectionStart(list, r.section, reps) + r.start;
+                if (i >= s and i < s + @as(usize, r.size) * r.count) return r.size;
+            }
+            if (list.auto_repeat != .none and i >= list.leading.len and i < list.leading.len + list.repeated.len * reps) return list.repeated.len;
+            return 1;
+        }
+        // The implicit tracks: `grid-auto-rows` / `-columns` is one repeater.
+        return if (g.autoList(axis)) |auto| @max(1, auto.leading.len) else 1;
+    }
+
+    fn sectionStart(list: *const types.GridTrackList, section: types.GridTrackList.Section, reps: usize) usize {
+        return switch (section) {
+            .leading => 0,
+            .repeated => list.leading.len,
+            .trailing => list.leading.len + list.repeated.len * reps,
+        };
+    }
+
+    /// The sizes of the tracks from those of their sets: each the size of its set
+    /// divided by its count, truncated; layout gives what that drops in a range to
+    /// its last track, so that a range keeps the size of its sets (Blink's set
+    /// offsets) — no item ends inside a range.
+    fn expand(ts: TrackSets, tracks: []Track) void {
+        for (ts.ranges) |range| {
+            const sets = ts.sets[range.first_set..][0..range.set_count];
+            var total: Unit = 0;
+            for (sets) |set| total +|= set.base;
+            var given: Unit = 0;
+            for (0..range.len) |j| {
+                const set = sets[j % sets.len];
+                const size = @divTrunc(set.base, set.count);
+                const track = &tracks[range.start + j];
+                track.base = size;
+                track.limit = if (set.limit == infinity) infinity else @divTrunc(set.limit, set.count);
+                track.reported = size;
+                given +|= size;
+            }
+            tracks[range.start + range.len - 1].base +|= total -| given;
+        }
+    }
+};
 
 fn maxLimit(limit: Unit, size: Unit) Unit {
     return if (limit == infinity) size else @max(limit, size);
 }
 
-fn spansFlexible(tracks: []const Track, place: AxisPlacement) bool {
-    const first: usize = @intCast(place.start.?);
-    for (tracks[first..@min(tracks.len, first + place.span)]) |track| {
+fn spansFlexible(sets: []const Track, place: SetPlace) bool {
+    for (sets[place.start..][0..place.span]) |track| {
         if (track.isFlexible()) return true;
     }
     return false;
@@ -1271,7 +1444,7 @@ fn spansFlexible(tracks: []const Track, place: AxisPlacement) bool {
 
 /// §12.5 steps 3 and 4: grow the tracks for the items of span `span` that cross no
 /// flexible track, or (`flexible`) for all items that cross one.
-fn accommodate(g: *Grid, axis: Axis, tracks: []Track, contributions: []const Contribution, space: Space, span: u32, flexible: bool) !void {
+fn accommodate(g: *Grid, axis: Axis, tracks: []Track, places: []const SetPlace, contributions: []const Contribution, space: Space, span: u32, flexible: bool) !void {
     const phases = [_]Phase{ .intrinsic_minimums, .content_minimums, .max_content_minimums, .intrinsic_maximums, .max_content_maximums };
     for (phases) |phase| {
         // An item that crosses a flexible track distributes to base sizes only.
@@ -1281,13 +1454,12 @@ fn accommodate(g: *Grid, axis: Axis, tracks: []Track, contributions: []const Con
             track.touched = false;
         }
         var any = false;
-        for (g.items, contributions) |*item, c| {
-            const place = item.place(axis).*;
+        for (places, contributions) |place, c| {
             if (flexible) {
                 if (!spansFlexible(tracks, place)) continue;
-            } else if (place.span != span or spansFlexible(tracks, place)) continue;
-            const first: usize = @intCast(place.start.?);
-            const spanned = tracks[first..@min(tracks.len, first + place.span)];
+            } else if (place.tracks != span or spansFlexible(tracks, place)) continue;
+            const first = place.start;
+            const spanned = tracks[first..][0..place.span];
             const size = switch (phase) {
                 .intrinsic_minimums => switch (space) {
                     .definite => c.minimum,
@@ -1366,7 +1538,7 @@ fn distribute(g: *Grid, axis: Axis, tracks: []Track, first: usize, count: usize,
     //    flexible tracks whose factors sum to at least one (§12.5 step 4).
     var flex_sum: f64 = 0;
     if (flexible) {
-        for (affected[0..n]) |track| flex_sum += track.flex();
+        for (affected[0..n]) |track| flex_sum += track.flex() * @as(f64, @floatFromInt(track.count));
     }
     extra = shareOut(affected[0..n], extra, if (flex_sum >= 1) flex_sum else null);
 
@@ -1446,14 +1618,21 @@ fn shareOut(targets: []*Track, extra_in: Unit, flex_sum: ?f64) Unit {
     std.mem.sort(*Track, targets, {}, lessRoom);
     var extra = extra_in;
     var flex_left: f64 = flex_sum orelse 0;
-    for (targets, 0..) |track, i| {
+    // A set's share is weighted by its track count; the last set takes what is left.
+    var count_left: i64 = 0;
+    for (targets) |track| count_left += track.count;
+    for (targets) |track| {
         if (extra <= 0) break;
         var share: Unit = if (flex_sum != null) blk: {
-            const factor: f64 = track.flex();
+            const factor: f64 = track.flex() * @as(f64, @floatFromInt(track.count));
             const part = if (flex_left > 0) @as(f64, @floatFromInt(extra)) * factor / flex_left else 0;
             flex_left -= factor;
             break :blk @min(extra, zss.math.unitsFromFloat(@as(f32, @floatCast(part))));
-        } else @divFloor(extra, @as(Unit, @intCast(targets.len - i)));
+        } else if (track.count >= count_left)
+            extra
+        else
+            @intCast(@divFloor(@as(i64, extra) * track.count, count_left));
+        count_left -= track.count;
         share = @min(share, track.room);
         track.incurred +|= share;
         if (track.room != infinity) track.room -= share;
@@ -1500,7 +1679,7 @@ fn findFrSize(g: *const Grid, axis: Axis, all: []const Track, first: usize, coun
         var flex_sum: f64 = 0;
         for (tracks, 0..) |track, i| {
             if (track.isFlexible() and !treat_inflexible.isSet(i)) {
-                flex_sum += track.flex();
+                flex_sum += track.flex() * @as(f64, @floatFromInt(track.count));
             } else leftover -= @floatFromInt(track.base);
         }
         if (flex_sum < 1) flex_sum = 1;
@@ -1508,7 +1687,7 @@ fn findFrSize(g: *const Grid, axis: Axis, all: []const Track, first: usize, coun
         var restart = false;
         for (tracks, 0..) |track, i| {
             if (!track.isFlexible() or treat_inflexible.isSet(i)) continue;
-            if (hypothetical * track.flex() < @as(f64, @floatFromInt(track.base))) {
+            if (hypothetical * track.flex() * @as(f64, @floatFromInt(track.count)) < @as(f64, @floatFromInt(track.base))) {
                 treat_inflexible.set(i);
                 restart = true;
             }
@@ -1518,7 +1697,7 @@ fn findFrSize(g: *const Grid, axis: Axis, all: []const Track, first: usize, coun
 }
 
 /// §12.7 Expand flexible tracks.
-fn expandFlexible(g: *const Grid, axis: Axis, tracks: []Track, contributions: []const Contribution, space: Space) void {
+fn expandFlexible(g: *const Grid, axis: Axis, tracks: []Track, places: []const SetPlace, contributions: []const Contribution, space: Space) void {
     var any = false;
     for (tracks) |track| {
         if (track.isFlexible()) any = true;
@@ -1534,17 +1713,14 @@ fn expandFlexible(g: *const Grid, axis: Axis, tracks: []Track, contributions: []
             var largest: f64 = 0;
             for (tracks) |track| {
                 if (!track.isFlexible()) continue;
-                const base: f64 = @floatFromInt(track.base);
+                // Per track of the set (spec over Chromium: Blink divides a set's
+                // base size by its flex factor clamped to at most its track count).
+                const base: f64 = @as(f64, @floatFromInt(track.base)) / @as(f64, @floatFromInt(track.count));
                 largest = @max(largest, if (track.flex() > 1) base / track.flex() else base);
             }
-            for (g.items, contributions) |*item, c| {
-                const place = switch (axis) {
-                    .column => item.column,
-                    .row => item.row,
-                };
+            for (places, contributions) |place, c| {
                 if (!spansFlexible(tracks, place)) continue;
-                const first: usize = @intCast(place.start.?);
-                largest = @max(largest, findFrSize(g, axis, tracks, first, @min(tracks.len, first + place.span) - first, c.max_content));
+                largest = @max(largest, findFrSize(g, axis, tracks, place.start, place.span, c.max_content));
             }
             break :blk largest;
         },
@@ -1558,7 +1734,7 @@ fn expandFlexible(g: *const Grid, axis: Axis, tracks: []Track, contributions: []
     var carry: f32 = 0;
     for (tracks) |*track| {
         if (!track.isFlexible()) continue;
-        const share: f32 = fr * track.flex() + carry;
+        const share: f32 = fr * track.flex() * @as(f32, @floatFromInt(track.count)) + carry;
         const floored = @floor(share);
         if (floored >= @as(f32, @floatFromInt(infinity))) continue;
         const size: Unit = @intFromFloat(floored);
@@ -1572,22 +1748,23 @@ fn expandFlexible(g: *const Grid, axis: Axis, tracks: []Track, contributions: []
 /// §12.8 Stretch `auto` tracks: with `normal` / `stretch` content distribution the
 /// positive free space is divided equally among the tracks with an `auto` max track
 /// sizing function.
-fn stretchAutoTracks(g: *const Grid, axis: Axis, tracks: []Track, container: Unit) void {
-    var stretchable: Unit = 0;
-    for (tracks) |track| {
-        if (track.max == .auto and !track.collapsed and track.fit_content == null) stretchable += 1;
-    }
+fn stretchAutoTracks(g: *const Grid, axis: Axis, tracks: []Track, container: Unit) !void {
     const free = container -| tracksExtent(g, axis, tracks);
-    if (stretchable == 0 or free <= 0) return;
-    var left = free;
-    var remaining = stretchable;
+    if (free <= 0) return;
+    const targets = try g.arena.alloc(*Track, tracks.len);
+    var n: usize = 0;
     for (tracks) |*track| {
         if (track.max != .auto or track.collapsed or track.fit_content != null) continue;
-        const share = @divFloor(left, remaining);
-        track.base +|= share;
-        left -= share;
-        remaining -= 1;
+        track.incurred = 0;
+        track.room = infinity;
+        targets[n] = track;
+        n += 1;
     }
+    if (n == 0) return;
+    // Shares by track count, the last set taking what is left (Blink's
+    // `DistributeExtraSpaceToSetsEqually` for free space).
+    _ = shareOut(targets[0..n], free, null);
+    for (targets[0..n]) |track| track.base +|= track.incurred;
 }
 
 // ---------------------------------------------------------------------------

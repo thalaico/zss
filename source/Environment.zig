@@ -401,6 +401,7 @@ pub fn deinit(env: *Environment) void {
             env.allocator.free(list.repeated);
             env.allocator.free(list.trailing);
             env.allocator.free(list.names);
+            env.allocator.free(list.repeats);
             env.allocator.destroy(list);
             env.allocator.free(entry.key_ptr.*);
         }
@@ -1154,6 +1155,7 @@ pub fn internGridTrackList(env: *Environment, list: zss.values.types.GridTrackLi
         for (section) |track| try w.print("{any},{any},{any};", .{ track.min, track.max, track.fit_content });
     }
     for (list.names) |name| try w.print("[{d} {s} {d}]", .{ name.name, @tagName(name.section), name.line });
+    for (list.repeats) |r| try w.print("<{s} {d} {d} {d}>", .{ @tagName(r.section), r.start, r.size, r.count });
     const entry = try env.grid_track_lists.getOrPut(env.allocator, key.items);
     if (entry.found_existing) {
         key.deinit(env.allocator);
@@ -1170,8 +1172,10 @@ pub fn internGridTrackList(env: *Environment, list: zss.values.types.GridTrackLi
     errdefer env.allocator.free(trailing);
     const names = try env.allocator.dupe(T.LineName, list.names);
     errdefer env.allocator.free(names);
+    const repeats = try env.allocator.dupe(T.Repeat, list.repeats);
+    errdefer env.allocator.free(repeats);
     const copy = try env.allocator.create(T);
-    copy.* = .{ .leading = leading, .auto_repeat = list.auto_repeat, .repeated = repeated, .trailing = trailing, .names = names };
+    copy.* = .{ .leading = leading, .auto_repeat = list.auto_repeat, .repeated = repeated, .trailing = trailing, .names = names, .repeats = repeats };
     entry.key_ptr.* = owned_key;
     entry.value_ptr.* = copy;
     return copy;
