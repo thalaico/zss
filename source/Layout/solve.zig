@@ -471,16 +471,20 @@ pub fn backgroundImage(
         width: Unit,
         height: Unit,
         has_aspect_ratio: bool,
+        /// `width` and `height` are a natural size, not only a ratio.
+        has_size: bool,
     };
 
     const natural_size: NaturalSize = blk: {
-        const dims = dimensions orelse break :blk .{ .width = 0, .height = 0, .has_aspect_ratio = false };
+        const dims = dimensions orelse break :blk .{ .width = 0, .height = 0, .has_aspect_ratio = false, .has_size = false };
+        if (dims.natural == .none) break :blk .{ .width = 0, .height = 0, .has_aspect_ratio = false, .has_size = false };
         const width = positiveLength(.px, @floatFromInt(dims.width_px));
         const height = positiveLength(.px, @floatFromInt(dims.height_px));
         break :blk .{
             .width = width,
             .height = height,
             .has_aspect_ratio = width != 0 and height != 0,
+            .has_size = dims.natural == .size,
         };
     };
 
@@ -559,10 +563,25 @@ pub fn backgroundImage(
         const divRound = math.divRound;
 
         if (width_was_auto and height_was_auto) {
-            // `auto auto` is `contain` for an image without natural dimensions and
-            // without a proportion (§3.9; CSS Images 3 §5.3 default sizing).
-            size.w = if (dimensions != null) natural_size.width else positioning_area.width;
-            size.h = if (dimensions != null) natural_size.height else positioning_area.height;
+            // CSS Images 3 §5.3 default sizing: the natural size; with only a natural
+            // ratio, the largest size of that ratio contained in the positioning area;
+            // with neither, the positioning area (§3.9).
+            if (natural_size.has_size) {
+                size.w = natural_size.width;
+                size.h = natural_size.height;
+            } else if (natural_size.has_aspect_ratio) {
+                const area_is_wider = @as(i64, positioning_area.width) * natural_size.height > @as(i64, positioning_area.height) * natural_size.width;
+                if (area_is_wider) {
+                    size.w = math.mulDivFloor(positioning_area.height, natural_size.width, natural_size.height);
+                    size.h = positioning_area.height;
+                } else {
+                    size.w = positioning_area.width;
+                    size.h = math.mulDivFloor(positioning_area.width, natural_size.height, natural_size.width);
+                }
+            } else {
+                size.w = positioning_area.width;
+                size.h = positioning_area.height;
+            }
         } else if (width_was_auto) {
             size.w = if (natural_size.has_aspect_ratio)
                 math.mulDivRound(size.h, natural_size.width, natural_size.height)

@@ -16,6 +16,13 @@ pub const Description = struct {
 pub const Dimensions = struct {
     width_px: u32,
     height_px: u32,
+    /// What the two numbers are (CSS Images 3 §5.1 natural dimensions): the natural
+    /// width and height; or, for an image with a natural aspect ratio and no natural
+    /// size (an SVG document with a `viewBox` and no absolute width or height), only
+    /// their ratio; or nothing at all (no size, no ratio).
+    natural: Natural = .size,
+
+    pub const Natural = enum { size, ratio, none };
 };
 
 pub const Format = enum {
