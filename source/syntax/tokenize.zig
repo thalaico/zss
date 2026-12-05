@@ -573,7 +573,8 @@ pub fn ComptimePrefixTree(comptime Enum: type) type {
     };
 
     const fields = @typeInfo(Enum).@"enum".fields;
-    @setEvalBranchQuota(fields.len * 400);
+    // Inserting a name shifts the nodes after it: the work grows with the square of the names.
+    @setEvalBranchQuota(fields.len * fields.len * 4 + 20000);
     const nodes = comptime nodes: {
         const Interval = struct {
             begin: u16,

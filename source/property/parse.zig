@@ -1856,7 +1856,7 @@ pub fn border(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.border) 
         }
         break; // Unknown token
     }
-    if (bw == null and style == null and border_color == null) return null;
+    if (!ctx.empty() or (bw == null and style == null and border_color == null)) return null;
     // Apply defaults for omitted values
     const w = bw orelse .medium;
     const s = style orelse .none;
@@ -1923,7 +1923,8 @@ fn parseSingleBorder(ctx: *Context) struct {
 pub fn @"border-top"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"border-top") {
     ctx.initDecl(declaration_index);
     const parsed = parseSingleBorder(ctx);
-    if (parsed.bw == null and parsed.style == null and parsed.border_color == null) return null;
+    // `||` takes each part once: anything left over makes the declaration invalid.
+    if (!ctx.empty() or (parsed.bw == null and parsed.style == null and parsed.border_color == null)) return null;
     return .{
         .vertical_edges = .{ .border_top = .{ .declared = parsed.bw orelse .medium } },
         .border_colors = .{ .top = .{ .declared = parsed.border_color orelse .current_color } },
@@ -1934,7 +1935,8 @@ pub fn @"border-top"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@
 pub fn @"border-right"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"border-right") {
     ctx.initDecl(declaration_index);
     const parsed = parseSingleBorder(ctx);
-    if (parsed.bw == null and parsed.style == null and parsed.border_color == null) return null;
+    // `||` takes each part once: anything left over makes the declaration invalid.
+    if (!ctx.empty() or (parsed.bw == null and parsed.style == null and parsed.border_color == null)) return null;
     return .{
         .horizontal_edges = .{ .border_right = .{ .declared = parsed.bw orelse .medium } },
         .border_colors = .{ .right = .{ .declared = parsed.border_color orelse .current_color } },
@@ -1945,7 +1947,8 @@ pub fn @"border-right"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(
 pub fn @"border-bottom"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"border-bottom") {
     ctx.initDecl(declaration_index);
     const parsed = parseSingleBorder(ctx);
-    if (parsed.bw == null and parsed.style == null and parsed.border_color == null) return null;
+    // `||` takes each part once: anything left over makes the declaration invalid.
+    if (!ctx.empty() or (parsed.bw == null and parsed.style == null and parsed.border_color == null)) return null;
     return .{
         .vertical_edges = .{ .border_bottom = .{ .declared = parsed.bw orelse .medium } },
         .border_colors = .{ .bottom = .{ .declared = parsed.border_color orelse .current_color } },
@@ -1956,12 +1959,194 @@ pub fn @"border-bottom"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType
 pub fn @"border-left"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"border-left") {
     ctx.initDecl(declaration_index);
     const parsed = parseSingleBorder(ctx);
-    if (parsed.bw == null and parsed.style == null and parsed.border_color == null) return null;
+    // `||` takes each part once: anything left over makes the declaration invalid.
+    if (!ctx.empty() or (parsed.bw == null and parsed.style == null and parsed.border_color == null)) return null;
     return .{
         .horizontal_edges = .{ .border_left = .{ .declared = parsed.bw orelse .medium } },
         .border_colors = .{ .left = .{ .declared = parsed.border_color orelse .current_color } },
         .border_styles = .{ .left = .{ .declared = parsed.style orelse .none } },
     };
+}
+
+/// A longhand of one value (a logical alias of a physical longhand).
+fn single(ctx: *Context, declaration_index: Ast.Index, comptime Value: type, comptime parseValue: fn (*Context) ?Value) ?values.groups.SingleValue(Value) {
+    ctx.initDecl(declaration_index);
+    const value = parseValue(ctx) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .declared = value };
+}
+
+/// A logical axis shorthand of one or two values: start, then end (the start's when absent).
+fn pairOf(ctx: *Context, declaration_index: Ast.Index, comptime Value: type, comptime parseValue: fn (*Context) ?Value) ?[2]values.groups.SingleValue(Value) {
+    ctx.initDecl(declaration_index);
+    const start = parseValue(ctx) orelse return null;
+    const end = parseValue(ctx) orelse start;
+    if (!ctx.empty()) return null;
+    return .{ .{ .declared = start }, .{ .declared = end } };
+}
+
+pub fn @"border-block-start-width"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"border-block-start-width") {
+    const v = single(ctx, declaration_index, types.BorderWidth, values.parse.borderWidth) orelse return null;
+    return .{ .vertical_edges = .{ .border_top = v } };
+}
+pub fn @"border-block-start-style"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"border-block-start-style") {
+    const v = single(ctx, declaration_index, types.BorderStyle, values.parse.borderStyle) orelse return null;
+    return .{ .border_styles = .{ .top = v } };
+}
+pub fn @"border-block-start-color"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"border-block-start-color") {
+    const v = single(ctx, declaration_index, types.Color, values.parse.color) orelse return null;
+    return .{ .border_colors = .{ .top = v } };
+}
+pub fn @"border-block-start"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"border-block-start") {
+    ctx.initDecl(declaration_index);
+    const parsed = parseSingleBorder(ctx);
+    // `||` takes each part once: anything left over makes the declaration invalid.
+    if (!ctx.empty() or (parsed.bw == null and parsed.style == null and parsed.border_color == null)) return null;
+    return .{
+        .vertical_edges = .{ .border_top = .{ .declared = parsed.bw orelse .medium } },
+        .border_colors = .{ .top = .{ .declared = parsed.border_color orelse .current_color } },
+        .border_styles = .{ .top = .{ .declared = parsed.style orelse .none } },
+    };
+}
+pub fn @"border-block-end-width"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"border-block-end-width") {
+    const v = single(ctx, declaration_index, types.BorderWidth, values.parse.borderWidth) orelse return null;
+    return .{ .vertical_edges = .{ .border_bottom = v } };
+}
+pub fn @"border-block-end-style"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"border-block-end-style") {
+    const v = single(ctx, declaration_index, types.BorderStyle, values.parse.borderStyle) orelse return null;
+    return .{ .border_styles = .{ .bottom = v } };
+}
+pub fn @"border-block-end-color"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"border-block-end-color") {
+    const v = single(ctx, declaration_index, types.Color, values.parse.color) orelse return null;
+    return .{ .border_colors = .{ .bottom = v } };
+}
+pub fn @"border-block-end"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"border-block-end") {
+    ctx.initDecl(declaration_index);
+    const parsed = parseSingleBorder(ctx);
+    // `||` takes each part once: anything left over makes the declaration invalid.
+    if (!ctx.empty() or (parsed.bw == null and parsed.style == null and parsed.border_color == null)) return null;
+    return .{
+        .vertical_edges = .{ .border_bottom = .{ .declared = parsed.bw orelse .medium } },
+        .border_colors = .{ .bottom = .{ .declared = parsed.border_color orelse .current_color } },
+        .border_styles = .{ .bottom = .{ .declared = parsed.style orelse .none } },
+    };
+}
+pub fn @"border-inline-start-width"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"border-inline-start-width") {
+    const v = single(ctx, declaration_index, types.BorderWidth, values.parse.borderWidth) orelse return null;
+    return .{ .horizontal_edges = .{ .border_left = v } };
+}
+pub fn @"border-inline-start-style"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"border-inline-start-style") {
+    const v = single(ctx, declaration_index, types.BorderStyle, values.parse.borderStyle) orelse return null;
+    return .{ .border_styles = .{ .left = v } };
+}
+pub fn @"border-inline-start-color"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"border-inline-start-color") {
+    const v = single(ctx, declaration_index, types.Color, values.parse.color) orelse return null;
+    return .{ .border_colors = .{ .left = v } };
+}
+pub fn @"border-inline-start"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"border-inline-start") {
+    ctx.initDecl(declaration_index);
+    const parsed = parseSingleBorder(ctx);
+    // `||` takes each part once: anything left over makes the declaration invalid.
+    if (!ctx.empty() or (parsed.bw == null and parsed.style == null and parsed.border_color == null)) return null;
+    return .{
+        .horizontal_edges = .{ .border_left = .{ .declared = parsed.bw orelse .medium } },
+        .border_colors = .{ .left = .{ .declared = parsed.border_color orelse .current_color } },
+        .border_styles = .{ .left = .{ .declared = parsed.style orelse .none } },
+    };
+}
+pub fn @"border-inline-end-width"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"border-inline-end-width") {
+    const v = single(ctx, declaration_index, types.BorderWidth, values.parse.borderWidth) orelse return null;
+    return .{ .horizontal_edges = .{ .border_right = v } };
+}
+pub fn @"border-inline-end-style"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"border-inline-end-style") {
+    const v = single(ctx, declaration_index, types.BorderStyle, values.parse.borderStyle) orelse return null;
+    return .{ .border_styles = .{ .right = v } };
+}
+pub fn @"border-inline-end-color"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"border-inline-end-color") {
+    const v = single(ctx, declaration_index, types.Color, values.parse.color) orelse return null;
+    return .{ .border_colors = .{ .right = v } };
+}
+pub fn @"border-inline-end"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"border-inline-end") {
+    ctx.initDecl(declaration_index);
+    const parsed = parseSingleBorder(ctx);
+    // `||` takes each part once: anything left over makes the declaration invalid.
+    if (!ctx.empty() or (parsed.bw == null and parsed.style == null and parsed.border_color == null)) return null;
+    return .{
+        .horizontal_edges = .{ .border_right = .{ .declared = parsed.bw orelse .medium } },
+        .border_colors = .{ .right = .{ .declared = parsed.border_color orelse .current_color } },
+        .border_styles = .{ .right = .{ .declared = parsed.style orelse .none } },
+    };
+}
+pub fn @"border-block-width"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"border-block-width") {
+    const pair = pairOf(ctx, declaration_index, types.BorderWidth, values.parse.borderWidth) orelse return null;
+    return .{ .vertical_edges = .{ .border_top = pair[0], .border_bottom = pair[1] } };
+}
+pub fn @"border-block-style"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"border-block-style") {
+    const pair = pairOf(ctx, declaration_index, types.BorderStyle, values.parse.borderStyle) orelse return null;
+    return .{ .border_styles = .{ .top = pair[0], .bottom = pair[1] } };
+}
+pub fn @"border-block-color"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"border-block-color") {
+    const pair = pairOf(ctx, declaration_index, types.Color, values.parse.color) orelse return null;
+    return .{ .border_colors = .{ .top = pair[0], .bottom = pair[1] } };
+}
+/// CSS Logical 1 §4.4: `<'border-top-width'> || <'border-top-style'> || <color>`, set on both sides.
+pub fn @"border-block"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"border-block") {
+    ctx.initDecl(declaration_index);
+    const parsed = parseSingleBorder(ctx);
+    // `||` takes each part once: anything left over makes the declaration invalid.
+    if (!ctx.empty() or (parsed.bw == null and parsed.style == null and parsed.border_color == null)) return null;
+    const bw: values.groups.SingleValue(types.BorderWidth) = .{ .declared = parsed.bw orelse .medium };
+    const c: values.groups.SingleValue(types.Color) = .{ .declared = parsed.border_color orelse .current_color };
+    const style: values.groups.SingleValue(types.BorderStyle) = .{ .declared = parsed.style orelse .none };
+    return .{
+        .vertical_edges = .{ .border_top = bw, .border_bottom = bw },
+        .border_colors = .{ .top = c, .bottom = c },
+        .border_styles = .{ .top = style, .bottom = style },
+    };
+}
+pub fn @"border-inline-width"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"border-inline-width") {
+    const pair = pairOf(ctx, declaration_index, types.BorderWidth, values.parse.borderWidth) orelse return null;
+    return .{ .horizontal_edges = .{ .border_left = pair[0], .border_right = pair[1] } };
+}
+pub fn @"border-inline-style"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"border-inline-style") {
+    const pair = pairOf(ctx, declaration_index, types.BorderStyle, values.parse.borderStyle) orelse return null;
+    return .{ .border_styles = .{ .left = pair[0], .right = pair[1] } };
+}
+pub fn @"border-inline-color"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"border-inline-color") {
+    const pair = pairOf(ctx, declaration_index, types.Color, values.parse.color) orelse return null;
+    return .{ .border_colors = .{ .left = pair[0], .right = pair[1] } };
+}
+/// CSS Logical 1 §4.4: `<'border-top-width'> || <'border-top-style'> || <color>`, set on both sides.
+pub fn @"border-inline"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"border-inline") {
+    ctx.initDecl(declaration_index);
+    const parsed = parseSingleBorder(ctx);
+    // `||` takes each part once: anything left over makes the declaration invalid.
+    if (!ctx.empty() or (parsed.bw == null and parsed.style == null and parsed.border_color == null)) return null;
+    const bw: values.groups.SingleValue(types.BorderWidth) = .{ .declared = parsed.bw orelse .medium };
+    const c: values.groups.SingleValue(types.Color) = .{ .declared = parsed.border_color orelse .current_color };
+    const style: values.groups.SingleValue(types.BorderStyle) = .{ .declared = parsed.style orelse .none };
+    return .{
+        .horizontal_edges = .{ .border_left = bw, .border_right = bw },
+        .border_colors = .{ .left = c, .right = c },
+        .border_styles = .{ .left = style, .right = style },
+    };
+}
+pub fn @"border-start-start-radius"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"border-start-start-radius") {
+    return .{ .border_radii = .{ .top_left = .{ .declared = cornerRadius(ctx, declaration_index) orelse return null } } };
+}
+pub fn @"border-start-end-radius"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"border-start-end-radius") {
+    return .{ .border_radii = .{ .top_right = .{ .declared = cornerRadius(ctx, declaration_index) orelse return null } } };
+}
+pub fn @"border-end-start-radius"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"border-end-start-radius") {
+    return .{ .border_radii = .{ .bottom_left = .{ .declared = cornerRadius(ctx, declaration_index) orelse return null } } };
+}
+pub fn @"border-end-end-radius"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"border-end-end-radius") {
+    return .{ .border_radii = .{ .bottom_right = .{ .declared = cornerRadius(ctx, declaration_index) orelse return null } } };
+}
+/// CSS Text Decoration 3 §2.1 (zss keeps one line: `textDecoration`'s values).
+pub fn @"text-decoration-line"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"text-decoration-line") {
+    const v = single(ctx, declaration_index, types.TextDecoration, values.parse.textDecoration) orelse return null;
+    return .{ .font = .{ .text_decoration = v } };
 }
 
 pub fn @"border-spacing"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"border-spacing") {
