@@ -1398,12 +1398,78 @@ pub const FontFamily = union(enum) {
 /// resolved family is the first available one.
 pub const FontFamilyPending = enum(u8) { none = 255, _ };
 
-pub const TextDecoration = enum {
-    none,
-    underline,
-    overline,
-    line_through,
+/// CSS Text Decoration 3 §2.1 `text-decoration-line`: `none` (no bit set) or a set of
+/// lines. `blink` is parsed and painted as nothing (the spec allows it).
+pub const TextDecorationLine = packed struct(u8) {
+    underline: bool = false,
+    overline: bool = false,
+    line_through: bool = false,
+    blink: bool = false,
+    _: u4 = 0,
+
+    pub const none: TextDecorationLine = .{};
+
+    pub fn isNone(self: TextDecorationLine) bool {
+        return @as(u8, @bitCast(self)) == 0;
+    }
+    /// Whether a line is drawn (`blink` draws none).
+    pub fn paints(self: TextDecorationLine) bool {
+        return self.underline or self.overline or self.line_through;
+    }
 };
+
+/// CSS Text Decoration 3 §2.2.
+pub const TextDecorationStyle = enum { solid, double, dotted, dashed, wavy };
+
+/// CSS Text Decoration 4 §2.5 `text-decoration-thickness`. A length computes to px
+/// (`em` / `rem` resolved at computed-value time); a percentage stays, of the font
+/// size of the box the line is drawn for.
+pub const TextDecorationThickness = union(enum) {
+    auto,
+    from_font,
+    px: f32,
+    em: f32,
+    rem: f32,
+    percentage: Percentage,
+
+    pub fn resolveEm(self: TextDecorationThickness, basis: FontBasis) TextDecorationThickness {
+        return switch (self) {
+            .em => |v| .{ .px = v * basis.font_size },
+            .rem => |v| .{ .px = v * basis.root_font_size },
+            else => self,
+        };
+    }
+};
+
+/// CSS Text Decoration 4 §2.6 `text-underline-offset` (inherited): as a thickness,
+/// without `from-font`.
+pub const TextUnderlineOffset = union(enum) {
+    auto,
+    px: f32,
+    em: f32,
+    rem: f32,
+    percentage: Percentage,
+
+    pub fn resolveEm(self: TextUnderlineOffset, basis: FontBasis) TextUnderlineOffset {
+        return switch (self) {
+            .em => |v| .{ .px = v * basis.font_size },
+            .rem => |v| .{ .px = v * basis.root_font_size },
+            else => self,
+        };
+    }
+};
+
+/// CSS Text Decoration 4 §2.7 `text-underline-position`:
+/// `auto | [ from-font | under ] || [ left | right ]` (left / right: vertical
+/// typographic modes only — kept for the computed value).
+pub const TextUnderlinePosition = struct {
+    position: enum(u2) { auto, from_font, under } = .auto,
+    side: enum(u2) { none, left, right } = .none,
+};
+
+/// CSS Text Decoration 4 §2.9 `text-decoration-skip-ink` (`all`: not supported, as in
+/// Chromium 145).
+pub const TextDecorationSkipInk = enum { auto, none };
 
 pub const TextTransform = enum {
     none,

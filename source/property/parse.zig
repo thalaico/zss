@@ -2034,11 +2034,41 @@ pub fn @"font-style"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@
     return .{ .font = .{ .font_style = .{ .declared = value } } };
 }
 
+/// CSS Text Decoration 4 §2.4: `<'text-decoration-line'> || <'text-decoration-style'>
+/// || <'text-decoration-color'> || <'text-decoration-thickness'>`; every longhand is
+/// reset.
 pub fn @"text-decoration"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"text-decoration") {
     ctx.initDecl(declaration_index);
-    const value = values.parse.textDecoration(ctx) orelse return null;
-    if (!ctx.empty()) return null;
-    return .{ .font = .{ .text_decoration = .{ .declared = value } } };
+    var line: ?types.TextDecorationLine = null;
+    var style: ?types.TextDecorationStyle = null;
+    var color_value: ?types.Color = null;
+    var thickness: ?types.TextDecorationThickness = null;
+    while (!ctx.empty()) {
+        if (line == null) if (values.parse.textDecorationLine(ctx)) |v| {
+            line = v;
+            continue;
+        };
+        if (style == null) if (values.parse.textDecorationStyle(ctx)) |v| {
+            style = v;
+            continue;
+        };
+        if (thickness == null) if (values.parse.textDecorationThickness(ctx)) |v| {
+            thickness = v;
+            continue;
+        };
+        if (color_value == null) if (values.parse.color(ctx)) |v| {
+            color_value = v;
+            continue;
+        };
+        return null;
+    }
+    if (line == null and style == null and color_value == null and thickness == null) return null;
+    return .{ .text_decoration = .{
+        .line = .{ .declared = line orelse .none },
+        .style = .{ .declared = style orelse .solid },
+        .color = .{ .declared = color_value orelse .current_color },
+        .thickness = .{ .declared = thickness orelse .auto },
+    } };
 }
 
 pub fn @"text-transform"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"text-transform") {
@@ -2415,10 +2445,27 @@ pub fn @"border-end-start-radius"(ctx: *Context, declaration_index: Ast.Index) ?
 pub fn @"border-end-end-radius"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"border-end-end-radius") {
     return .{ .border_radii = .{ .bottom_right = .{ .declared = cornerRadius(ctx, declaration_index) orelse return null } } };
 }
-/// CSS Text Decoration 3 §2.1 (zss keeps one line: `textDecoration`'s values).
+/// CSS Text Decoration 3 §2.1–§2.3, 4 §2.5–§2.9: the longhands.
 pub fn @"text-decoration-line"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"text-decoration-line") {
-    const v = single(ctx, declaration_index, types.TextDecoration, values.parse.textDecoration) orelse return null;
-    return .{ .font = .{ .text_decoration = v } };
+    return .{ .text_decoration = .{ .line = single(ctx, declaration_index, types.TextDecorationLine, values.parse.textDecorationLine) orelse return null } };
+}
+pub fn @"text-decoration-style"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"text-decoration-style") {
+    return .{ .text_decoration = .{ .style = single(ctx, declaration_index, types.TextDecorationStyle, values.parse.textDecorationStyle) orelse return null } };
+}
+pub fn @"text-decoration-color"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"text-decoration-color") {
+    return .{ .text_decoration = .{ .color = single(ctx, declaration_index, types.Color, values.parse.color) orelse return null } };
+}
+pub fn @"text-decoration-thickness"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"text-decoration-thickness") {
+    return .{ .text_decoration = .{ .thickness = single(ctx, declaration_index, types.TextDecorationThickness, values.parse.textDecorationThickness) orelse return null } };
+}
+pub fn @"text-underline-offset"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"text-underline-offset") {
+    return .{ .font = .{ .text_underline_offset = single(ctx, declaration_index, types.TextUnderlineOffset, values.parse.textUnderlineOffset) orelse return null } };
+}
+pub fn @"text-underline-position"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"text-underline-position") {
+    return .{ .font = .{ .text_underline_position = single(ctx, declaration_index, types.TextUnderlinePosition, values.parse.textUnderlinePosition) orelse return null } };
+}
+pub fn @"text-decoration-skip-ink"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"text-decoration-skip-ink") {
+    return .{ .font = .{ .text_decoration_skip_ink = single(ctx, declaration_index, types.TextDecorationSkipInk, values.parse.textDecorationSkipInk) orelse return null } };
 }
 
 pub fn @"border-spacing"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"border-spacing") {

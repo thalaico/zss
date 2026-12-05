@@ -816,7 +816,9 @@ pub const InlineFormattingContext = struct {
     /// Per-run font properties for mixed-weight/style inline content.
     /// When empty, the IFC-level font_weight applies to all glyphs.
     font_runs: ArrayListUnmanaged(FontRun) = .{},
-    text_decoration: values.types.TextDecoration = .none,
+    /// The element whose block container this IFC is (its text decorations, CSS Text
+    /// Decoration 3 §2, are read by the painter from its computed values).
+    container_node: ?NodeId = null,
     text_align: values.types.TextAlign = .start,
     /// The block container's `text-wrap-style` (CSS Text 4 §6.2: it applies to block
     /// containers, and line breaking reads it from there, as Blink does).
@@ -878,11 +880,6 @@ pub const InlineFormattingContext = struct {
         insets: Insets,
         /// Text color for content within this inline box (set during cosmetic pass).
         font_color: math.Color = .transparent,
-        /// Per-inline-box text-decoration. When set (not .none), the renderer
-        /// draws underline/line-through under glyphs belonging to this inline
-        /// box's content. Pushed/popped on a stack at BoxStart/BoxEnd in the
-        /// same way as font_color, so nested inline boxes restore outer state.
-        text_decoration: values.types.TextDecoration = .none,
         /// The box's own font: its content area (CSS 2.1 §10.6.1) extends
         /// `ascent` above and `descent` below its baseline.
         ascent: math.Unit = 0,

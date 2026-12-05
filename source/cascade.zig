@@ -1940,7 +1940,9 @@ pub fn classifyChange(env: *const Environment, change: *const Change) ChangeKind
             // scrollable overflow).
             // `mask-*`: paint only (CSS Masking 1 §7: no effect on geometry or hit
             // testing); the stacking context it makes is read from computed values.
-            .background_color, .background_clip, .background, .animation, .opacity, .box_shadow, .mask => {},
+            // Text decorations are drawn over the text (CSS Text Decoration 3 §2:
+            // no effect on layout); the painter reads them from computed values.
+            .background_color, .background_clip, .background, .animation, .opacity, .box_shadow, .mask, .text_decoration => {},
             else => return .layout,
         };
     }
@@ -1956,7 +1958,7 @@ pub fn layoutChangeName(env: *const Environment, change: *const Change) ?[]const
     if (!eqlCustomProperties(&previous.custom_properties, &storage.custom_properties)) return "custom properties";
     inline for (comptime std.enums.values(zss.values.groups.Tag)) |tag| {
         if (!groupEql(tag, previous.group_map, storage.group_map)) switch (tag) {
-            .color, .border_colors, .background_color, .background_clip, .background, .animation, .opacity, .box_shadow, .mask, .transform, .svg_paint => {},
+            .color, .border_colors, .background_color, .background_clip, .background, .animation, .opacity, .box_shadow, .mask, .transform, .svg_paint, .text_decoration => {},
             else => return @tagName(tag),
         };
     }

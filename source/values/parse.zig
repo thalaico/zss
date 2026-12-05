@@ -1907,13 +1907,92 @@ pub fn fontStyle(ctx: *Context) ?types.FontStyle {
     });
 }
 
-pub fn textDecoration(ctx: *Context) ?types.TextDecoration {
-    return keyword(ctx, types.TextDecoration, &.{
-        .{ "none", .none },
-        .{ "underline", .underline },
-        .{ "overline", .overline },
-        .{ "line-through", .line_through },
+/// CSS Text Decoration 3 §2.1: `none | [ underline || overline || line-through || blink ]`.
+pub fn textDecorationLine(ctx: *Context) ?types.TextDecorationLine {
+    const Kw = enum { none, underline, overline, line_through, blink };
+    const kvs: []const SourceCode.KV(Kw) = &.{ .{ "none", .none }, .{ "underline", .underline }, .{ "overline", .overline }, .{ "line-through", .line_through }, .{ "blink", .blink } };
+    const start = ctx.savePoint();
+    const first = keyword(ctx, Kw, kvs) orelse return null;
+    if (first == .none) return .none;
+    var line: types.TextDecorationLine = .none;
+    var kw = first;
+    while (true) {
+        switch (kw) {
+            .none => unreachable,
+            inline else => |k| {
+                if (@field(line, @tagName(k))) {
+                    ctx.resetPoint(start);
+                    return null;
+                }
+                @field(line, @tagName(k)) = true;
+            },
+        }
+        const save = ctx.savePoint();
+        kw = keyword(ctx, Kw, kvs) orelse break;
+        if (kw == .none) {
+            ctx.resetPoint(save);
+            break;
+        }
+    }
+    return line;
+}
+
+/// CSS Text Decoration 3 §2.2.
+pub fn textDecorationStyle(ctx: *Context) ?types.TextDecorationStyle {
+    return keyword(ctx, types.TextDecorationStyle, &.{
+        .{ "solid", .solid }, .{ "double", .double }, .{ "dotted", .dotted }, .{ "dashed", .dashed }, .{ "wavy", .wavy },
     });
+}
+
+/// CSS Text Decoration 4 §2.5: `auto | from-font | <length-percentage>` (a negative
+/// value is accepted, as in Chromium, and drawn at least 1px thick).
+pub fn textDecorationThickness(ctx: *Context) ?types.TextDecorationThickness {
+    return keyword(ctx, types.TextDecorationThickness, &.{ .{ "auto", .auto }, .{ "from-font", .from_font } }) orelse
+        lengthPercentage(ctx, types.TextDecorationThickness);
+}
+
+/// CSS Text Decoration 4 §2.6: `auto | <length-percentage>`.
+pub fn textUnderlineOffset(ctx: *Context) ?types.TextUnderlineOffset {
+    return keyword(ctx, types.TextUnderlineOffset, &.{.{ "auto", .auto }}) orelse
+        lengthPercentage(ctx, types.TextUnderlineOffset);
+}
+
+/// CSS Text Decoration 4 §2.7: `auto | [ from-font | under ] || [ left | right ]`.
+pub fn textUnderlinePosition(ctx: *Context) ?types.TextUnderlinePosition {
+    const Kw = enum { auto, from_font, under, left, right };
+    const kvs: []const SourceCode.KV(Kw) = &.{ .{ "auto", .auto }, .{ "from-font", .from_font }, .{ "under", .under }, .{ "left", .left }, .{ "right", .right } };
+    var v: types.TextUnderlinePosition = .{};
+    var given = false;
+    var count: u2 = 0;
+    while (count < 2) : (count += 1) {
+        const save = ctx.savePoint();
+        const kw = keyword(ctx, Kw, kvs) orelse break;
+        switch (kw) {
+            .auto => {
+                if (count > 0) {
+                    ctx.resetPoint(save);
+                    break;
+                }
+                return .{};
+            },
+            .from_font, .under => {
+                if (given) return null;
+                given = true;
+                v.position = if (kw == .under) .under else .from_font;
+            },
+            .left, .right => {
+                if (v.side != .none) return null;
+                v.side = if (kw == .left) .left else .right;
+            },
+        }
+    }
+    if (count == 0) return null;
+    return v;
+}
+
+/// CSS Text Decoration 4 §2.9 (`all` is not supported, as in Chromium 145).
+pub fn textDecorationSkipInk(ctx: *Context) ?types.TextDecorationSkipInk {
+    return keyword(ctx, types.TextDecorationSkipInk, &.{ .{ "auto", .auto }, .{ "none", .none } });
 }
 
 pub fn textTransform(ctx: *Context) ?types.TextTransform {

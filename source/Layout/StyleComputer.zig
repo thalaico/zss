@@ -84,6 +84,8 @@ const BoxGenComputedValues = struct {
     counters: ?ComputedValues(.counters) = null,
     /// SVG 2 §13 (read by the SVG painter and getComputedStyle).
     svg_paint: ?ComputedValues(.svg_paint) = null,
+    /// CSS Text Decoration 3 §2 (read by the painter and getComputedStyle).
+    text_decoration: ?ComputedValues(.text_decoration) = null,
     // Cosmetic groups (merged from CosmeticComputedValues to avoid second pass)
     border_colors: ?ComputedValues(.border_colors) = null,
     border_radii: ?ComputedValues(.border_radii) = null,
@@ -250,6 +252,7 @@ pub fn refreshPaintValues(sc: *StyleComputer, comptime stage: Stage, node: NodeI
     entry.box_shadow = computeBoxShadow(sc.getSpecifiedValueForElement(stage, .box_shadow, node, cascaded), font_px, rootFontSizePx(stage, sc, node));
     entry.transform = computeTransform(sc.getSpecifiedValueForElement(stage, .transform, node, cascaded), if (entry.font) |f| sc.fontBasisOf(stage, node, f) else .of(16, rootFontSizePx(stage, sc, node)));
     entry.svg_paint = computeSvgPaint(sc.getSpecifiedValueForElement(stage, .svg_paint, node, cascaded), font_px, rootFontSizePx(stage, sc, node));
+    entry.text_decoration = computeTextDecoration(sc.getSpecifiedValueForElement(stage, .text_decoration, node, cascaded), .of(font_px, rootFontSizePx(stage, sc, node)));
 }
 
 /// Whether this layout visited `node` (generated its boxes, or computed its
@@ -304,6 +307,7 @@ pub fn stageCosmeticValues(sc: *StyleComputer, comptime stage: Stage) void {
     if (cur.opacity == null) cur.opacity = sc.getSpecifiedValue(stage, .opacity);
     if (cur.counters == null) cur.counters = sc.getSpecifiedValue(stage, .counters);
     if (cur.svg_paint == null) cur.svg_paint = computeSvgPaint(sc.getSpecifiedValue(stage, .svg_paint), cur.font.?.font_size.px_val(), rootFontSizePx(stage, sc, sc.current.node));
+    if (cur.text_decoration == null) cur.text_decoration = computeTextDecoration(sc.getSpecifiedValue(stage, .text_decoration), .of(cur.font.?.font_size.px_val(), rootFontSizePx(stage, sc, sc.current.node)));
     if (cur.box_shadow == null) {
         const specified = sc.getSpecifiedValue(stage, .box_shadow);
         cur.box_shadow = if (specified.box_shadow == .none)
@@ -386,6 +390,15 @@ fn completeComputedValues(sc: *StyleComputer, comptime stage: Stage) void {
     if (cur.mask == null) cur.mask = sc.getSpecifiedValue(stage, .mask);
     if (cur.box_shadow == null) cur.box_shadow = computeBoxShadow(sc.getSpecifiedValue(stage, .box_shadow), font_px, root_px);
     if (cur.svg_paint == null) cur.svg_paint = computeSvgPaint(sc.getSpecifiedValue(stage, .svg_paint), font_px, root_px);
+    if (cur.text_decoration == null) cur.text_decoration = computeTextDecoration(sc.getSpecifiedValue(stage, .text_decoration), .of(font_px, root_px));
+}
+
+/// CSS Text Decoration 4 §2.5: a thickness length computes to px; the color stays
+/// as specified (`currentcolor` is resolved where the line is drawn).
+pub fn computeTextDecoration(specified: SpecifiedValues(.text_decoration), basis: zss.values.types.FontBasis) ComputedValues(.text_decoration) {
+    var v = specified;
+    v.thickness = v.thickness.resolveEm(basis);
+    return v;
 }
 
 /// SVG 2 §13: lengths made absolute (`em` / `rem`; a dash list records the font
@@ -877,6 +890,8 @@ fn computeFont(comptime stage: Stage, specified: SpecifiedValues(.font), sc: *co
         .mixed => |m| result.line_height = .{ .length = @max(m.px + m.em * size + m.rem * fontRootFontSizePx(stage, sc, node), 0) },
         else => {},
     }
+    // CSS Text Decoration 4 §2.6: a length computes to an absolute length.
+    result.text_underline_offset = specified.text_underline_offset.resolveEm(.of(size, fontRootFontSizePx(stage, sc, node)));
     // CSS Text 3 §7: `letter-spacing` and `word-spacing` compute to an absolute
     // length (`normal` to zero); a percentage stays one (Chromium, measured).
     // Clamped as Blink clamps lengths (`1e9px` computes to 2^25 px).
@@ -1018,6 +1033,7 @@ fn specifiedToComputed(comptime stage: Stage, comptime group: groups.Tag, specif
         .transform => return computeTransform(specified, sc.fontBasisForNode(stage, node)),
         .box_shadow => return computeBoxShadow(specified, sc.resolvedFontSizePxForNode(stage, node), rootFontSizePx(stage, sc, node)),
         .svg_paint => return computeSvgPaint(specified, sc.resolvedFontSizePxForNode(stage, node), rootFontSizePx(stage, sc, node)),
+        .text_decoration => return computeTextDecoration(specified, .of(sc.resolvedFontSizePxForNode(stage, node), rootFontSizePx(stage, sc, node))),
         .border_radii => {
             var v = specified;
             const basis = sc.fontBasisForNode(stage, node);

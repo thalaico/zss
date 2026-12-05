@@ -83,6 +83,7 @@ pub fn beginMode(box_gen: *BoxGen, size_mode: SizeMode, containing_block_size: C
         }
         break :blk if (box_gen.stacks.block_info.top) |block_info| block_info.node else null;
     };
+    ifc.container_node = container_node;
     if (container_node) |node| {
         const layout = box_gen.getLayout();
         const parent_index: u32 = @intCast(node.value);
@@ -95,7 +96,6 @@ pub fn beginMode(box_gen: *BoxGen, size_mode: SizeMode, containing_block_size: C
                 ifc.font_style = font_specified.font_style;
                 ifc.text_transform = font_specified.text_transform;
                 ifc.overflow_wrap = font_specified.overflow_wrap;
-                ifc.text_decoration = font_specified.text_decoration;
                 ifc.text_align = font_specified.text_align;
                 ifc.text_wrap_style = font_specified.text_wrap_style;
                 ifc.line_height = font_specified.line_height;
@@ -1724,10 +1724,6 @@ pub fn writeInlineBoxCosmetic(layout: *Layout, ifc: *Ifc, inline_box_index: Ifc.
     }
 
     ifc_slice.items(.font_color)[inline_box_index] = used_color;
-
-    if (bgc.font) |font_specified| {
-        ifc_slice.items(.text_decoration)[inline_box_index] = font_specified.text_decoration;
-    }
 
     if (bgc.background_color) |bg_color| {
         if (bgc.background_clip) |bg_clip| {

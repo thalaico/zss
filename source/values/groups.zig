@@ -38,6 +38,7 @@ pub const Tag = enum {
     box_shadow,
     counters,
     svg_paint,
+    text_decoration,
 
     fn Value(comptime tag: Tag) type {
         return switch (tag) {
@@ -65,6 +66,7 @@ pub const Tag = enum {
             .box_shadow => BoxShadow,
             .counters => Counters,
             .svg_paint => SvgPaint,
+            .text_decoration => TextDecoration,
         };
     }
 
@@ -93,6 +95,7 @@ pub const Tag = enum {
             .transform,
             .box_shadow,
             .counters,
+            .text_decoration,
             => .not_inherited,
 
             .color,
@@ -126,6 +129,7 @@ pub const Tag = enum {
             .transform,
             .box_shadow,
             .counters,
+            .text_decoration,
             .svg_paint,
             => .single,
 
@@ -285,7 +289,6 @@ pub const Font = struct {
     generic_monospace: bool,
     font_weight: types.FontWeight,
     font_style: types.FontStyle,
-    text_decoration: types.TextDecoration,
     text_align: types.TextAlign,
     visibility: types.Visibility,
     border_spacing: types.BorderSpacing,
@@ -311,6 +314,11 @@ pub const Font = struct {
     font_optical_sizing: types.FontOpticalSizing,
     /// CSS Fonts 4 §6.13.
     font_variation_settings: types.FontVariationSettings,
+    /// CSS Text Decoration 4 §2.6, §2.7, §2.9 (inherited; the lines are the
+    /// `text_decoration` group).
+    text_underline_offset: types.TextUnderlineOffset,
+    text_underline_position: types.TextUnderlinePosition,
+    text_decoration_skip_ink: types.TextDecorationSkipInk,
     pub const initial_values = Font{
         .font = .default,
         .font_family = .serif, // the UA "standard font" (Chrome: Times New Roman)
@@ -322,7 +330,6 @@ pub const Font = struct {
         .font_weight = .normal,
         .font_style = .normal,
         .text_transform = .none,
-        .text_decoration = .none,
         .text_align = .start,
         .visibility = .visible,
         .border_spacing = .{ .h = .{ .px = 0 }, .v = .{ .px = 0 } }, // CSS initial value; the UA sheet sets 2px on tables
@@ -343,6 +350,9 @@ pub const Font = struct {
         .font_feature_settings = .normal,
         .font_optical_sizing = .auto,
         .font_variation_settings = .normal,
+        .text_underline_offset = .auto,
+        .text_underline_position = .{},
+        .text_decoration_skip_ink = .auto,
     };
 };
 
@@ -807,6 +817,22 @@ pub const SvgPaint = struct {
         .stroke_miterlimit = 4,
         .stroke_dasharray = .none,
         .stroke_dashoffset = .{ .px = 0 },
+    };
+};
+
+/// CSS Text Decoration 3 §2.1–§2.3, 4 §2.5 (not inherited: decorations propagate
+/// to the in-flow content of the decorating box, they are not inherited).
+pub const TextDecoration = struct {
+    line: types.TextDecorationLine,
+    style: types.TextDecorationStyle,
+    color: types.Color,
+    thickness: types.TextDecorationThickness,
+
+    pub const initial_values = TextDecoration{
+        .line = .none,
+        .style = .solid,
+        .color = .current_color,
+        .thickness = .auto,
     };
 };
 
