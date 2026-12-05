@@ -1651,6 +1651,256 @@ pub fn @"background-size"(ctx: *Context, declaration_index: Ast.Index, fba: *Fba
 }
 
 
+// --- CSS Masking 1 §7: the mask layer properties and their `-webkit-` names ---
+
+const mask_parse = struct {
+    const bg = values.parse.background;
+    fn clip(ctx: *Context) ?types.MaskClip {
+        return bg.maskClip(ctx, false);
+    }
+    fn clipLegacy(ctx: *Context) ?types.MaskClip {
+        return bg.maskClip(ctx, true);
+    }
+    fn origin(ctx: *Context) ?types.MaskOrigin {
+        return bg.maskOrigin(ctx, false);
+    }
+    fn originLegacy(ctx: *Context) ?types.MaskOrigin {
+        return bg.maskOrigin(ctx, true);
+    }
+    fn composite(ctx: *Context) ?types.MaskComposite {
+        return bg.maskComposite(ctx, false);
+    }
+    fn compositeLegacy(ctx: *Context) ?types.MaskComposite {
+        return bg.maskComposite(ctx, true);
+    }
+    fn positionX(ctx: *Context) ?types.BackgroundPosition.SideOffset {
+        return bg.positionAxis(ctx, .x);
+    }
+    fn positionY(ctx: *Context) ?types.BackgroundPosition.SideOffset {
+        return bg.positionAxis(ctx, .y);
+    }
+
+    /// A list property of the mask group: `field` takes the list `parse_fn` reads.
+    fn list(comptime property: zss.property.Property, comptime field: []const u8, ctx: *Context, declaration_index: Ast.Index, fba: *Fba, parse_fn: anytype) !?ReturnType(property) {
+        const items = (try parseList(ctx, declaration_index, fba, parse_fn)) orelse return null;
+        var result: ReturnType(property) = .{ .mask = .{} };
+        @field(result.mask, field) = .{ .declared = items };
+        return result;
+    }
+
+    /// `mask-position` / `-webkit-mask-position`: `<position>#`, split by axis.
+    fn position(comptime property: zss.property.Property, ctx: *Context, declaration_index: Ast.Index, fba: *Fba) !?ReturnType(property) {
+        const items = (try parseList(ctx, declaration_index, fba, bg.maskPosition)) orelse return null;
+        const a = fba.allocator();
+        const xs = try a.alloc(types.BackgroundPosition.SideOffset, items.len);
+        const ys = try a.alloc(types.BackgroundPosition.SideOffset, items.len);
+        for (items, xs, ys) |item, *x, *y| {
+            x.* = item.x;
+            y.* = item.y;
+        }
+        return .{ .mask = .{ .position_x = .{ .declared = xs }, .position_y = .{ .declared = ys } } };
+    }
+
+    /// `mask-image` / `-webkit-mask-image`: `<mask-reference>#`.
+    fn image(comptime property: zss.property.Property, ctx: *Context, declaration_index: Ast.Index, fba: *Fba, urls: zss.values.parse.Urls.Managed) !?ReturnType(property) {
+        ctx.initDeclList(declaration_index) orelse return null;
+        const url_save_point = urls.save();
+        const items = try fba.allocator().create([max_list_len]types.BackgroundImage);
+        var n: usize = 0;
+        while (ctx.nextListItem()) |_| {
+            const value = (try values.parse.background.image(ctx, urls)) orelse break;
+            ctx.endListItem() orelse break;
+            if (n == max_list_len) break;
+            items[n] = value;
+            n += 1;
+        } else {
+            if (n > 0) return .{ .mask = .{ .image = .{ .declared = items[0..n] } } };
+        }
+        urls.reset(url_save_point);
+        return null;
+    }
+
+    /// The `mask` shorthand (CSS Masking 1 §7.10):
+    ///   <mask-layer> = <mask-reference> || <position> [ / <bg-size> ]? || <repeat-style> ||
+    ///                  <geometry-box> || [ <geometry-box> | no-clip ] ||
+    ///                  <compositing-operator> || <masking-mode>
+    /// One box sets `mask-origin` and `mask-clip`, two set them in that order; `no-clip`
+    /// is a clip only. Every longhand is reset. `legacy` is `-webkit-mask` (Chromium:
+    /// `border` / `padding` / `content` and `text` as boxes).
+    fn shorthand(comptime property: zss.property.Property, comptime legacy: bool, ctx: *Context, declaration_index: Ast.Index, fba: *Fba, urls: zss.values.parse.Urls.Managed) !?ReturnType(property) {
+        ctx.initDeclList(declaration_index) orelse return null;
+        const url_save_point = urls.save();
+        fba.reset();
+        const a = fba.allocator();
+        const initial = groups.Mask.initial_values;
+        const images = try a.alloc(types.BackgroundImage, max_list_len);
+        const modes = try a.alloc(types.MaskMode, max_list_len);
+        const repeats = try a.alloc(types.BackgroundRepeat, max_list_len);
+        const xs = try a.alloc(types.BackgroundPosition.SideOffset, max_list_len);
+        const ys = try a.alloc(types.BackgroundPosition.SideOffset, max_list_len);
+        const clips = try a.alloc(types.MaskClip, max_list_len);
+        const origins = try a.alloc(types.MaskOrigin, max_list_len);
+        const sizes = try a.alloc(types.BackgroundSize, max_list_len);
+        const composites = try a.alloc(types.MaskComposite, max_list_len);
+        var n: usize = 0;
+        const valid = layers: {
+            while (ctx.nextListItem()) |_| {
+                if (n == max_list_len) break :layers false;
+                var layer_image: ?types.BackgroundImage = null;
+                var layer_position: ?types.BackgroundPosition = null;
+                var layer_size: ?types.BackgroundSize = null;
+                var layer_repeat: ?types.BackgroundRepeat = null;
+                var layer_composite: ?types.MaskComposite = null;
+                var layer_mode: ?types.MaskMode = null;
+                var boxes: [2]types.MaskClip = undefined;
+                var box_count: usize = 0;
+                var components: usize = 0;
+                while (true) : (components += 1) {
+                    if (layer_image == null) if (try values.parse.background.image(ctx, urls)) |v| {
+                        layer_image = v;
+                        continue;
+                    };
+                    if (layer_position == null) if (bg.maskPosition(ctx)) |v| {
+                        layer_position = v;
+                        if (ctx.next()) |item| {
+                            if (item.tag == .token_delim and item.index.extra(ctx.ast).codepoint == '/') {
+                                layer_size = bg.maskSize(ctx) orelse break :layers false;
+                            } else {
+                                ctx.resetPoint(item.index);
+                            }
+                        }
+                        continue;
+                    };
+                    if (layer_repeat == null) if (values.parse.background.repeat(ctx)) |v| {
+                        layer_repeat = v;
+                        continue;
+                    };
+                    if (box_count < 2) if (if (legacy) bg.maskClip(ctx, true) orelse bg.maskClip(ctx, false) else bg.maskClip(ctx, false)) |v| {
+                        boxes[box_count] = v;
+                        box_count += 1;
+                        continue;
+                    };
+                    if (layer_composite == null) if (bg.maskComposite(ctx, false)) |v| {
+                        layer_composite = v;
+                        continue;
+                    };
+                    if (layer_mode == null) if (bg.maskMode(ctx)) |v| {
+                        layer_mode = v;
+                        continue;
+                    };
+                    break;
+                }
+                if (components == 0) break :layers false;
+                ctx.endListItem() orelse break :layers false;
+                // `no-clip` / `text` are clips only; at most one of the boxes is one.
+                const OriginClip = struct { origin: types.MaskOrigin, clip: types.MaskClip };
+                const asOrigin = struct {
+                    fn of(b: types.MaskClip) ?types.MaskOrigin {
+                        return switch (b) {
+                            .no_clip, .text => null,
+                            inline else => |t| @field(types.MaskOrigin, @tagName(t)),
+                        };
+                    }
+                };
+                const oc: OriginClip = switch (box_count) {
+                    0 => .{ .origin = initial.origin, .clip = initial.clip },
+                    1 => if (asOrigin.of(boxes[0])) |o| .{ .origin = o, .clip = boxes[0] } else .{ .origin = initial.origin, .clip = boxes[0] },
+                    else => blk: {
+                        if (asOrigin.of(boxes[0])) |o| break :blk .{ .origin = o, .clip = boxes[1] };
+                        const o = asOrigin.of(boxes[1]) orelse break :layers false;
+                        break :blk .{ .origin = o, .clip = boxes[0] };
+                    },
+                };
+                const pos = layer_position orelse types.BackgroundPosition{ .x = initial.position_x, .y = initial.position_y };
+                images[n] = layer_image orelse .none;
+                modes[n] = layer_mode orelse initial.mode;
+                repeats[n] = layer_repeat orelse initial.repeat;
+                xs[n] = pos.x;
+                ys[n] = pos.y;
+                clips[n] = oc.clip;
+                origins[n] = oc.origin;
+                sizes[n] = layer_size orelse initial.size;
+                composites[n] = layer_composite orelse initial.composite;
+                n += 1;
+            }
+            break :layers n > 0;
+        };
+        if (!valid) {
+            urls.reset(url_save_point);
+            return null;
+        }
+        return .{ .mask = .{
+            .image = .{ .declared = images[0..n] },
+            .mode = .{ .declared = modes[0..n] },
+            .repeat = .{ .declared = repeats[0..n] },
+            .position_x = .{ .declared = xs[0..n] },
+            .position_y = .{ .declared = ys[0..n] },
+            .clip = .{ .declared = clips[0..n] },
+            .origin = .{ .declared = origins[0..n] },
+            .size = .{ .declared = sizes[0..n] },
+            .composite = .{ .declared = composites[0..n] },
+        } };
+    }
+};
+
+pub fn @"mask-image"(ctx: *Context, declaration_index: Ast.Index, fba: *Fba, urls: zss.values.parse.Urls.Managed) !?ReturnType(.@"mask-image") {
+    return mask_parse.image(.@"mask-image", ctx, declaration_index, fba, urls);
+}
+pub fn @"-webkit-mask-image"(ctx: *Context, declaration_index: Ast.Index, fba: *Fba, urls: zss.values.parse.Urls.Managed) !?ReturnType(.@"-webkit-mask-image") {
+    return mask_parse.image(.@"-webkit-mask-image", ctx, declaration_index, fba, urls);
+}
+pub fn @"mask-mode"(ctx: *Context, declaration_index: Ast.Index, fba: *Fba) !?ReturnType(.@"mask-mode") {
+    return mask_parse.list(.@"mask-mode", "mode", ctx, declaration_index, fba, values.parse.background.maskMode);
+}
+pub fn @"mask-repeat"(ctx: *Context, declaration_index: Ast.Index, fba: *Fba) !?ReturnType(.@"mask-repeat") {
+    return mask_parse.list(.@"mask-repeat", "repeat", ctx, declaration_index, fba, values.parse.background.repeat);
+}
+pub fn @"-webkit-mask-repeat"(ctx: *Context, declaration_index: Ast.Index, fba: *Fba) !?ReturnType(.@"-webkit-mask-repeat") {
+    return mask_parse.list(.@"-webkit-mask-repeat", "repeat", ctx, declaration_index, fba, values.parse.background.repeat);
+}
+pub fn @"mask-position"(ctx: *Context, declaration_index: Ast.Index, fba: *Fba) !?ReturnType(.@"mask-position") {
+    return mask_parse.position(.@"mask-position", ctx, declaration_index, fba);
+}
+pub fn @"-webkit-mask-position"(ctx: *Context, declaration_index: Ast.Index, fba: *Fba) !?ReturnType(.@"-webkit-mask-position") {
+    return mask_parse.position(.@"-webkit-mask-position", ctx, declaration_index, fba);
+}
+pub fn @"-webkit-mask-position-x"(ctx: *Context, declaration_index: Ast.Index, fba: *Fba) !?ReturnType(.@"-webkit-mask-position-x") {
+    return mask_parse.list(.@"-webkit-mask-position-x", "position_x", ctx, declaration_index, fba, mask_parse.positionX);
+}
+pub fn @"-webkit-mask-position-y"(ctx: *Context, declaration_index: Ast.Index, fba: *Fba) !?ReturnType(.@"-webkit-mask-position-y") {
+    return mask_parse.list(.@"-webkit-mask-position-y", "position_y", ctx, declaration_index, fba, mask_parse.positionY);
+}
+pub fn @"mask-clip"(ctx: *Context, declaration_index: Ast.Index, fba: *Fba) !?ReturnType(.@"mask-clip") {
+    return mask_parse.list(.@"mask-clip", "clip", ctx, declaration_index, fba, mask_parse.clip);
+}
+pub fn @"-webkit-mask-clip"(ctx: *Context, declaration_index: Ast.Index, fba: *Fba) !?ReturnType(.@"-webkit-mask-clip") {
+    return mask_parse.list(.@"-webkit-mask-clip", "clip", ctx, declaration_index, fba, mask_parse.clipLegacy);
+}
+pub fn @"mask-origin"(ctx: *Context, declaration_index: Ast.Index, fba: *Fba) !?ReturnType(.@"mask-origin") {
+    return mask_parse.list(.@"mask-origin", "origin", ctx, declaration_index, fba, mask_parse.origin);
+}
+pub fn @"-webkit-mask-origin"(ctx: *Context, declaration_index: Ast.Index, fba: *Fba) !?ReturnType(.@"-webkit-mask-origin") {
+    return mask_parse.list(.@"-webkit-mask-origin", "origin", ctx, declaration_index, fba, mask_parse.originLegacy);
+}
+pub fn @"mask-size"(ctx: *Context, declaration_index: Ast.Index, fba: *Fba) !?ReturnType(.@"mask-size") {
+    return mask_parse.list(.@"mask-size", "size", ctx, declaration_index, fba, values.parse.background.maskSize);
+}
+pub fn @"-webkit-mask-size"(ctx: *Context, declaration_index: Ast.Index, fba: *Fba) !?ReturnType(.@"-webkit-mask-size") {
+    return mask_parse.list(.@"-webkit-mask-size", "size", ctx, declaration_index, fba, values.parse.background.maskSize);
+}
+pub fn @"mask-composite"(ctx: *Context, declaration_index: Ast.Index, fba: *Fba) !?ReturnType(.@"mask-composite") {
+    return mask_parse.list(.@"mask-composite", "composite", ctx, declaration_index, fba, mask_parse.composite);
+}
+pub fn @"-webkit-mask-composite"(ctx: *Context, declaration_index: Ast.Index, fba: *Fba) !?ReturnType(.@"-webkit-mask-composite") {
+    return mask_parse.list(.@"-webkit-mask-composite", "composite", ctx, declaration_index, fba, mask_parse.compositeLegacy);
+}
+pub fn mask(ctx: *Context, declaration_index: Ast.Index, fba: *Fba, urls: zss.values.parse.Urls.Managed) !?ReturnType(.mask) {
+    return mask_parse.shorthand(.mask, false, ctx, declaration_index, fba, urls);
+}
+pub fn @"-webkit-mask"(ctx: *Context, declaration_index: Ast.Index, fba: *Fba, urls: zss.values.parse.Urls.Managed) !?ReturnType(.@"-webkit-mask") {
+    return mask_parse.shorthand(.@"-webkit-mask", true, ctx, declaration_index, fba, urls);
+}
+
 /// The `font` shorthand (CSS Fonts 4 §2.9):
 ///   [ [ <'font-style'> || <font-variant-css2> || <font-weight-absolute> ||
 ///       <font-width-css3> ]? <'font-size'> [ / <'line-height'> ]? <'font-family'># ]

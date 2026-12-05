@@ -411,6 +411,26 @@ pub fn borderStyles(border_styles: SpecifiedValues(.border_styles)) void {
     }
 }
 
+/// A <length-percentage> of a background or mask layer (a size, a position offset) in
+/// units: `em` / `rem` against `basis`, a percentage or a math function against `base`.
+fn layerLength(env: ?*const zss.Environment, basis: types.FontBasis, v: types.BackgroundPosition.Offset, base: Unit) Unit {
+    return switch (v) {
+        .px => |val| length(.px, val),
+        .em => |val| length(.px, val * basis.font_size),
+        .rem => |val| length(.px, val * basis.root_font_size),
+        .percentage => |p| percentage(p, base),
+        .calc => |c| if (env) |e| calc(e, basis.calc(c), base) orelse 0 else 0,
+    };
+}
+
+/// A <bg-size> length as an `Offset` (`auto` is not one).
+fn sizeLength(v: types.BackgroundSize.SizeType) types.BackgroundPosition.Offset {
+    return switch (v) {
+        .auto => unreachable,
+        inline else => |val, tag| @unionInit(types.BackgroundPosition.Offset, @tagName(tag), val),
+    };
+}
+
 pub fn backgroundClip(clip: types.BackgroundClip) BoxTree.BackgroundClip {
     return switch (clip) {
         .border_box => .border,
@@ -440,6 +460,10 @@ pub fn backgroundImage(
     },
     box_offsets: *const BoxTree.BoxOffsets,
     borders: *const BoxTree.Borders,
+    /// What font-relative lengths and math functions in the size and position resolve
+    /// against (`env` evaluates a math function; without it one counts as 0).
+    env: ?*const zss.Environment,
+    basis: types.FontBasis,
 ) BoxTree.BackgroundImage {
     // TODO: Handle background-attachment
 
@@ -477,20 +501,20 @@ pub fn backgroundImage(
     var size: BoxTree.BackgroundImage.Size = switch (specified.size) {
         .size => |size| .{
             .w = switch (size.width) {
-                .px => |val| positiveLength(.px, val),
                 .percentage => |p| positivePercentage(p, positioning_area.width),
                 .auto => blk: {
                     width_was_auto = true;
                     break :blk 0;
                 },
+                else => @max(0, layerLength(env, basis, sizeLength(size.width), positioning_area.width)),
             },
             .h = switch (size.height) {
-                .px => |val| positiveLength(.px, val),
                 .percentage => |p| positivePercentage(p, positioning_area.height),
                 .auto => blk: {
                     height_was_auto = true;
                     break :blk 0;
                 },
+                else => @max(0, layerLength(env, basis, sizeLength(size.height), positioning_area.height)),
             },
         },
         .contain, .cover => blk: {
@@ -569,14 +593,13 @@ pub fn backgroundImage(
             switch (specified.position.x.side) {
                 .start, .end => {
                     switch (specified.position.x.offset) {
-                        .px => |val| {
-                            const offset = length(.px, val);
-                            const offset_adjusted = if (specified.position.x.side == .start) offset else available_space -| offset;
-                            break :blk offset_adjusted;
-                        },
                         .percentage => |p| {
                             const percentage_adjusted: types.Percentage = if (specified.position.x.side == .start) p else .{ .number = 100 - p.number };
                             break :blk percentage(percentage_adjusted, available_space);
+                        },
+                        else => {
+                            const offset = layerLength(env, basis, specified.position.x.offset, available_space);
+                            break :blk if (specified.position.x.side == .start) offset else available_space -| offset;
                         },
                     }
                 },
@@ -588,14 +611,13 @@ pub fn backgroundImage(
             switch (specified.position.y.side) {
                 .start, .end => {
                     switch (specified.position.y.offset) {
-                        .px => |val| {
-                            const offset = length(.px, val);
-                            const offset_adjusted = if (specified.position.y.side == .start) offset else available_space -| offset;
-                            break :blk offset_adjusted;
-                        },
                         .percentage => |p| {
                             const percentage_adjusted: types.Percentage = if (specified.position.y.side == .start) p else .{ .number = 100 - p.number };
                             break :blk percentage(percentage_adjusted, available_space);
+                        },
+                        else => {
+                            const offset = layerLength(env, basis, specified.position.y.offset, available_space);
+                            break :blk if (specified.position.y.side == .start) offset else available_space -| offset;
                         },
                     }
                 },

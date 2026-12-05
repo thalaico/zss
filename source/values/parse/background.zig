@@ -224,6 +224,138 @@ fn backgroundPosition1Or2ValuesInfo(ctx: *Context) ?bg_position.Info {
     }
 }
 
+/// Spec: CSS Values 4 §8.3 (`mask-position`, CSS Masking 1 §7.5)
+/// Syntax: <position> = [ left | center | right | top | bottom | <length-percentage> ]
+///                    | [ left | center | right | <length-percentage> ]
+///                      [ top | center | bottom | <length-percentage> ]
+///                    | [ [ left | right ] <length-percentage> ] &&
+///                      [ [ top | bottom ] <length-percentage> ]
+/// The three-value form of <bg-position> is not one.
+pub fn maskPosition(ctx: *Context) ?types.BackgroundPosition {
+    const save_point = ctx.savePoint();
+    four: {
+        const first, const n1 = backgroundPosition3Or4ValuesInfo(ctx) orelse break :four;
+        const second, const n2 = backgroundPosition3Or4ValuesInfo(ctx) orelse break :four;
+        if (n1 + n2 != 4) break :four;
+        if (first.axis == second.axis) break :four;
+        const x = if (first.axis == .x) first else second;
+        const y = if (first.axis == .x) second else first;
+        return .{ .x = .{ .side = x.side, .offset = x.offset }, .y = .{ .side = y.side, .offset = y.offset } };
+    }
+    ctx.resetPoint(save_point);
+    return backgroundPosition1Or2Values(ctx);
+}
+
+pub const PositionAxis = enum { x, y };
+
+/// One axis of a position (`-webkit-mask-position-x` / `-y`, Chromium's grammar):
+/// `center | [ left | right ] <length-percentage>? | <length-percentage>` for x, with
+/// `top | bottom` for y.
+pub fn positionAxis(ctx: *Context, comptime axis: PositionAxis) ?types.BackgroundPosition.SideOffset {
+    const zero: bg_position.Offset = .{ .percentage = .{ .number = 0 } };
+    if (values.parse.keyword(ctx, bg_position.KeywordMapValue, bg_position.keyword_map)) |kw| {
+        if (kw.side == .center) return .{ .side = .center, .offset = zero };
+        if (kw.axis != @field(bg_position.Axis, @tagName(axis))) return null;
+        const offset = values.parse.lengthPercentage(ctx, bg_position.Offset) orelse zero;
+        return .{ .side = kw.side, .offset = offset };
+    }
+    const offset = values.parse.lengthPercentage(ctx, bg_position.Offset) orelse return null;
+    return .{ .side = .start, .offset = offset };
+}
+
+/// `mask-mode` (CSS Masking 1 §7.3).
+pub fn maskMode(ctx: *Context) ?types.MaskMode {
+    return values.parse.keyword(ctx, types.MaskMode, &.{
+        .{ "alpha", .alpha },
+        .{ "luminance", .luminance },
+        .{ "match-source", .match_source },
+    });
+}
+
+/// `<coord-box>` (CSS Box 4 §3.1) as a mask origin; `legacy` adds the
+/// `-webkit-mask-origin` / `-webkit-mask-clip` names `border`, `padding`, `content`
+/// and leaves out the SVG boxes (Chromium).
+pub fn maskOrigin(ctx: *Context, comptime legacy: bool) ?types.MaskOrigin {
+    if (legacy) return values.parse.keyword(ctx, types.MaskOrigin, &.{
+        .{ "border-box", .border_box },
+        .{ "padding-box", .padding_box },
+        .{ "content-box", .content_box },
+        .{ "border", .border_box },
+        .{ "padding", .padding_box },
+        .{ "content", .content_box },
+    });
+    return values.parse.keyword(ctx, types.MaskOrigin, &.{
+        .{ "border-box", .border_box },
+        .{ "padding-box", .padding_box },
+        .{ "content-box", .content_box },
+        .{ "fill-box", .fill_box },
+        .{ "stroke-box", .stroke_box },
+        .{ "view-box", .view_box },
+    });
+}
+
+/// `mask-clip` (CSS Masking 1 §7.6): `<coord-box> | no-clip`; the legacy
+/// `-webkit-mask-clip` takes `<box>`, `border` / `padding` / `content` and `text`.
+pub fn maskClip(ctx: *Context, comptime legacy: bool) ?types.MaskClip {
+    if (legacy) return values.parse.keyword(ctx, types.MaskClip, &.{
+        .{ "border-box", .border_box },
+        .{ "padding-box", .padding_box },
+        .{ "content-box", .content_box },
+        .{ "border", .border_box },
+        .{ "padding", .padding_box },
+        .{ "content", .content_box },
+        .{ "text", .text },
+    });
+    return values.parse.keyword(ctx, types.MaskClip, &.{
+        .{ "border-box", .border_box },
+        .{ "padding-box", .padding_box },
+        .{ "content-box", .content_box },
+        .{ "fill-box", .fill_box },
+        .{ "stroke-box", .stroke_box },
+        .{ "view-box", .view_box },
+        .{ "no-clip", .no_clip },
+    });
+}
+
+/// `<compositing-operator>` (CSS Masking 1 §7.9); `legacy` is the Porter-Duff list of
+/// `-webkit-mask-composite` instead (Chromium takes only those there).
+pub fn maskComposite(ctx: *Context, comptime legacy: bool) ?types.MaskComposite {
+    if (legacy) return values.parse.keyword(ctx, types.MaskComposite, &.{
+        .{ "clear", .clear },
+        .{ "copy", .copy },
+        .{ "source-over", .source_over },
+        .{ "source-in", .source_in },
+        .{ "source-out", .source_out },
+        .{ "source-atop", .source_atop },
+        .{ "destination-over", .destination_over },
+        .{ "destination-in", .destination_in },
+        .{ "destination-out", .destination_out },
+        .{ "destination-atop", .destination_atop },
+        .{ "xor", .xor },
+        .{ "plus-lighter", .plus_lighter },
+    });
+    return values.parse.keyword(ctx, types.MaskComposite, &.{
+        .{ "add", .add },
+        .{ "subtract", .subtract },
+        .{ "intersect", .intersect },
+        .{ "exclude", .exclude },
+    });
+}
+
+/// `mask-size`: <bg-size> with no negative length or percentage (CSS Values 4 §2.4).
+pub fn maskSize(ctx: *Context) ?types.BackgroundSize {
+    const value = size(ctx) orelse return null;
+    switch (value) {
+        .size => |s| for ([_]types.BackgroundSize.SizeType{ s.width, s.height }) |v| switch (v) {
+            .px, .em, .rem => |n| if (n < 0) return null,
+            .percentage => |p| if (p.number < 0) return null,
+            else => {},
+        },
+        else => {},
+    }
+    return value;
+}
+
 /// Spec: CSS Backgrounds and Borders Level 3
 /// Syntax: <box> = border-box | padding-box | content-box
 pub fn clip(ctx: *Context) ?types.BackgroundClip {

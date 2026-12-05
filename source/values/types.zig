@@ -1181,9 +1181,14 @@ pub const BackgroundAttachment = enum {
 
 pub const BackgroundPosition = struct {
     pub const Side = enum { start, end, center };
+    /// A <length-percentage>: font-relative lengths and math functions are kept
+    /// and resolved for the element where the layer is laid out (CSS Values 4 §6.1).
     pub const Offset = union(enum) {
         px: f32,
+        em: f32,
+        rem: f32,
         percentage: Percentage,
+        calc: Calc,
     };
 
     // TODO: Make this a tagged union instead
@@ -1211,10 +1216,45 @@ pub const BackgroundOrigin = enum {
     content_box,
 };
 
+/// `mask-mode` (CSS Masking 1 §7.3): `<masking-mode>`.
+pub const MaskMode = enum { alpha, luminance, match_source };
+
+/// `mask-origin` (CSS Masking 1 §7.7): `<coord-box>`.
+pub const MaskOrigin = enum { border_box, padding_box, content_box, fill_box, stroke_box, view_box };
+
+/// `mask-clip` (CSS Masking 1 §7.6): `[ <coord-box> | no-clip ]`, and the legacy `text` of
+/// `-webkit-mask-clip` (Chromium: the element's text as the clip; not painted here).
+pub const MaskClip = enum { border_box, padding_box, content_box, fill_box, stroke_box, view_box, no_clip, text };
+
+/// `mask-composite` (CSS Masking 1 §7.9): `<compositing-operator>`, and the Porter-Duff
+/// keywords of the legacy `-webkit-mask-composite` (a value of its own in Chromium: it
+/// prints as given).
+pub const MaskComposite = enum {
+    add,
+    subtract,
+    intersect,
+    exclude,
+    clear,
+    copy,
+    source_over,
+    source_in,
+    source_out,
+    source_atop,
+    destination_over,
+    destination_in,
+    destination_out,
+    destination_atop,
+    xor,
+    plus_lighter,
+};
+
 pub const BackgroundSize = union(enum) {
     pub const SizeType = union(enum) {
         px: f32,
+        em: f32,
+        rem: f32,
         percentage: Percentage,
+        calc: Calc,
         auto,
     };
 

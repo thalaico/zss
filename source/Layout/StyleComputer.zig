@@ -92,6 +92,8 @@ const BoxGenComputedValues = struct {
     background: ?ComputedValues(.background) = null,
     color: ?ComputedValues(.color) = null,
     opacity: ?ComputedValues(.opacity) = null,
+    /// CSS Masking 1 §7 (read by the painter, `paint_order` and getComputedStyle).
+    mask: ?ComputedValues(.mask) = null,
 };
 
 const Current = struct {
@@ -243,6 +245,7 @@ pub fn refreshPaintValues(sc: *StyleComputer, comptime stage: Stage, node: NodeI
     entry.background_clip = sc.getSpecifiedValueForElement(stage, .background_clip, node, cascaded);
     entry.background = sc.getSpecifiedValueForElement(stage, .background, node, cascaded);
     entry.opacity = sc.getSpecifiedValueForElement(stage, .opacity, node, cascaded);
+    entry.mask = sc.getSpecifiedValueForElement(stage, .mask, node, cascaded);
     const font_px: f32 = if (entry.font) |f| f.font_size.px_val() else 16;
     entry.box_shadow = computeBoxShadow(sc.getSpecifiedValueForElement(stage, .box_shadow, node, cascaded), font_px, rootFontSizePx(stage, sc, node));
     entry.transform = computeTransform(sc.getSpecifiedValueForElement(stage, .transform, node, cascaded), if (entry.font) |f| sc.fontBasisOf(stage, node, f) else .of(16, rootFontSizePx(stage, sc, node)));
@@ -378,6 +381,9 @@ fn completeComputedValues(sc: *StyleComputer, comptime stage: Stage) void {
     if (cur.grid_template == null) cur.grid_template = sc.getSpecifiedValue(stage, .grid_template);
     if (cur.transform == null) cur.transform = computeTransform(sc.getSpecifiedValue(stage, .transform), basis);
     if (cur.counters == null) cur.counters = sc.getSpecifiedValue(stage, .counters);
+    // The layers keep `em` / `rem` and math functions: the painter resolves them
+    // against the element's font (as a background's are, `solve.backgroundImage`).
+    if (cur.mask == null) cur.mask = sc.getSpecifiedValue(stage, .mask);
     if (cur.box_shadow == null) cur.box_shadow = computeBoxShadow(sc.getSpecifiedValue(stage, .box_shadow), font_px, root_px);
     if (cur.svg_paint == null) cur.svg_paint = computeSvgPaint(sc.getSpecifiedValue(stage, .svg_paint), font_px, root_px);
 }

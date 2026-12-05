@@ -27,6 +27,7 @@ pub const Tag = enum {
     background_color,
     background_clip,
     background,
+    mask,
 
     color,
     font,
@@ -54,6 +55,7 @@ pub const Tag = enum {
             .background_color => BackgroundColor,
             .background_clip => BackgroundClip,
             .background => Background,
+            .mask => Mask,
             .color => Color,
             .font => Font,
             .grid_template => GridTemplate,
@@ -84,6 +86,7 @@ pub const Tag = enum {
             .background_color,
             .background_clip,
             .background,
+            .mask,
             .grid_template,
             .generated_content,
             .animation,
@@ -128,6 +131,7 @@ pub const Tag = enum {
 
             .background_clip,
             .background,
+            .mask,
             => .multi,
         };
     }
@@ -691,6 +695,41 @@ pub const Background = struct {
     };
 };
 
+/// CSS Masking 1 §7: the mask layers. One layer per `mask-image` item; the other
+/// lists are repeated or cut to that count (CSS Backgrounds 3 §3.10). The position is
+/// two fields, as `-webkit-mask-position-x` / `-y` set one axis each.
+/// image      -> mask-image
+/// mode       -> mask-mode
+/// repeat     -> mask-repeat
+/// position_x -> -webkit-mask-position-x
+/// position_y -> -webkit-mask-position-y
+/// clip       -> mask-clip
+/// origin     -> mask-origin
+/// size       -> mask-size
+/// composite  -> mask-composite
+pub const Mask = struct {
+    image: types.BackgroundImage,
+    mode: types.MaskMode,
+    repeat: types.BackgroundRepeat,
+    position_x: types.BackgroundPosition.SideOffset,
+    position_y: types.BackgroundPosition.SideOffset,
+    clip: types.MaskClip,
+    origin: types.MaskOrigin,
+    size: types.BackgroundSize,
+    composite: types.MaskComposite,
+
+    pub const initial_values = Mask{
+        .image = .none,
+        .mode = .match_source,
+        .repeat = .{ .x = .repeat, .y = .repeat },
+        .position_x = .{ .side = .start, .offset = .{ .percentage = .{ .number = 0 } } },
+        .position_y = .{ .side = .start, .offset = .{ .percentage = .{ .number = 0 } } },
+        .clip = .border_box,
+        .origin = .border_box,
+        .size = .{ .size = .{ .width = .auto, .height = .auto } },
+        .composite = .add,
+    };
+};
 
 /// Grid container template properties.
 /// columns -> grid-template-columns

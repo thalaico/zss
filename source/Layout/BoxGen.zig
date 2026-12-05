@@ -1512,8 +1512,7 @@ pub fn writeBlockBackground(layout: *Layout, subtree: Subtree.View, index: Subtr
         &subtree.items(.box_offsets)[index],
         &subtree.items(.borders)[index],
         used_color,
-        if (entry.font) |f| f.font_size.px_val() else 16.0,
-        layout.computer.resolvedRootFontSizePx(.box_gen),
+        if (entry.font) |f| layout.computer.fontBasisOf(.box_gen, source, f) else .of(16.0, layout.computer.resolvedRootFontSizePx(.box_gen)),
         bg_color,
         bg_clip,
         bg,
@@ -1658,8 +1657,7 @@ pub fn resolveBlockBackgrounds(
     box_offsets: *const BoxTree.BoxOffsets,
     borders: *const BoxTree.Borders,
     current_color: math.Color,
-    font_size_px: f32,
-    root_font_size_px: f32,
+    basis: zss.values.types.FontBasis,
     bg_color_spec: zss.values.groups.Tag.SpecifiedValues(.background_color),
     bg_clip_spec: zss.values.groups.Tag.SpecifiedValues(.background_clip),
     bg_spec: zss.values.groups.Tag.SpecifiedValues(.background),
@@ -1703,8 +1701,8 @@ pub fn resolveBlockBackgrounds(
             buffer[buffer_index].gradient = .{
                 .def = image.gradient,
                 .current_color = current_color,
-                .font_size_px = font_size_px,
-                .root_font_size_px = root_font_size_px,
+                .font_size_px = basis.font_size,
+                .root_font_size_px = basis.root_font_size,
             };
         };
         buffer[buffer_index] = solve.backgroundImage(
@@ -1720,6 +1718,8 @@ pub fn resolveBlockBackgrounds(
             },
             box_offsets,
             borders,
+            layout.inputs.env,
+            basis,
         );
     }
     background_ptr.images = handle;
