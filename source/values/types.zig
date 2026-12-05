@@ -1152,8 +1152,33 @@ pub const Gradient = struct {
     /// A color stop, or a color hint (`color == null`, the position is set).
     pub const Stop = struct { color: ?Color, position: ?Offset };
 
+    /// A radial gradient's ending shape and center (CSS Images 3 §3.2.1).
+    pub const Radial = struct {
+        pub const Shape = enum { circle, ellipse };
+        pub const Extent = enum { closest_side, closest_corner, farthest_side, farthest_corner };
+        pub const RadialSize = union(enum) {
+            extent: Extent,
+            /// The radii: a circle's are one length twice (no percentage); an ellipse's
+            /// horizontal and vertical, percentages of the gradient box's width / height.
+            explicit: [2]Offset,
+        };
+        shape: Shape,
+        size: RadialSize,
+        position: BackgroundPosition,
+
+        pub const center: BackgroundPosition = .{
+            .x = .{ .side = .center, .offset = .{ .percentage = .{ .number = 0 } } },
+            .y = .{ .side = .center, .offset = .{ .percentage = .{ .number = 0 } } },
+        };
+    };
+
+    pub const Kind = union(enum) {
+        linear: Direction,
+        radial: Radial,
+    };
+
     repeating: bool,
-    direction: Direction,
+    kind: Kind,
     stops: []const Stop,
 
     pub const to_bottom = Direction{ .to = .{ .x = .none, .y = .bottom } };

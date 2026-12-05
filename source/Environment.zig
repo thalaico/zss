@@ -861,7 +861,25 @@ pub fn internGradient(env: *Environment, gradient: zss.values.types.Gradient) !*
     var key: std.ArrayListUnmanaged(u8) = .empty;
     errdefer key.deinit(env.allocator);
     const w = key.writer(env.allocator);
-    try w.print("{} {any}", .{ gradient.repeating, gradient.direction });
+    // Each part printed on its own: `{any}` stops at a depth of 3, below which the
+    // position of a radial gradient would not reach the key.
+    try w.print("{}", .{gradient.repeating});
+    switch (gradient.kind) {
+        .linear => |d| try w.print(" linear {any}", .{d}),
+        .radial => |r| {
+            try w.print(" radial {s}", .{@tagName(r.shape)});
+            switch (r.size) {
+                .extent => |e| try w.print(" {s}", .{@tagName(e)}),
+                .explicit => |v| try w.print(" {any} {any}", .{ v[0], v[1] }),
+            }
+            for ([_]zss.values.types.BackgroundPosition.SideOffset{ r.position.x, r.position.y }) |axis| {
+                try w.print(" {s}", .{@tagName(axis.side)});
+                switch (axis.offset) {
+                    inline else => |v, tag| try w.print(" {s} {any}", .{ @tagName(tag), v }),
+                }
+            }
+        },
+    }
     for (gradient.stops) |stop| try w.print("|{any} {any}", .{ stop.color, stop.position });
     const entry = try env.gradients.getOrPut(env.allocator, key.items);
     if (entry.found_existing) {
@@ -874,7 +892,7 @@ pub fn internGradient(env: *Environment, gradient: zss.values.types.Gradient) !*
     const stops = try env.allocator.dupe(zss.values.types.Gradient.Stop, gradient.stops);
     errdefer env.allocator.free(stops);
     const copy = try env.allocator.create(zss.values.types.Gradient);
-    copy.* = .{ .repeating = gradient.repeating, .direction = gradient.direction, .stops = stops };
+    copy.* = .{ .repeating = gradient.repeating, .kind = gradient.kind, .stops = stops };
     entry.key_ptr.* = owned_key;
     entry.value_ptr.* = copy;
     return copy;

@@ -2227,20 +2227,25 @@ fn parseLength(ctx: *Context) ?types.Length {
 
 /// `linear-gradient()` / `repeating-linear-gradient()` (CSS Images 3 §3.1, §3.5):
 ///   [ <angle> | to <side-or-corner> ]? , <color-stop-list>
+/// `radial-gradient()` / `repeating-radial-gradient()` (§3.2):
+///   [ <radial-shape> || <radial-size> ]? [ at <position> ]? , <color-stop-list>
 /// with the color stop list of CSS Images 4 §3.5.1 (one stop is a list, a stop has up
 /// to two positions, a color hint may stand between two stops). A unitless 0 is an
 /// angle here (as in browsers). Not parsed, so not a gradient: a color interpolation
-/// method (`in oklch`), a `calc()` that mixes lengths and percentages as a position,
-/// radial and conic gradients, the prefixed forms. Consumes nothing on failure.
+/// method (`in oklch`), a `calc()` as a stop position or a radial size (Chromium rejects
+/// the latter too), conic gradients, the prefixed forms. Consumes nothing on failure.
 pub fn gradient(ctx: *Context, env: *Environment) !?*const types.Gradient {
     const item = ctx.next() orelse return null;
     if (item.tag != .function) {
         ctx.resetPoint(item.index);
         return null;
     }
-    const repeating = ctx.source_code.mapIdentifierValue(item.index.location(ctx.ast), bool, &.{
-        .{ "linear-gradient", false },
-        .{ "repeating-linear-gradient", true },
+    const Form = struct { radial: bool, repeating: bool };
+    const form = ctx.source_code.mapIdentifierValue(item.index.location(ctx.ast), Form, &.{
+        .{ "linear-gradient", .{ .radial = false, .repeating = false } },
+        .{ "repeating-linear-gradient", .{ .radial = false, .repeating = true } },
+        .{ "radial-gradient", .{ .radial = true, .repeating = false } },
+        .{ "repeating-radial-gradient", .{ .radial = true, .repeating = true } },
     }) orelse {
         ctx.resetPoint(item.index);
         return null;
@@ -2248,19 +2253,100 @@ pub fn gradient(ctx: *Context, env: *Environment) !?*const types.Gradient {
     var stops: std.ArrayListUnmanaged(types.Gradient.Stop) = .empty;
     defer stops.deinit(env.allocator);
     const state = ctx.enterSequence(item.index);
-    const direction = gradientArguments(ctx, env.allocator, &stops) catch |err| {
-        ctx.resetState(state);
-        return err;
+    const kind: ?types.Gradient.Kind = blk: {
+        const head: ?types.Gradient.Kind = if (form.radial)
+            (if (radialGradientHead(ctx)) |r| .{ .radial = r } else null)
+        else
+            (if (linearGradientHead(ctx)) |d| .{ .linear = d } else null);
+        const k = head orelse break :blk null;
+        if (!(gradientStops(ctx, env.allocator, &stops) catch |err| {
+            ctx.resetState(state);
+            return err;
+        })) break :blk null;
+        break :blk k;
     };
     ctx.resetState(state);
-    const dir = direction orelse {
+    const k = kind orelse {
         ctx.resetPoint(item.index);
         return null;
     };
-    return try env.internGradient(.{ .repeating = repeating, .direction = dir, .stops = stops.items });
+    return try env.internGradient(.{ .repeating = form.repeating, .kind = k, .stops = stops.items });
 }
 
-fn gradientArguments(ctx: *Context, allocator: Allocator, stops: *std.ArrayListUnmanaged(types.Gradient.Stop)) !?types.Gradient.Direction {
+/// What comes before the color stops of a radial gradient, with the comma after it
+/// when there is any (CSS Images 3 §3.2.1). A circle's size is one <length>; an
+/// ellipse's two <length-percentage>; neither is negative. The shape left out is a
+/// circle for one length and an ellipse otherwise.
+fn radialGradientHead(ctx: *Context) ?types.Gradient.Radial {
+    const Radial = types.Gradient.Radial;
+    var shape: ?Radial.Shape = null;
+    var size: ?Radial.RadialSize = null;
+    // Lengths given for the size: 0, 1 (a circle's radius) or 2 (an ellipse's).
+    var lengths: u2 = 0;
+    var any = false;
+    for (0..2) |_| {
+        if (shape == null) if (keyword(ctx, Radial.Shape, &.{ .{ "circle", .circle }, .{ "ellipse", .ellipse } })) |s| {
+            shape = s;
+            any = true;
+            continue;
+        };
+        if (size == null) {
+            if (keyword(ctx, Radial.Extent, &.{
+                .{ "closest-side", .closest_side },
+                .{ "closest-corner", .closest_corner },
+                .{ "farthest-side", .farthest_side },
+                .{ "farthest-corner", .farthest_corner },
+            })) |e| {
+                size = .{ .extent = e };
+                any = true;
+                continue;
+            }
+            if (lengthPercentage(ctx, types.Gradient.Offset)) |first| {
+                if (radialLengthNegative(first)) return null;
+                if (lengthPercentage(ctx, types.Gradient.Offset)) |second| {
+                    if (radialLengthNegative(second)) return null;
+                    size = .{ .explicit = .{ first, second } };
+                    lengths = 2;
+                } else {
+                    // One value: a circle's radius, a length only.
+                    if (first == .percentage) return null;
+                    size = .{ .explicit = .{ first, first } };
+                    lengths = 1;
+                }
+                any = true;
+                continue;
+            }
+        }
+        break;
+    }
+    const sz: Radial.RadialSize = size orelse .{ .extent = .farthest_corner };
+    // The shape left out: a circle for one length, else an ellipse. A circle takes one
+    // length, an ellipse two values.
+    const shp: Radial.Shape = shape orelse if (lengths == 1) .circle else .ellipse;
+    switch (shp) {
+        .circle => if (lengths == 2) return null,
+        .ellipse => if (lengths == 1) return null,
+    }
+    var center: types.BackgroundPosition = Radial.center;
+    if (keyword(ctx, bool, &.{.{ "at", true }})) |_| {
+        center = background.maskPosition(ctx) orelse return null;
+        any = true;
+    }
+    if (any) {
+        const comma = ctx.next() orelse return null;
+        if (comma.tag != .token_comma) return null;
+    }
+    return .{ .shape = shp, .size = sz, .position = center };
+}
+
+fn radialLengthNegative(v: types.Gradient.Offset) bool {
+    return switch (v) {
+        inline else => |n| n < 0,
+    };
+}
+
+/// What comes before the color stops of a linear gradient, with its comma.
+fn linearGradientHead(ctx: *Context) ?types.Gradient.Direction {
     const Gradient = types.Gradient;
     var direction: ?Gradient.Direction = null;
     if (angle(ctx)) |degrees| {
@@ -2289,7 +2375,12 @@ fn gradientArguments(ctx: *Context, allocator: Allocator, stops: *std.ArrayListU
         const comma = ctx.next() orelse return null;
         if (comma.tag != .token_comma) return null;
     }
+    return direction orelse Gradient.to_bottom;
+}
 
+/// A <color-stop-list> to the end of the arguments; false when it is not one.
+fn gradientStops(ctx: *Context, allocator: Allocator, stops: *std.ArrayListUnmanaged(types.Gradient.Stop)) !bool {
+    const Gradient = types.Gradient;
     var last_is_hint = false;
     while (true) {
         if (color(ctx)) |stop_color| {
@@ -2300,15 +2391,14 @@ fn gradientArguments(ctx: *Context, allocator: Allocator, stops: *std.ArrayListU
             last_is_hint = false;
         } else if (lengthPercentage(ctx, Gradient.Offset)) |hint| {
             // A hint stands between two color stops.
-            if (stops.items.len == 0 or last_is_hint) return null;
+            if (stops.items.len == 0 or last_is_hint) return false;
             try stops.append(allocator, .{ .color = null, .position = hint });
             last_is_hint = true;
-        } else return null;
+        } else return false;
         const comma = ctx.next() orelse break;
-        if (comma.tag != .token_comma) return null;
+        if (comma.tag != .token_comma) return false;
     }
-    if (last_is_hint) return null;
-    return direction orelse Gradient.to_bottom;
+    return !last_is_hint;
 }
 
 /// Parse a color and return its RGBA u32 value.
