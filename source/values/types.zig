@@ -1556,6 +1556,24 @@ pub const DashList = struct {
     values: []const StrokeLength,
 };
 
+/// `font-feature-settings` (CSS Fonts 4 §6.12): `normal` or the features, interned by
+/// the environment. The computed list has one entry per tag (the last given wins),
+/// sorted by tag (Chromium's computed value).
+pub const FontFeatureSettings = union(enum) {
+    normal,
+    list: *const FeatureList,
+};
+
+pub const FeatureList = struct {
+    features: []const Feature,
+};
+
+pub const Feature = struct {
+    /// The OpenType tag: four characters U+20–U+7E.
+    tag: [4]u8,
+    value: u32,
+};
+
 /// A <transform-list> (Transforms 1 §3), interned by the environment.
 pub const TransformList = struct {
     functions: []const TransformFunction,

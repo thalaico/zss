@@ -1722,6 +1722,8 @@ pub fn font(ctx: *Context, declaration_index: Ast.Index, env: *Environment) !?Re
         .font_weight = .{ .declared = font_weight orelse .normal },
         .font_style = .{ .declared = font_style orelse .normal },
         .line_height = .{ .declared = line_height },
+        // CSS Fonts 4 §2.8: the shorthand resets the other font properties.
+        .font_feature_settings = .{ .declared = .normal },
     } };
 }
 
@@ -1979,6 +1981,51 @@ pub fn @"line-height"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.
     const value = values.parse.lineHeight(ctx) orelse return null;
     if (!ctx.empty()) return null;
     return .{ .font = .{ .line_height = .{ .declared = value } } };
+}
+
+/// `normal | <feature-tag-value>#` (CSS Fonts 4 §6.12): `<feature-tag-value> =
+/// <opentype-tag> [ <integer [0,∞]> | on | off ]?`, the tag a string of four characters
+/// U+20–U+7E. The computed list keeps the last value of each tag, sorted by tag
+/// (Chromium's; it also takes a negative integer, which the grammar does not).
+pub fn @"font-feature-settings"(ctx: *Context, declaration_index: Ast.Index, env: *Environment) !?ReturnType(.@"font-feature-settings") {
+    ctx.initDecl(declaration_index);
+    if (values.parse.keyword(ctx, bool, &.{.{ "normal", true }}) != null) {
+        if (!ctx.empty()) return null;
+        return .{ .font = .{ .font_feature_settings = .{ .declared = .normal } } };
+    }
+    ctx.initDeclList(declaration_index) orelse return null;
+    var list: std.ArrayListUnmanaged(types.Feature) = .empty;
+    defer list.deinit(env.allocator);
+    while (ctx.nextListItem()) |_| {
+        const location = values.parse.string(ctx) orelse return null;
+        var buf: [5]u8 = undefined;
+        const text = ctx.source_code.copyString(location, .{ .buffer = &buf }) catch return null;
+        if (text.len != 4) return null;
+        for (text) |ch| if (ch < 0x20 or ch > 0x7e) return null;
+        var value: u32 = 1;
+        if (values.parse.keyword(ctx, u32, &.{ .{ "on", 1 }, .{ "off", 0 } })) |v| {
+            value = v;
+        } else if (values.parse.integerValue(ctx)) |n| {
+            if (n < 0) return null;
+            value = @intCast(n);
+        }
+        ctx.endListItem() orelse return null;
+        const feature: types.Feature = .{ .tag = text[0..4].*, .value = value };
+        for (list.items) |*f| {
+            if (std.mem.eql(u8, &f.tag, &feature.tag)) {
+                f.value = value;
+                break;
+            }
+        } else try list.append(env.allocator, feature);
+    }
+    if (list.items.len == 0) return null;
+    std.mem.sort(types.Feature, list.items, {}, struct {
+        fn lt(_: void, a: types.Feature, b: types.Feature) bool {
+            return std.mem.order(u8, &a.tag, &b.tag) == .lt;
+        }
+    }.lt);
+    const interned = try env.internFeatureList(list.items);
+    return .{ .font = .{ .font_feature_settings = .{ .declared = .{ .list = interned } } } };
 }
 
 pub fn @"letter-spacing"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"letter-spacing") {

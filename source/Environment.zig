@@ -85,6 +85,8 @@ float_colors: std.StringHashMapUnmanaged(*const zss.values.types.FloatColor) = .
 color_mixes: std.StringHashMapUnmanaged(*const zss.values.types.ColorMix) = .empty,
 /// Interned `box-shadow` lists (`internShadowList`).
 shadow_lists: std.StringHashMapUnmanaged(*const zss.values.types.ShadowList) = .empty,
+/// `font-feature-settings` lists (`internFeatureList`).
+feature_lists: std.StringHashMapUnmanaged(*const zss.values.types.FeatureList) = .empty,
 /// `stroke-dasharray` lists (`internDashList`).
 dash_lists: std.StringHashMapUnmanaged(*const zss.values.types.DashList) = .empty,
 /// Names of counters and counter styles (<custom-ident>s, case-sensitive) that
@@ -337,6 +339,15 @@ pub fn deinit(env: *Environment) void {
             env.allocator.free(entry.key_ptr.*);
         }
         env.shadow_lists.deinit(env.allocator);
+    }
+    {
+        var it = env.feature_lists.iterator();
+        while (it.next()) |entry| {
+            env.allocator.free(entry.value_ptr.*.features);
+            env.allocator.destroy(entry.value_ptr.*);
+            env.allocator.free(entry.key_ptr.*);
+        }
+        env.feature_lists.deinit(env.allocator);
     }
     {
         var it = env.dash_lists.iterator();
@@ -986,6 +997,24 @@ pub fn internShadowList(env: *Environment, list: zss.values.types.ShadowList) !*
     errdefer env.allocator.free(shadows);
     const copy = try env.allocator.create(zss.values.types.ShadowList);
     copy.* = .{ .shadows = shadows };
+    entry.key_ptr.* = owned_key;
+    entry.value_ptr.* = copy;
+    return copy;
+}
+
+/// The environment's copy of the font features `features` (as `internDashList`): the
+/// key is the features' bytes, so equal lists are one pointer.
+pub fn internFeatureList(env: *Environment, features: []const zss.values.types.Feature) !*const zss.values.types.FeatureList {
+    const key = std.mem.sliceAsBytes(features);
+    const entry = try env.feature_lists.getOrPut(env.allocator, key);
+    if (entry.found_existing) return entry.value_ptr.*;
+    errdefer env.feature_lists.removeByPtr(entry.key_ptr);
+    const copy_features = try env.allocator.dupe(zss.values.types.Feature, features);
+    errdefer env.allocator.free(copy_features);
+    const owned_key = try env.allocator.dupe(u8, key);
+    errdefer env.allocator.free(owned_key);
+    const copy = try env.allocator.create(zss.values.types.FeatureList);
+    copy.* = .{ .features = copy_features };
     entry.key_ptr.* = owned_key;
     entry.value_ptr.* = copy;
     return copy;

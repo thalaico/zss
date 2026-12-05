@@ -300,6 +300,8 @@ pub const Font = struct {
     cursor: types.Cursor,
     user_select: types.UserSelect,
     pointer_events: types.PointerEvents,
+    /// CSS Fonts 4 §6.12.
+    font_feature_settings: types.FontFeatureSettings,
     pub const initial_values = Font{
         .font = .default,
         .font_family = .serif, // the UA "standard font" (Chrome: Times New Roman)
@@ -329,6 +331,7 @@ pub const Font = struct {
         .cursor = .auto,
         .user_select = .auto,
         .pointer_events = .auto,
+        .font_feature_settings = .normal,
     };
 };
 

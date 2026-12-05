@@ -429,6 +429,21 @@ pub fn integer(ctx: *Context) ?i32 {
     return null;
 }
 
+/// An <integer>: an integer token, or a math function that resolves to a number,
+/// rounded to the nearest integer, a half toward +∞ (CSS Values 4 §10.9).
+pub fn integerValue(ctx: *Context) ?i32 {
+    if (integer(ctx)) |i| return i;
+    const item = ctx.next() orelse return null;
+    ctx.resetPoint(item.index);
+    if (item.tag != .function) return null;
+    const n: f64 = numberValue(ctx) orelse return null;
+    if (std.math.isNan(n)) return null;
+    const rounded: f64 = @floor(n + 0.5);
+    if (rounded <= -2147483648.0) return std.math.minInt(i32);
+    if (rounded >= 2147483647.0) return std.math.maxInt(i32);
+    return @as(i32, @intFromFloat(rounded));
+}
+
 // Spec: CSS 2.2
 // <length>
 /// A length in an absolute or viewport unit, in px.

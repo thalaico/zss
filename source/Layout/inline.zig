@@ -997,7 +997,7 @@ fn addFaceText(layout: *Layout, ifc: *Ifc, box: Ifc.Size, primary_face: ?Fonts.F
     Fonts.setFaceSize(choice.ft_face, choice.hb_font, size);
     Fonts.setWeightVariation(choice.hb_font, choice.wght);
     const glyph_start: u32 = @intCast(ifc.glyphs.len);
-    try ifcAddText(layout.box_tree, ifc, text, begin, stop, choice.hb_font, .of(font), .of(font), item);
+    try ifcAddText(layout.box_tree, ifc, text, begin, stop, choice.hb_font, .of(font), .of(font), font.font_feature_settings, item);
     const glyph_end: u32 = @intCast(ifc.glyphs.len);
     if (glyph_end == glyph_start) return;
     const pending_family: zss.values.types.FontFamilyPending = if (choice.pending) |p| @enumFromInt(p.family) else .none;
@@ -1038,7 +1038,7 @@ fn addFaceText(layout: *Layout, ifc: *Ifc, box: Ifc.Size, primary_face: ?Fonts.F
 
 /// Shape `text[begin..stop]` (a text node's text, or the part of it one face draws)
 /// with `font` and append its glyphs; source offsets are into `text`.
-fn ifcAddText(box_tree: BoxTreeManaged, ifc: *Ifc, text: []const u8, begin: usize, stop: usize, font: *hb.hb_font_t, white_space: zss.values.types.WhiteSpace, spacing: TextSpacing, item: *ItemAdvance) !void {
+fn ifcAddText(box_tree: BoxTreeManaged, ifc: *Ifc, text: []const u8, begin: usize, stop: usize, font: *hb.hb_font_t, white_space: zss.values.types.WhiteSpace, spacing: TextSpacing, features: zss.values.types.FontFeatureSettings, item: *ItemAdvance) !void {
     const buffer = hb.hb_buffer_create() orelse unreachable;
     defer hb.hb_buffer_destroy(buffer);
     // TODO: Need to put a limit on the length of text
@@ -1057,7 +1057,7 @@ fn ifcAddText(box_tree: BoxTreeManaged, ifc: *Ifc, text: []const u8, begin: usiz
     // time (Blink shapes a text item whole: kerning and ligatures see the spaces —
     // Liberation Sans kerns " T" by 18/64 px). A segment ends at a tab or a forced
     // break, which are not shaped.
-    var seg: Segment = .{ .pre_wrap = white_space.preWrap(), .spacing = spacing };
+    var seg: Segment = .{ .pre_wrap = white_space.preWrap(), .spacing = spacing, .features = features };
     defer seg.deinit(allocator);
     // The text item the runs belong to (Blink: one item per text node, split at
     // forced breaks); its width is rounded up as a whole (`ItemAdvance`).
@@ -1098,7 +1098,7 @@ fn ifcAddText(box_tree: BoxTreeManaged, ifc: *Ifc, text: []const u8, begin: usiz
         } else if (ch == '\t') {
             if (try seg.addText(allocator, text, run_begin, i)) ifc.ends_in_collapsible_space = false;
             try seg.flush(box_tree, ifc, buffer, font, item, wrap);
-            const space = try shapeRun(buffer, font, " ", true);
+            const space = try shapeRun(buffer, font, " ", true, seg.features);
             const space_advance: u16 = if (space.len > 0) @intCast(std.math.clamp(unitsCeil(space[0].advance), 0, std.math.maxInt(u16))) else 0;
             try box_tree.appendSpecialGlyph(ifc, .Tab, space_advance);
             setSrc(ifc, 2, i);
@@ -1129,6 +1129,8 @@ const Segment = struct {
     pre_wrap: bool = false,
     /// `letter-spacing` / `word-spacing` of the text (CSS Text 3 §7).
     spacing: TextSpacing = .{},
+    /// `font-feature-settings` of the text (CSS Fonts 4 §6.12).
+    features: zss.values.types.FontFeatureSettings = .normal,
 
     const Piece = struct {
         kind: enum { text, collapsed_space, preserved_spaces },
@@ -1173,7 +1175,7 @@ const Segment = struct {
         }
         if (seg.pieces.items.len == 0) return;
         const allocator = box_tree.ptr.allocator;
-        const shaped = try shapeRun(buffer, font, seg.text.items, seg.spacing.letter == 0);
+        const shaped = try shapeRun(buffer, font, seg.text.items, seg.spacing.letter == 0, seg.features);
         const t_glyphs = Layout.now();
         defer Layout.profile.glyph_ns +|= Layout.now() -| t_glyphs;
 
@@ -1342,14 +1344,16 @@ fn fontKey(font: *hb.hb_font_t) FontKey {
     const coords_hash: u64 = if (len == 0 or coords == null) 0 else std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(coords[0..len]));
     return .{ .ptr = @intFromPtr(font), .x_scale = x, .y_scale = y, .coords = coords_hash };
 }
-const ShapeKey = struct { font: FontKey, ligatures: bool, text: []const u8 };
+/// `features` is the interned feature list's address (0 for `normal`): equal lists are
+/// one pointer (`Environment.internFeatureList`).
+const ShapeKey = struct { font: FontKey, ligatures: bool, features: usize, text: []const u8 };
 const ShapeKeyContext = struct {
     pub fn hash(_: ShapeKeyContext, key: ShapeKey) u64 {
-        const seed = std.hash.Wyhash.hash(@intFromBool(key.ligatures), std.mem.asBytes(&key.font));
+        const seed = std.hash.Wyhash.hash(@intFromBool(key.ligatures) ^ key.features, std.mem.asBytes(&key.font));
         return std.hash.Wyhash.hash(seed, key.text);
     }
     pub fn eql(_: ShapeKeyContext, a: ShapeKey, b: ShapeKey) bool {
-        return std.meta.eql(a.font, b.font) and a.ligatures == b.ligatures and std.mem.eql(u8, a.text, b.text);
+        return std.meta.eql(a.font, b.font) and a.ligatures == b.ligatures and a.features == b.features and std.mem.eql(u8, a.text, b.text);
     }
 };
 threadlocal var shape_arena: std.heap.ArenaAllocator = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -1369,9 +1373,18 @@ pub fn resetShapeCache() void {
 /// Shape `text` with `font`. Without `ligatures` the optional (common) ligatures
 /// are off: CSS Text 3 §7.2, "When the effective spacing between two characters
 /// is not zero ... user agents should not apply optional ligatures" (Blink turns
-/// off `liga` and `clig` for a non-zero letter-spacing).
-fn shapeRun(buffer: *hb.hb_buffer_t, font: *hb.hb_font_t, text: []const u8, ligatures: bool) ![]const ShapedGlyph {
-    const key: ShapeKey = .{ .font = fontKey(font), .ligatures = ligatures, .text = text };
+/// off `liga` and `clig` for a non-zero letter-spacing). `features` are
+/// `font-feature-settings`, applied after that (CSS Fonts 4 §7.2: the property has the
+/// last word).
+fn shapeRun(buffer: *hb.hb_buffer_t, font: *hb.hb_font_t, text: []const u8, ligatures: bool, features: zss.values.types.FontFeatureSettings) ![]const ShapedGlyph {
+    const feature_list: []const zss.values.types.Feature = switch (features) {
+        .normal => &.{},
+        .list => |l| l.features,
+    };
+    const key: ShapeKey = .{ .font = fontKey(font), .ligatures = ligatures, .features = switch (features) {
+        .normal => 0,
+        .list => |l| @intFromPtr(l),
+    }, .text = text };
     if (shape_cache.get(key)) |hit| return hit;
 
     const arena = shape_arena.allocator();
@@ -1384,7 +1397,21 @@ fn shapeRun(buffer: *hb.hb_buffer_t, font: *hb.hb_font_t, text: []const u8, liga
         .{ .tag = hb.hb_tag_from_string("liga", 4), .value = 0, .start = 0, .end = all },
         .{ .tag = hb.hb_tag_from_string("clig", 4), .value = 0, .start = 0, .end = all },
     };
-    if (ligatures) hb.hb_shape(font, buffer, null, 0) else hb.hb_shape(font, buffer, &no_ligatures, no_ligatures.len);
+    if (ligatures and feature_list.len == 0) {
+        hb.hb_shape(font, buffer, null, 0);
+    } else {
+        var all_features: [66]hb.hb_feature_t = undefined;
+        var n: usize = 0;
+        if (!ligatures) {
+            all_features[0..2].* = no_ligatures;
+            n = 2;
+        }
+        for (feature_list[0..@min(feature_list.len, all_features.len - n)]) |f| {
+            all_features[n] = .{ .tag = hb.hb_tag_from_string(&f.tag, 4), .value = f.value, .start = 0, .end = all };
+            n += 1;
+        }
+        hb.hb_shape(font, buffer, &all_features, @intCast(n));
+    }
     Layout.profile.shape_ns +|= Layout.now() -| t_shape;
     Layout.profile.shape_calls +|= 1;
 
@@ -1407,7 +1434,7 @@ fn shapeRun(buffer: *hb.hb_buffer_t, font: *hb.hb_font_t, text: []const u8, liga
         }
         g.* = .{ .index = glyph_infos[i].codepoint, .advance = advance, .cluster = glyph_infos[i].cluster };
     }
-    try shape_cache.put(arena, .{ .font = key.font, .ligatures = ligatures, .text = try arena.dupe(u8, text) }, glyphs);
+    try shape_cache.put(arena, .{ .font = key.font, .ligatures = ligatures, .features = key.features, .text = try arena.dupe(u8, text) }, glyphs);
     return glyphs;
 }
 
