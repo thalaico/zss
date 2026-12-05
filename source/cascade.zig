@@ -987,6 +987,9 @@ fn isFastMatch(data: []const selectors.Data, complex_selector_index: selectors.D
             .type => {
                 idx += 1;
                 const et = data[idx].type_selector;
+                // A namespace prefix other than `*|` is a test of its own
+                // (Selectors 4 §5.2): the key holds the local name only.
+                if (et.namespace != .any) return false;
                 switch (key) {
                     .type_name => |tn| if (et.name == tn) continue,
                     else => {},
@@ -2403,7 +2406,7 @@ fn applySourceImpl(ctx: *RunContext, source: *const Source, env: *const Environm
         const has_id = env.nodes_to_ids.get(node) != null;
 
         // Compute keys for both cache levels
-        var cross_key: u64 = @intFromEnum(element_type.name);
+        var cross_key: u64 = @intFromEnum(element_type.name) ^ (@as(u64, @intFromEnum(element_type.namespace)) << 40);
         if (env.nodes_to_classes.get(node)) |cls_list| {
             for (cls_list) |cls| cross_key = cross_key *% 31 +% @intFromEnum(cls);
         }
