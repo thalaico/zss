@@ -77,6 +77,10 @@ pub const Repaint = struct {
     /// backgrounds, so the element's descendants are repainted too.
     color: bool,
     border_colors: bool,
+    /// The `transform` group changed (`cascade.classifyChange`): the element's
+    /// matrix is computed again; its boxes hold only while it stays transformed or
+    /// untransformed (`Layout.repaintInPlace` checks it).
+    transform: bool = false,
 };
 
 /// A paint-only change that still needs layout: a table's collapsing border

@@ -236,6 +236,7 @@ pub fn refreshPaintValues(sc: *StyleComputer, comptime stage: Stage, node: NodeI
     entry.opacity = sc.getSpecifiedValueForElement(stage, .opacity, node, cascaded);
     const font_px: f32 = if (entry.font) |f| f.font_size.px_val() else 16;
     entry.box_shadow = computeBoxShadow(sc.getSpecifiedValueForElement(stage, .box_shadow, node, cascaded), font_px, rootFontSizePx(stage, sc, node));
+    entry.transform = computeTransform(sc.getSpecifiedValueForElement(stage, .transform, node, cascaded), font_px, rootFontSizePx(stage, sc, node));
 }
 
 /// Whether this layout visited `node` (generated its boxes, or computed its

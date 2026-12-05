@@ -263,7 +263,12 @@ fn elementTransforms(env: *const Environment, box_tree: *BoxTree) !void {
 /// cosmetic fields are rewritten in place. No box is generated, measured or
 /// moved. The cascade for the changed elements has run; the node count is the
 /// one `box_tree` was laid out with.
-/// False, with nothing touched, when `box_tree` was laid out for another viewport.
+/// A `transform` change rewrites the element's computed values and the matrices
+/// (`BoxTree.transforms`, from the boxes' unchanged reference boxes); the caller
+/// computes geometry again.
+/// False, with nothing touched, when `box_tree` was laid out for another viewport,
+/// or when a transform change makes an element transformed or untransformed (its
+/// box is then a containing block and a stacking context, or no longer one).
 pub fn repaintInPlace(layout: *Layout, box_tree: *BoxTree, changes: []const reuse.Repaint) Error!bool {
     const width_units = math.pixelsToUnits(layout.inputs.width) orelse return error.ViewportTooLarge;
     const height_units = math.pixelsToUnits(layout.inputs.height) orelse return error.ViewportTooLarge;
@@ -276,8 +281,30 @@ pub fn repaintInPlace(layout: *Layout, box_tree: *BoxTree, changes: []const reus
     defer layout.allocator.free(blocked);
     @memset(blocked, false);
     try layout.computer.adoptTable(.box_gen, box_tree.allocator, &box_tree.computed_styles, count, blocked);
-    defer box_tree.computed_styles = layout.computer.takeStage(.box_gen);
-    try reuse.repaintList(layout, changes);
+    var transforms = false;
+    for (changes) |r| {
+        if (!r.transform) continue;
+        transforms = true;
+        const after = zss.values.transform.transformed(layout.computer.getSpecifiedValueForNode(.box_gen, .transform, r.node));
+        const before = switch (box_tree.node_to_generated_box.get(r.node) orelse continue) {
+            .block_ref => |ref| box_tree.getSubtree(ref.subtree).view().items(.intrinsic)[ref.index].transformed,
+            // A non-replaced inline box is not transformable (Transforms 1 §3).
+            .inline_box, .text => continue,
+        };
+        if (after != before) {
+            box_tree.computed_styles = layout.computer.takeStage(.box_gen);
+            return false;
+        }
+    }
+    {
+        errdefer box_tree.computed_styles = layout.computer.takeStage(.box_gen);
+        try reuse.repaintList(layout, changes);
+    }
+    box_tree.computed_styles = layout.computer.takeStage(.box_gen);
+    if (transforms) {
+        box_tree.transforms.clearRetainingCapacity();
+        try elementTransforms(layout.inputs.env, box_tree);
+    }
     return true;
 }
 
