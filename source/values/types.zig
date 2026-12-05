@@ -548,12 +548,52 @@ pub const FlexWrap = enum {
     wrap_reverse,
 };
 
-pub const WhiteSpace = enum {
-    normal,
-    nowrap,
-    pre,
-    pre_wrap,
-    pre_line,
+/// CSS Text 4 §3.1 `white-space-collapse`. NOT DONE: `break-spaces` (rejected).
+pub const WhiteSpaceCollapse = enum { collapse, preserve, preserve_breaks };
+
+/// CSS Text 4 §6.1 `text-wrap-mode`.
+pub const TextWrapMode = enum { wrap, nowrap };
+
+/// CSS Text 4 §6.2 `text-wrap-style`. `stable` wraps as `auto` (greedy, each line
+/// on its own — what the spec asks of it). NOT DONE: `balance`, `pretty` (rejected).
+pub const TextWrapStyle = enum { auto, stable };
+
+/// The two white-space longhands of an element (CSS Text 4 §3: `white-space` is
+/// their shorthand), with what layout asks of them.
+pub const WhiteSpace = struct {
+    collapse: WhiteSpaceCollapse = .collapse,
+    mode: TextWrapMode = .wrap,
+
+    pub fn of(font: anytype) WhiteSpace {
+        return .{ .collapse = font.white_space_collapse, .mode = font.text_wrap_mode };
+    }
+    /// Spaces and tabs collapse (§4.1.1).
+    pub fn collapsesSpaces(ws: WhiteSpace) bool {
+        return ws.collapse != .preserve;
+    }
+    /// Segment breaks are forced breaks.
+    pub fn preservesBreaks(ws: WhiteSpace) bool {
+        return ws.collapse != .collapse;
+    }
+    pub fn wraps(ws: WhiteSpace) bool {
+        return ws.mode == .wrap;
+    }
+    /// `pre-wrap`: preserved spaces at the end of a line hang (§4.1.3).
+    pub fn preWrap(ws: WhiteSpace) bool {
+        return ws.collapse == .preserve and ws.mode == .wrap;
+    }
+    /// `pre-line` behaviour: spaces collapse, breaks are kept.
+    pub fn preLine(ws: WhiteSpace) bool {
+        return ws.collapse == .preserve_breaks;
+    }
+    /// The legacy `white-space` keyword this pair is, if any (§3).
+    pub fn keyword(ws: WhiteSpace) ?[]const u8 {
+        return switch (ws.collapse) {
+            .collapse => if (ws.mode == .wrap) "normal" else "nowrap",
+            .preserve => if (ws.mode == .wrap) "pre-wrap" else "pre",
+            .preserve_breaks => if (ws.mode == .wrap) "pre-line" else null,
+        };
+    }
 };
 
 pub const OverflowWrap = enum {

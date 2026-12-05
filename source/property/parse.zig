@@ -336,7 +336,49 @@ pub fn @"white-space"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.
     ctx.initDecl(declaration_index);
     const value = values.parse.whiteSpace(ctx) orelse return null;
     if (!ctx.empty()) return null;
-    return .{ .font = .{ .white_space = .{ .declared = value } } };
+    return .{ .font = .{ .white_space_collapse = .{ .declared = value.collapse }, .text_wrap_mode = .{ .declared = value.mode } } };
+}
+
+pub fn @"white-space-collapse"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"white-space-collapse") {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.whiteSpaceCollapse(ctx) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .font = .{ .white_space_collapse = .{ .declared = value } } };
+}
+
+pub fn @"text-wrap-mode"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"text-wrap-mode") {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.textWrapMode(ctx) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .font = .{ .text_wrap_mode = .{ .declared = value } } };
+}
+
+pub fn @"text-wrap-style"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"text-wrap-style") {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.textWrapStyle(ctx) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .font = .{ .text_wrap_style = .{ .declared = value } } };
+}
+
+/// CSS Text 4 §6.3 `text-wrap: <'text-wrap-mode'> || <'text-wrap-style'>`.
+pub fn @"text-wrap"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"text-wrap") {
+    ctx.initDecl(declaration_index);
+    var mode: ?types.TextWrapMode = null;
+    var style: ?types.TextWrapStyle = null;
+    while (true) {
+        if (mode == null) if (values.parse.textWrapMode(ctx)) |m| {
+            mode = m;
+            continue;
+        };
+        if (style == null) if (values.parse.textWrapStyle(ctx)) |st| {
+            style = st;
+            continue;
+        };
+        break;
+    }
+    if (mode == null and style == null) return null;
+    if (!ctx.empty()) return null;
+    return .{ .font = .{ .text_wrap_mode = .{ .declared = mode orelse .wrap }, .text_wrap_style = .{ .declared = style orelse .auto } } };
 }
 
 pub fn @"overflow-wrap"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"overflow-wrap") {

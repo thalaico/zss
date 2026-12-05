@@ -353,8 +353,8 @@ pub fn inlineElement(box_gen: *BoxGen, node: NodeId, inner_inline: BoxStyle.Inne
                     // Preserved white space is content (CSS Text 3 §4.1.1).
                     for (text) |ch| {
                         const visible = switch (ch) {
-                            ' ', '\t' => font.white_space == .pre or font.white_space == .pre_wrap,
-                            '\n' => font.white_space != .normal and font.white_space != .nowrap,
+                            ' ', '\t' => zss.values.types.WhiteSpace.of(font).collapse == .preserve,
+                            '\n' => zss.values.types.WhiteSpace.of(font).preservesBreaks(),
                             '\r', 0x0c => false,
                             else => true,
                         };
@@ -700,7 +700,7 @@ fn pushRootInlineBox(box_gen: *BoxGen) !void {
     const root_font = block_font orelse layout.computer.computedFont(.box_gen);
     setInlineBoxMetrics(layout, ifc.ptr, index, root_font, .baseline, null);
     try ifcAddBoxStart(layout.box_tree, ifc.ptr, index);
-    try ctx.pushInlineBox(layout.allocator, index, wraps(root_font.white_space));
+    try ctx.pushInlineBox(layout.allocator, index, zss.values.types.WhiteSpace.of(root_font).wraps());
     ctx.ifc.top.?.min_depth = ctx.boxDepth();
 }
 
@@ -780,7 +780,7 @@ fn pushInlineBox(box_gen: *BoxGen, node: NodeId) !Ifc.Size {
     if (layout.computer.committedValue(.box_gen, .font, node)) |font| {
         const box_style = layout.computer.committedValue(.box_gen, .box_style, node);
         setInlineBoxMetrics(layout, ifc.ptr, index, font, if (box_style) |b| b.vertical_align else .baseline, ctx.inline_box.top.?.index);
-        wrap = wraps(font.white_space);
+        wrap = zss.values.types.WhiteSpace.of(font).wraps();
     }
     try ifcAddBoxStart(layout.box_tree, ifc.ptr, index);
     try ctx.pushInlineBox(layout.allocator, index, wrap);
@@ -798,7 +798,7 @@ fn popInlineBox(box_gen: *BoxGen) !Ifc.Size {
     // space follows (`line_breaks.zig`).
     if (inline_box.node) |node| {
         if (layout.computer.committedValue(.box_gen, .font, node)) |font| {
-            if (font.white_space != .nowrap and font.white_space != .pre) {
+            if (zss.values.types.WhiteSpace.of(font).wraps()) {
                 try ifc.ptr.break_box_ends.append(layout.allocator, .{
                     .end = @intCast(ifc.ptr.break_text.items.len),
                     .glyph = @intCast(ifc.ptr.glyphs.len - 1),
@@ -831,9 +831,6 @@ fn breakGlyph(ifc: *const Ifc) u32 {
     return @intCast(end - 1);
 }
 
-fn wraps(white_space: zss.values.types.WhiteSpace) bool {
-    return white_space != .nowrap and white_space != .pre;
-}
 
 /// An atomic inline: a soft wrap opportunity before and after it (CSS Text 3
 /// §5.5, "for Web-compatibility") where the `white-space` of the nearest common
@@ -1000,7 +997,7 @@ fn addFaceText(layout: *Layout, ifc: *Ifc, box: Ifc.Size, primary_face: ?Fonts.F
     Fonts.setFaceSize(choice.ft_face, choice.hb_font, size);
     Fonts.setWeightVariation(choice.hb_font, choice.wght);
     const glyph_start: u32 = @intCast(ifc.glyphs.len);
-    try ifcAddText(layout.box_tree, ifc, text, begin, stop, choice.hb_font, font.white_space, .of(font), item);
+    try ifcAddText(layout.box_tree, ifc, text, begin, stop, choice.hb_font, .of(font), .of(font), item);
     const glyph_end: u32 = @intCast(ifc.glyphs.len);
     if (glyph_end == glyph_start) return;
     const pending_family: zss.values.types.FontFamilyPending = if (choice.pending) |p| @enumFromInt(p.family) else .none;
@@ -1052,24 +1049,15 @@ fn ifcAddText(box_tree: BoxTreeManaged, ifc: *Ifc, text: []const u8, begin: usiz
     hb.hb_buffer_set_language(buffer, hb.hb_language_from_string("en", -1));
 
     const allocator = box_tree.ptr.allocator;
-    const collapse = switch (white_space) {
-        .normal, .nowrap, .pre_line => true,
-        .pre, .pre_wrap => false,
-    };
-    const preserve_breaks = switch (white_space) {
-        .normal, .nowrap => false,
-        .pre, .pre_wrap, .pre_line => true,
-    };
-    const wrap = switch (white_space) {
-        .normal, .pre_wrap, .pre_line => true,
-        .nowrap, .pre => false,
-    };
+    const collapse = white_space.collapsesSpaces();
+    const preserve_breaks = white_space.preservesBreaks();
+    const wrap = white_space.wraps();
 
     // CSS Text 3 §4.1.1 makes the collapsed text; it is shaped a segment at a
     // time (Blink shapes a text item whole: kerning and ligatures see the spaces —
     // Liberation Sans kerns " T" by 18/64 px). A segment ends at a tab or a forced
     // break, which are not shaped.
-    var seg: Segment = .{ .pre_wrap = white_space == .pre_wrap, .spacing = spacing };
+    var seg: Segment = .{ .pre_wrap = white_space.preWrap(), .spacing = spacing };
     defer seg.deinit(allocator);
     // The text item the runs belong to (Blink: one item per text node, split at
     // forced breaks); its width is rounded up as a whole (`ItemAdvance`).
@@ -1080,9 +1068,9 @@ fn ifcAddText(box_tree: BoxTreeManaged, ifc: *Ifc, text: []const u8, begin: usiz
         if (preserve_breaks and ch == '\n') {
             _ = try seg.addText(allocator, text, run_begin, i);
             // pre-line: a collapsible space right before a segment break is removed.
-            if (white_space == .pre_line) seg.dropTrailingCollapsedSpace();
+            if (white_space.preLine()) seg.dropTrailingCollapsedSpace();
             try seg.flush(box_tree, ifc, buffer, font, item, wrap);
-            if (white_space == .pre_line) dropTrailingCollapsibleSpace(ifc);
+            if (white_space.preLine()) dropTrailingCollapsibleSpace(ifc);
             try ifcAddLineBreak(box_tree, ifc);
             item.* = .{};
             setSrc(ifc, 2, i);

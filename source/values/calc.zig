@@ -437,6 +437,14 @@ const Parser = struct {
                 return v;
             },
             .function => return p.function(index),
+            // §10.7.1 numeric constants.
+            .token_ident => return .{ .number = p.source_code.mapIdentifierValue(index.location(p.ast), f32, &.{
+                .{ "e", std.math.e },
+                .{ "pi", std.math.pi },
+                .{ "infinity", std.math.inf(f32) },
+                .{ "-infinity", -std.math.inf(f32) },
+                .{ "nan", std.math.nan(f32) },
+            }) orelse return error.Invalid },
             else => return error.Invalid,
         }
     }

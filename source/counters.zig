@@ -482,7 +482,7 @@ fn buildStorage(env: *Environment, element: NodeId, node: NodeId, ua: MarkerUa) 
                 const keep = comptime for ([_][]const u8{
                     "font",         "font_family",    "font_family_list", "font_chain", "font_size", "font_size_info",
                     "generic_monospace", "font_weight", "font_style",  "line_height", "letter_spacing", "word_spacing",
-                    "text_transform", "white_space",  "cursor",
+                    "text_transform", "white_space_collapse", "text_wrap_mode", "text_wrap_style", "cursor",
                 }) |allowed| {
                     if (std.mem.eql(u8, f.name, allowed)) break true;
                 } else false;

@@ -1324,14 +1324,53 @@ pub fn flexWrap(ctx: *Context) ?types.FlexWrap {
     });
 }
 
-pub fn whiteSpace(ctx: *Context) ?types.WhiteSpace {
-    return keyword(ctx, types.WhiteSpace, &.{
-        .{ "normal", .normal },
-        .{ "nowrap", .nowrap },
-        .{ "pre", .pre },
-        .{ "pre-wrap", .pre_wrap },
-        .{ "pre-line", .pre_line },
+pub fn whiteSpaceCollapse(ctx: *Context) ?types.WhiteSpaceCollapse {
+    return keyword(ctx, types.WhiteSpaceCollapse, &.{
+        .{ "collapse", .collapse },
+        .{ "preserve", .preserve },
+        .{ "preserve-breaks", .preserve_breaks },
     });
+}
+
+pub fn textWrapMode(ctx: *Context) ?types.TextWrapMode {
+    return keyword(ctx, types.TextWrapMode, &.{ .{ "wrap", .wrap }, .{ "nowrap", .nowrap } });
+}
+
+pub fn textWrapStyle(ctx: *Context) ?types.TextWrapStyle {
+    return keyword(ctx, types.TextWrapStyle, &.{ .{ "auto", .auto }, .{ "stable", .stable } });
+}
+
+/// CSS Text 4 §3 `white-space`: `normal | pre | pre-wrap | pre-line | nowrap` or
+/// `<'white-space-collapse'> || <'text-wrap-mode'>` (white-space-trim is not
+/// implemented, as in Chromium).
+pub fn whiteSpace(ctx: *Context) ?types.WhiteSpace {
+    const start = ctx.savePoint();
+    if (keyword(ctx, types.WhiteSpace, &.{
+        .{ "normal", .{} },
+        .{ "nowrap", .{ .mode = .nowrap } },
+        .{ "pre", .{ .collapse = .preserve, .mode = .nowrap } },
+        .{ "pre-wrap", .{ .collapse = .preserve } },
+        .{ "pre-line", .{ .collapse = .preserve_breaks } },
+    })) |legacy| {
+        // `nowrap` is also a <'text-wrap-mode'>: `nowrap preserve-breaks` is the pair.
+        if (ctx.empty()) return legacy;
+        ctx.resetPoint(start);
+    }
+    var collapse: ?types.WhiteSpaceCollapse = null;
+    var mode: ?types.TextWrapMode = null;
+    while (true) {
+        if (collapse == null) if (whiteSpaceCollapse(ctx)) |c| {
+            collapse = c;
+            continue;
+        };
+        if (mode == null) if (textWrapMode(ctx)) |m| {
+            mode = m;
+            continue;
+        };
+        break;
+    }
+    if (collapse == null and mode == null) return null;
+    return .{ .collapse = collapse orelse .collapse, .mode = mode orelse .wrap };
 }
 
 pub fn overflowWrap(ctx: *Context) ?types.OverflowWrap {
