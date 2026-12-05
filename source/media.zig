@@ -873,6 +873,73 @@ fn mathLength(allocator: Allocator, text: []const u8, basis: LengthBasis) ?f32 {
     };
 }
 
+// --- Source sizes (HTML §4.8.4.3.10 "parse a sizes attribute") ---
+
+/// The source size in CSS px that the `sizes` attribute `text` gives on `device`: the
+/// first entry whose <media-condition> matches (or that has none), its
+/// <source-size-value> a non-negative <length> (no percentage; a math function
+/// resolved against the device as in a media query, §1.3: em / rem are 16px). An entry
+/// that is not valid is skipped; `auto` (lazy images) is skipped as Chromium does. No
+/// entry: 100vw.
+pub fn sourceSize(allocator: Allocator, text: []const u8, device: Device) Allocator.Error!f32 {
+    const fallback = device.width_px;
+    const source = SourceCode.init(text) catch return fallback;
+    var syntax_parser = zss.syntax.Parser.init(source, allocator);
+    defer syntax_parser.deinit();
+    var ast, const root = syntax_parser.parseListOfComponentValues(allocator) catch |err| switch (err) {
+        error.OutOfMemory => |e| return e,
+        else => return fallback,
+    };
+    defer ast.deinit(allocator);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parser: Parser = .{ .arena = arena, .ast = ast, .source = source };
+    const basis = LengthBasis.ofDevice(device);
+
+    const sequence = root.children(ast);
+    var rest = sequence;
+    var part_start = rest.start;
+    while (true) {
+        // One entry: up to the next top-level comma or the end.
+        var part_end = sequence.end;
+        var at_end = true;
+        while (rest.nextKeepSpaces(ast)) |index| {
+            if (index.tag(ast) == .token_comma) {
+                part_end = index;
+                at_end = false;
+                break;
+            }
+        }
+        const part: Ast.Sequence = .{ .start = part_start, .end = part_end };
+        if (try sourceSizeEntry(&parser, part, basis, device)) |size| return size;
+        if (at_end) return fallback;
+        part_start = rest.start;
+    }
+}
+
+fn sourceSizeEntry(p: *Parser, part: Ast.Sequence, basis: LengthBasis, device: Device) Allocator.Error!?f32 {
+    // The last component value is the size; what is before it the condition.
+    var seq = part;
+    var last: ?Ast.Index = null;
+    while (seq.nextSkipSpaces(p.ast)) |index| last = index;
+    const size_index = last orelse return null;
+    var size_seq: Ast.Sequence = .{ .start = size_index, .end = part.end };
+    const v = (try p.value(&size_seq)) orelse return null;
+    const size = switch (v) {
+        // `0` is a <length>; a negative or unitless non-zero number is not.
+        .dimension, .math, .integer, .number => resolveValue(.length, v, p.arena, basis) orelse return null,
+        else => return null,
+    };
+    if (size < 0 or std.math.isNan(size)) return null;
+    var condition_seq: Ast.Sequence = .{ .start = part.start, .end = size_index };
+    if (condition_seq.emptySkipSpaces(p.ast)) return size;
+    condition_seq = .{ .start = part.start, .end = size_index };
+    const cond = (try p.condition(&condition_seq, true)) orelse return null;
+    if (evaluateCondition(cond, p.arena, device) != .true) return null;
+    return size;
+}
+
 // --- Container queries (CSS Conditional 5 §5) ---
 
 /// What a query container offers a container size query: its content box, on the axes
@@ -1344,4 +1411,16 @@ test "serialization" {
     try expectSerialized("not (color)", "not (color)");
     try expectSerialized("((color) and (hover))", "( (color) and (hover) )");
     try expectSerialized("screen, print", "screen,print");
+}
+
+test "sourceSize" {
+    const a = std.testing.allocator;
+    const device: Device = .{ .width_px = 1280, .height_px = 600 };
+    try std.testing.expectEqual(@as(f32, 640), try sourceSize(a, "(max-width: 600px) 100vw, 50vw", device));
+    try std.testing.expectEqual(@as(f32, 260), try sourceSize(a, "calc(10em + 100px)", device));
+    try std.testing.expectEqual(@as(f32, 250), try sourceSize(a, "(min-width: 2000px) 10px, bogus, 250px", device));
+    try std.testing.expectEqual(@as(f32, 300), try sourceSize(a, "auto, 300px", device));
+    try std.testing.expectEqual(@as(f32, 1280), try sourceSize(a, "50%, -1px", device));
+    try std.testing.expectEqual(@as(f32, 0), try sourceSize(a, "0", device));
+    try std.testing.expectEqual(@as(f32, 1280), try sourceSize(a, "", device));
 }

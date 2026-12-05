@@ -3540,12 +3540,15 @@ test "flex and content-alignment value parsers" {
     // Box Alignment 3 §4.3: `left` / `right` are values of justify-content alone.
     try expect((try ns.run(&env, types.JustifyContent, justifyContent, "left")).? == .left);
     try expect((try ns.run(&env, types.JustifyContent, justifyContent, "right")).? == .right);
-    try expect((try ns.run(&env, types.JustifyContent, alignContent, "space-evenly")).? == .space_evenly);
-    try expect((try ns.run(&env, types.JustifyContent, alignContent, "stretch")).? == .stretch);
-    try expect((try ns.run(&env, types.JustifyContent, alignContent, "left")) == null);
-    // Overflow positions and baselines are not built: rejected, not approximated.
-    try expect((try ns.run(&env, types.JustifyContent, alignContent, "safe center")) == null);
-    try expect((try ns.run(&env, types.JustifyContent, alignContent, "baseline")) == null);
+    try expect((try ns.run(&env, types.AlignContent, alignContent, "space-evenly")).?.value == .space_evenly);
+    try expect((try ns.run(&env, types.AlignContent, alignContent, "stretch")).?.value == .stretch);
+    try expect((try ns.run(&env, types.AlignContent, alignContent, "left")) == null);
+    // Box Alignment 3 §5.1: <overflow-position> with a <content-position>; baselines.
+    const safe_center = (try ns.run(&env, types.AlignContent, alignContent, "safe center")).?;
+    try expect(safe_center.value == .center and safe_center.overflow == .safe);
+    try expect((try ns.run(&env, types.AlignContent, alignContent, "safe space-between")) == null);
+    try expect((try ns.run(&env, types.AlignContent, alignContent, "first baseline")).?.value == .baseline);
+    // Overflow positions are not built for justify-content: rejected, not approximated.
     try expect((try ns.run(&env, types.JustifyContent, justifyContent, "unsafe end")) == null);
 
     // CSS Display 3 §3: order: <integer>.
