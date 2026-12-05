@@ -289,6 +289,7 @@ fn parseComplexOrRelativeSelector(parser: *Parser, data_list: DataListManaged, l
                 .before => .end_before,
                 .after => .end_after,
                 .marker => .end_marker,
+                .placeholder => .end_placeholder,
                 .slotted => .end_slotted,
                 .unrecognized => .end_none,
             };
@@ -308,6 +309,7 @@ fn parseComplexOrRelativeSelector(parser: *Parser, data_list: DataListManaged, l
                     .before => .end_before,
                     .after => .end_after,
                     .marker => .end_marker,
+                    .placeholder => .end_placeholder,
                     .slotted => .end_slotted,
                     .unrecognized => .end_none,
                 };
@@ -946,10 +948,12 @@ fn parsePseudo(comptime pseudo: Pseudo, parser: *Parser) ?switch (pseudo) {
                 // pseudo == .element or .legacy_element
                 if (parser.source_code.mapIdentifierEnum(main_component_index.location(parser.ast), selectors.PseudoElement)) |pe| {
                     switch (pe) {
-                        .before, .after, .marker => return pe,
+                        .before, .after, .marker, .placeholder => return pe,
                         .unrecognized, .slotted => {},
                     }
                 }
+                // `::-webkit-input-placeholder`: Chromium's alias of `::placeholder`.
+                if (pseudo == .element and parser.source_code.mapIdentifierValue(main_component_index.location(parser.ast), enum { placeholder }, &.{.{ "-webkit-input-placeholder", .placeholder }}) != null) return .placeholder;
             }
             return unrecognizedPseudo(pseudo, parser, main_component_index);
         },

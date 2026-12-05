@@ -544,7 +544,7 @@ fn extractRightmostKey(data: []const selectors.Data, complex_selector_index: sel
     return .universal;
 }
 
-const PseudoTag = enum(u3) { none, before, after, marker, slotted, unrecognized };
+const PseudoTag = enum(u3) { none, before, after, marker, placeholder, slotted, unrecognized };
 const SelectorEntry = struct {
     selector: selectors.Data.ListIndex,
     block: Block,
@@ -560,7 +560,7 @@ const SelectorEntry = struct {
     /// Whether the entry's `@container` condition holds for `node`.
     fn conditionHolds(entry: *const SelectorEntry, env: *const Environment, source: *const Source, node: Environment.NodeId, allocator: Allocator) bool {
         if (entry.condition == 0) return true;
-        return zss.containers.holds(env, source.container_conditions.items, entry.condition, node, entry.pseudo == .before or entry.pseudo == .after or entry.pseudo == .marker, allocator);
+        return zss.containers.holds(env, source.container_conditions.items, entry.condition, node, entry.pseudo == .before or entry.pseudo == .after or entry.pseudo == .marker or entry.pseudo == .placeholder, allocator);
     }
 };
 
@@ -1639,6 +1639,7 @@ const RuleIndex = struct {
                         .before => .before,
                         .after => .after,
                         .marker => .marker,
+                        .placeholder => .placeholder,
                         .slotted => .slotted,
                         .unrecognized => .unrecognized,
                     } else .none,
@@ -1751,6 +1752,24 @@ const RunContext = struct {
         try gop.value_ptr.append(allocator, .{ .block = block, .importance = importance });
     }
 
+    /// A `::placeholder` node (`Environment.placeholder_nodes`) takes the
+    /// `::placeholder` declarations of its parent instead of what was matched
+    /// against itself (CSS Pseudo-Elements 4 §4.2: the selectors of the page
+    /// reach a pseudo-element only through its originating element).
+    fn substitutePlaceholders(ctx: *RunContext, env: *const Environment) !void {
+        if (env.placeholder_nodes.count() == 0) return;
+        const allocator = ctx.arena.allocator();
+        var it = env.placeholder_nodes.keyIterator();
+        while (it.next()) |node_ptr| {
+            const node = node_ptr.*;
+            const own = try ctx.element_to_decl_block_list.getOrPut(allocator, node);
+            own.value_ptr.* = .{};
+            const host = node.parent(env) orelse continue;
+            const blocks = ctx.pseudo_to_decl_block_list.get(.{ .node = host, .pseudo = .placeholder }) orelse continue;
+            try own.value_ptr.appendSlice(allocator, blocks.items);
+        }
+    }
+
     fn ensureDocHashes(ctx: *RunContext, env: *const Environment) !void {
         if (ctx.doc_hashes_built) return;
         ctx.doc_hashes_built = true;
@@ -1797,6 +1816,8 @@ pub fn run(list: *const List, env: *Environment, temp_allocator: Allocator) !voi
 
     const t_traverse = std.time.milliTimestamp();
 
+    try ctx.substitutePlaceholders(env);
+
     var element_iterator = ctx.element_to_decl_block_list.iterator();
     while (element_iterator.next()) |entry| {
         const node = entry.key_ptr.*;
@@ -1814,6 +1835,8 @@ pub fn run(list: *const List, env: *Environment, temp_allocator: Allocator) !voi
     var pseudo_iterator = ctx.pseudo_to_decl_block_list.iterator();
     while (pseudo_iterator.next()) |entry| {
         const key = entry.key_ptr.*;
+        // ::placeholder values went to the placeholder node (`substitutePlaceholders`).
+        if (key.pseudo == .placeholder) continue;
         const cascaded_values = try env.cascade_db.addPseudoStorage(env.allocator, key.node, key.pseudo);
         cascaded_values.reset();
         try applyInCascadeOrder(env, cascaded_values, entry.value_ptr.items);
@@ -2031,10 +2054,11 @@ pub const RestyleIndexes = struct {
 /// `changed`, if not null, receives the elements among `nodes` whose
 /// cascaded values may differ from before: their applied declaration
 /// blocks changed, or they have or had ::before / ::after values.
-pub fn restyle(indexes: *const RestyleIndexes, env: *Environment, nodes: []const Environment.NodeId, temp_allocator: Allocator, changed: ?*std.ArrayListUnmanaged(Change)) !void {
+pub fn restyle(indexes: *const RestyleIndexes, env: *Environment, requested: []const Environment.NodeId, temp_allocator: Allocator, changed: ?*std.ArrayListUnmanaged(Change)) !void {
     var ctx = RunContext{ .arena = .init(temp_allocator) };
     defer ctx.arena.deinit();
     const allocator = ctx.arena.allocator();
+    const nodes = try withPlaceholders(env, requested, allocator);
 
     var candidates: std.ArrayListUnmanaged(SelectorEntry) = .{};
     for (restyle_phases, indexes.phases) |phase, sources| {
@@ -2052,6 +2076,8 @@ pub fn restyle(indexes: *const RestyleIndexes, env: *Environment, nodes: []const
             if (shadow_scoped) try env.scopeSlotAssignments(source.scope, &assignments, allocator);
             for (nodes) |node| {
                 if (env.getNodeProperty(.category, node) != .element) continue;
+                // A ::placeholder node takes its parent's ::placeholder declarations.
+                if (env.placeholder_nodes.contains(node)) continue;
                 // As in `applySourceImpl`: style attributes, then rules,
                 // then presentational hints.
                 for (phase.importances) |importance| {
@@ -2073,6 +2099,7 @@ pub fn restyle(indexes: *const RestyleIndexes, env: *Environment, nodes: []const
                             .before => try ctx.appendPseudoDeclBlock(node, .before, entry.block, entry.importance),
                             .after => try ctx.appendPseudoDeclBlock(node, .after, entry.block, entry.importance),
                             .marker => try ctx.appendPseudoDeclBlock(node, .marker, entry.block, entry.importance),
+                            .placeholder => try ctx.appendPseudoDeclBlock(node, .placeholder, entry.block, entry.importance),
                             .unrecognized, .slotted => {},
                         }
                     }
@@ -2130,7 +2157,13 @@ pub fn restyle(indexes: *const RestyleIndexes, env: *Environment, nodes: []const
         storage.reset();
         storage.computed_custom = computed_custom;
         storage.applied_hash = 0;
-        if (ctx.element_to_decl_block_list.getPtr(node)) |blocks| try applyInCascadeOrder(env, storage, blocks.items);
+        const own_blocks = if (!env.placeholder_nodes.contains(node))
+            ctx.element_to_decl_block_list.getPtr(node)
+        else if (node.parent(env)) |host|
+            ctx.pseudo_to_decl_block_list.getPtr(.{ .node = host, .pseudo = .placeholder })
+        else
+            null;
+        if (own_blocks) |blocks| try applyInCascadeOrder(env, storage, blocks.items);
         // The element's ::before / ::after: whether what applies to them changed
         // (the declarations applied, in order: `applied_hash`), or one came or
         // went. Unchanged ones say nothing about the element's own change.
@@ -2168,6 +2201,30 @@ pub fn restyle(indexes: *const RestyleIndexes, env: *Environment, nodes: []const
 
 /// Whether some rule of the author sources of `list` stands under an `@container`
 /// condition: the document's styles then depend on its layout (`zss.containers`).
+/// `nodes` with the ::placeholder node of each of them and the parent of each
+/// ::placeholder node among them: the two are restyled together (the node's
+/// declarations are its parent's ::placeholder ones).
+fn withPlaceholders(env: *const Environment, nodes: []const Environment.NodeId, arena: Allocator) ![]const Environment.NodeId {
+    if (env.placeholder_nodes.count() == 0) return nodes;
+    var set: std.AutoHashMapUnmanaged(Environment.NodeId, void) = .empty;
+    for (nodes) |node| try set.put(arena, node, {});
+    var extra: std.ArrayListUnmanaged(Environment.NodeId) = .empty;
+    var it = env.placeholder_nodes.keyIterator();
+    while (it.next()) |node_ptr| {
+        const node = node_ptr.*;
+        const host = node.parent(env) orelse continue;
+        const has_node = set.contains(node);
+        const has_host = set.contains(host);
+        if (has_node and !has_host) try extra.append(arena, host);
+        if (has_host and !has_node) try extra.append(arena, node);
+    }
+    if (extra.items.len == 0) return nodes;
+    const all = try arena.alloc(Environment.NodeId, nodes.len + extra.items.len);
+    @memcpy(all[0..nodes.len], nodes);
+    @memcpy(all[nodes.len..], extra.items);
+    return all;
+}
+
 pub fn listHasContainerConditions(list: *const List) bool {
     for (list.author) |node| if (nodeHasContainerConditions(node)) return true;
     return false;
@@ -2355,6 +2412,7 @@ fn applySourceImpl(ctx: *RunContext, source: *const Source, env: *const Environm
         pseudo_before_blocks: []const RunContext.BlockImportance,
         pseudo_after_blocks: []const RunContext.BlockImportance,
         pseudo_marker_blocks: []const RunContext.BlockImportance,
+        pseudo_placeholder_blocks: []const RunContext.BlockImportance,
     };
     // Blocks are applied first-wins in cascade-priority order (the selector
     // lists arrive sorted winner-first), so an L2 hit must re-merge the shared
@@ -2385,6 +2443,7 @@ fn applySourceImpl(ctx: *RunContext, source: *const Source, env: *const Environm
     var pseudo_before_collect = std.ArrayListUnmanaged(RunContext.BlockImportance){};
     var pseudo_after_collect = std.ArrayListUnmanaged(RunContext.BlockImportance){};
     var pseudo_marker_collect = std.ArrayListUnmanaged(RunContext.BlockImportance){};
+    var pseudo_placeholder_collect = std.ArrayListUnmanaged(RunContext.BlockImportance){};
     var fast_entries_collect = std.ArrayListUnmanaged(SelectorEntry){};
     var dependent_collect = std.ArrayListUnmanaged(SelectorEntry){};
     var hit_merged = std.ArrayListUnmanaged(SelectorEntry){};
@@ -2466,6 +2525,9 @@ fn applySourceImpl(ctx: *RunContext, source: *const Source, env: *const Environm
                 for (cached.pseudo_marker_blocks) |bi| {
                     try ctx.appendPseudoDeclBlock(node, .marker, bi.block, bi.importance);
                 }
+                for (cached.pseudo_placeholder_blocks) |bi| {
+                    try ctx.appendPseudoDeclBlock(node, .placeholder, bi.block, bi.importance);
+                }
                 full_hit_count += 1;
                 continue;
             }
@@ -2510,6 +2572,7 @@ fn applySourceImpl(ctx: *RunContext, source: *const Source, env: *const Environm
                 pseudo_before_collect.clearRetainingCapacity();
                 pseudo_after_collect.clearRetainingCapacity();
         pseudo_marker_collect.clearRetainingCapacity();
+        pseudo_placeholder_collect.clearRetainingCapacity();
                 for (hit_merged.items) |entry| {
                     const bi = RunContext.BlockImportance{ .block = entry.block, .importance = entry.importance };
                     switch (entry.pseudo) {
@@ -2529,6 +2592,10 @@ fn applySourceImpl(ctx: *RunContext, source: *const Source, env: *const Environm
                             try ctx.appendPseudoDeclBlock(node, .marker, entry.block, entry.importance);
                             try pseudo_marker_collect.append(allocator, bi);
                         },
+                        .placeholder => {
+                            try ctx.appendPseudoDeclBlock(node, .placeholder, entry.block, entry.importance);
+                            try pseudo_placeholder_collect.append(allocator, bi);
+                        },
                         .unrecognized, .slotted => {},
                     }
                 }
@@ -2537,11 +2604,13 @@ fn applySourceImpl(ctx: *RunContext, source: *const Source, env: *const Environm
                 const duped_before = try allocator.dupe(RunContext.BlockImportance, pseudo_before_collect.items);
                 const duped_after = try allocator.dupe(RunContext.BlockImportance, pseudo_after_collect.items);
                 const duped_marker = try allocator.dupe(RunContext.BlockImportance, pseudo_marker_collect.items);
+                const duped_placeholder = try allocator.dupe(RunContext.BlockImportance, pseudo_placeholder_collect.items);
                 try full_cache.put(allocator, full_key, .{
                     .element_blocks = duped_elem,
                     .pseudo_before_blocks = duped_before,
                     .pseudo_after_blocks = duped_after,
                     .pseudo_marker_blocks = duped_marker,
+                    .pseudo_placeholder_blocks = duped_placeholder,
                 });
                 cross_hit_count += 1;
                 continue;
@@ -2555,6 +2624,7 @@ fn applySourceImpl(ctx: *RunContext, source: *const Source, env: *const Environm
         pseudo_before_collect.clearRetainingCapacity();
         pseudo_after_collect.clearRetainingCapacity();
         pseudo_marker_collect.clearRetainingCapacity();
+        pseudo_placeholder_collect.clearRetainingCapacity();
         fast_entries_collect.clearRetainingCapacity();
         dependent_collect.clearRetainingCapacity();
 
@@ -2606,6 +2676,10 @@ fn applySourceImpl(ctx: *RunContext, source: *const Source, env: *const Environm
                         try ctx.appendPseudoDeclBlock(node, .marker, entry.block, entry.importance);
                         try pseudo_marker_collect.append(allocator, bi);
                     },
+                    .placeholder => {
+                        try ctx.appendPseudoDeclBlock(node, .placeholder, entry.block, entry.importance);
+                        try pseudo_placeholder_collect.append(allocator, bi);
+                    },
                     .unrecognized, .slotted => {},
                 }
             }
@@ -2617,11 +2691,13 @@ fn applySourceImpl(ctx: *RunContext, source: *const Source, env: *const Environm
             const duped_before = try allocator.dupe(RunContext.BlockImportance, pseudo_before_collect.items);
             const duped_after = try allocator.dupe(RunContext.BlockImportance, pseudo_after_collect.items);
                 const duped_marker = try allocator.dupe(RunContext.BlockImportance, pseudo_marker_collect.items);
+                const duped_placeholder = try allocator.dupe(RunContext.BlockImportance, pseudo_placeholder_collect.items);
             try full_cache.put(allocator, full_key, .{
                 .element_blocks = duped_elem,
                 .pseudo_before_blocks = duped_before,
                 .pseudo_after_blocks = duped_after,
                     .pseudo_marker_blocks = duped_marker,
+                    .pseudo_placeholder_blocks = duped_placeholder,
             });
             // Populate L2 (cross cache) if first encounter of this (tag, classes)
             if (!cross_cache.contains(cross_key)) {

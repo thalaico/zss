@@ -47,6 +47,11 @@ nodes_to_ids: std.AutoHashMapUnmanaged(NodeId, IdName) = .empty,
 nodes_to_classes: std.AutoHashMapUnmanaged(NodeId, []const ClassName) = .empty,
 nodes_to_attributes: std.AutoHashMapUnmanaged(NodeId, []const NodeAttribute) = .empty,
 node_count: u32 = 0,
+/// The nodes that are the `::placeholder` of their parent, an input or
+/// textarea (CSS Pseudo-Elements 4 §4.2): the host shows the placeholder text as an
+/// element of its own and names it here. The cascade gives such a node its parent's
+/// `::placeholder` declarations and nothing matched against itself.
+placeholder_nodes: std.AutoHashMapUnmanaged(NodeId, void) = .empty,
 /// ::before / ::after pseudo-element nodes (CSS Pseudo 4 §2.6) that
 /// generate a box, created after the cascade by `createPseudoNodes`. They
 /// live in their own node group with node values after the document's, so
@@ -288,6 +293,7 @@ pub fn deinit(env: *Environment) void {
     env.node_properties.deinit(env.allocator);
     env.pseudo_nodes.deinit(env.allocator);
     env.pseudo_links.deinit(env.allocator);
+    env.placeholder_nodes.deinit(env.allocator);
     env.free_pseudo_values.deinit(env.allocator);
     env.markers.deinit(env.allocator);
     env.details.deinit(env.allocator);
@@ -1860,6 +1866,7 @@ pub fn ensureNodeCapacity(env: *Environment, count: u32) !void {
 /// attributes changed) or retire it (it left the document; its NodeId is
 /// not reused).
 pub fn clearNodeData(env: *Environment, node: NodeId) void {
+    _ = env.placeholder_nodes.remove(node);
     if (env.nodes_to_classes.fetchRemove(node)) |kv| env.allocator.free(kv.value);
     if (env.nodes_to_attributes.fetchRemove(node)) |kv| env.allocator.free(kv.value);
     if (env.nodes_to_ids.fetchRemove(node)) |kv| {
