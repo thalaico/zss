@@ -40,6 +40,18 @@ fn endMode(box_gen: *BoxGen) void {
 }
 
 pub fn blockElement(box_gen: *BoxGen, node: NodeId, inner_block: BoxStyle.InnerBlock, position: BoxStyle.Position) !void {
+    _ = try blockElementIn(box_gen, node, inner_block, position, .flow);
+}
+
+/// A float met in inline content (CSS 2.1 §9.5.1): generated as `blockElement`
+/// generates one in block flow, as a child of the IFC's container; the caller
+/// marks its place in the line (`Special.Kind.Float`) and lays its content out
+/// in a flow mode of its own. Returns the index of its block.
+pub fn floatInInline(box_gen: *BoxGen, node: NodeId, inner_block: BoxStyle.InnerBlock, position: BoxStyle.Position) !Subtree.Size {
+    return blockElementIn(box_gen, node, inner_block, position, .@"inline");
+}
+
+fn blockElementIn(box_gen: *BoxGen, node: NodeId, inner_block: BoxStyle.InnerBlock, position: BoxStyle.Position, comptime mode: enum { flow, @"inline" }) !Subtree.Size {
     const computer = &box_gen.getLayout().computer;
     switch (inner_block) {
         .flow, .flex, .grid => {
@@ -109,7 +121,13 @@ pub fn blockElement(box_gen: *BoxGen, node: NodeId, inner_block: BoxStyle.InnerB
             computer.setComputedValue(.box_gen, .opacity, computer.getSpecifiedValue(.box_gen, .opacity));
             computer.commitNode(.box_gen);
 
-            try pushBlock(box_gen, node, sizes, position);
+            const index: Subtree.Size = switch (mode) {
+                .flow => blk: {
+                    try pushBlock(box_gen, node, sizes, position);
+                    break :blk 0;
+                },
+                .@"inline" => try pushInlineFloat(box_gen, node, sizes, position),
+            };
             if (outside_marker) box_gen.stacks.block_info.top.?.out_of_flow = true;
             box_gen.stacks.block_info.top.?.text_align = font_specified.text_align;
             setupContainer(box_gen, inner_block, box_style_specified);
@@ -154,6 +172,7 @@ pub fn blockElement(box_gen: *BoxGen, node: NodeId, inner_block: BoxStyle.InnerB
                     info.is_bfc = true;
                 }
             }
+            return index;
         },
     }
 }
@@ -243,6 +262,19 @@ fn pushBlock(
     box_gen.getLayout().box_tree.ptr.getSubtree(ref.subtree).blocks.items(.containing_block)[ref.index] = .{ cb.width, cb.height orelse -1 };
     try box_gen.getLayout().box_tree.setGeneratedBox(node, .{ .block_ref = ref });
     try box_gen.getLayout().pushNode();
+}
+
+/// `pushBlock` for a float in inline content: the flow it is in is not this
+/// block's (its content gets a flow mode of its own, `inline.floatElement`).
+fn pushInlineFloat(box_gen: *BoxGen, node: NodeId, sizes: BlockUsedSizes, position: BoxStyle.Position) !Subtree.Size {
+    const box_style = BoxStyle{ .outer = .{ .block = .flow }, .position = position };
+    const cb = box_gen.containingBlockSize();
+    const ref = try box_gen.pushFlowBlock(box_style, sizes, .normal, node);
+    box_gen.getLayout().box_tree.ptr.getSubtree(ref.subtree).blocks.items(.containing_block)[ref.index] = .{ cb.width, cb.height orelse -1 };
+    try box_gen.getLayout().box_tree.setGeneratedBox(node, .{ .block_ref = ref });
+    try box_gen.getLayout().pushNode();
+    box_gen.stacks.block_info.top.?.inline_float = true;
+    return ref.index;
 }
 
 fn popBlock(box_gen: *BoxGen) ?void {
@@ -1419,8 +1451,31 @@ pub fn collapsesBottomMargin(is_bfc: bool, height_auto: bool, block_end_edges: U
 /// shortening (CSS 2.1 §9.5): float margin boxes in the IFC's coordinates
 /// (x from its content-box left edge, y from its top). Built per IFC by the
 /// BFC pass (`Layout/bfc.zig`).
+/// The floats an inline formatting context's lines are laid out beside (CSS 2.1
+/// §9.5), in the IFC's coordinates: x from its containing block's content edge,
+/// y from the IFC's top. `bfc.zig` gives it; it grows while the lines are split, as
+/// the IFC's own floats (`Special.Kind.Float`) are placed through `placer`.
 pub const FloatContext = struct {
-    floats: []const PlacedFloat,
+    floats: *const std.ArrayListUnmanaged(PlacedFloat),
+    /// Places the IFC's own floats; null where nothing places them (their glyphs
+    /// then take no space and place nothing).
+    placer: ?Placer = null,
+
+    pub const Placer = struct {
+        ctx: *anyopaque,
+        /// Sizes float block `index` in the formatting context and returns the
+        /// inline size of its margin box.
+        size: *const fn (ctx: *anyopaque, index: Subtree.Size) Unit,
+        /// Places float block `index` by the §9.5.1 rules, its top no higher than
+        /// `y`, and appends its margin box to `floats`.
+        place: *const fn (ctx: *anyopaque, index: Subtree.Size, y: Unit) error{OutOfMemory}!void,
+        /// What `reset` takes back to: the floats placed until now.
+        mark: *const fn (ctx: *anyopaque) Mark,
+        /// Takes back the floats placed after `mark` (a line laid out again).
+        reset: *const fn (ctx: *anyopaque, mark: Mark) void,
+    };
+
+    pub const Mark = struct { floats: usize, exclusions: usize, float_top: Unit };
 
     pub const Side = enum { left, right };
 
@@ -1442,7 +1497,7 @@ pub const FloatContext = struct {
     ) struct { left_offset: Unit, right_limit: Unit } {
         var left_offset: Unit = 0;
         var right_limit: Unit = container_width;
-        for (self.floats) |f| {
+        for (self.floats.items) |f| {
             // Float rect [f.y, f.y + f.h) intersects line range [line_y, line_y + line_h)?
             if (f.y +| f.h <= line_y) continue;
             if (f.y >= line_y +| line_h) continue;

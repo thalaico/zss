@@ -764,6 +764,10 @@ pub const InlineFormattingContext = struct {
     /// (`OutOfFlowInline` / `OutOfFlowBlock`): with `has_inline_blocks`, what tells a
     /// reuse that glyphs of this context name blocks by index (`reuse.takeBlocks`).
     has_out_of_flow: bool = false,
+    /// Some special glyph is a float of this context (`Float`): its lines are laid
+    /// out by the formatting context that places floats (`bfc.zig`); the glyph
+    /// names its block by index too.
+    has_floats: bool = false,
     /// The list marker shapes of `Symbol` glyphs.
     symbols: std.ArrayListUnmanaged(Symbol) = .empty,
 
@@ -1012,6 +1016,11 @@ pub const InlineFormattingContext = struct {
             /// `values.types.MarkerShape`), with the advance Blink gives it.
             /// data is the index of the symbol in `symbols`.
             Symbol = 9,
+            /// Where a float is in the content (CSS 2.1 §9.5.1): line breaking
+            /// places it there — on the line it is met on when it fits beside
+            /// what that line holds, else below that line. Takes no space.
+            /// data is the index of the block box.
+            Float = 10,
             /// Any other value of this enum should never appear in an end user's code.
             _,
         };

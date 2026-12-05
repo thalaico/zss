@@ -89,6 +89,8 @@ pub const SpecialGlyph = union(enum(u16)) {
     OutOfFlowBlock: Subtree.Size,
     /// A list marker's shape: the index of its `Ifc.Symbol`.
     Symbol: u16,
+    /// A float in the content: data is the index of the block box.
+    Float: Subtree.Size,
 };
 
 pub fn appendSpecialGlyph(
@@ -101,7 +103,7 @@ pub fn appendSpecialGlyph(
         .kind = zss.meta.coerceEnum(Ifc.Special.Kind, tag),
         .data = switch (tag) {
             .ZeroGlyphIndex, .LineBreak => undefined,
-            .BoxStart, .BoxEnd, .InlineBlock, .Tab, .OutOfFlowInline, .OutOfFlowBlock, .Symbol => data,
+            .BoxStart, .BoxEnd, .InlineBlock, .Tab, .OutOfFlowInline, .OutOfFlowBlock, .Symbol, .Float => data,
         },
     };
     try ifc.glyphs.append(box_tree.ptr.allocator, .{ .index = 0, .metrics = undefined });

@@ -24,17 +24,19 @@
 //!   and its top margin no longer collapses with the margins before it
 //!   (§9.5.2).
 //! - Every inline formatting context is re-split with the floats beside it
-//!   (line boxes shortened, §9.5), translated to its own position.
+//!   (line boxes shortened, §9.5), translated to its own position. A float in
+//!   inline content (a `Float` special glyph; its block is a child of the IFC
+//!   container) is placed while its line is split (`inlineContent`'s placer):
+//!   at the line's top when it fits beside the line's content, else below
+//!   the line (`inline.zig Lines`).
 //! - Block-level BFC roots (overflow other than visible, flex, grid, tables)
 //!   must not overlap floats: they move down until they fit beside them,
 //!   an auto width narrowing to the space left (§9.5).
 //! - The root's auto height includes its floats' bottom margin edges
 //!   (§10.6.7); an ordinary block's does not (§10.6.3).
 //!
-//! Not handled yet (documented, not approximated): a float that appears in
-//! the middle of inline content splits that content into two inline
-//! formatting contexts, so the text after it starts a new line instead of
-//! continuing on the float's line.
+//! Not handled yet (documented, not approximated): `direction: rtl` and
+//! writing modes; shape-outside.
 const std = @import("std");
 const zss = @import("../zss.zig");
 const Unit = zss.math.Unit;
@@ -60,6 +62,27 @@ const Exclusion = struct {
 const MarginStrut = flow.MarginStrut;
 
 const unresolved = std.math.minInt(Unit);
+
+/// The blocks of an IFC's floats (`Special.Kind.Float`), in content order.
+const FloatGlyphs = struct {
+    ifc: *const BoxTree.InlineFormattingContext,
+    i: usize = 0,
+
+    fn next(it: *FloatGlyphs) ?Subtree.Size {
+        const indices = it.ifc.glyphs.items(.index);
+        while (it.i + 1 < indices.len) {
+            const at = it.i;
+            if (indices[at] != 0) {
+                it.i += 1;
+                continue;
+            }
+            it.i += 2;
+            const special = BoxTree.InlineFormattingContext.Special.decode(indices[at + 1]);
+            if (special.kind == .Float) return @intCast(special.data);
+        }
+        return null;
+    }
+};
 
 /// Lay out the formatting context of BFC root `root` (whose subtree size is
 /// `skip`) at content width `content_w`. Returns the root's auto content
@@ -102,6 +125,11 @@ const Pass = struct {
     strut: MarginStrut = .{},
     /// §9.5.1 rule 5: a float's top is not above an earlier float's.
     float_top: Unit = 0,
+    /// The IFC whose lines are being split (`inlineContent`): its top, and its
+    /// containing block's content edge and width — what its floats are placed in.
+    ifc_top: Unit = 0,
+    ifc_x0: Unit = 0,
+    ifc_width: Unit = 0,
 
     fn deinit(pass: *Pass) void {
         const allocator = pass.layout.allocator;
@@ -215,6 +243,11 @@ const Pass = struct {
             // out-of-flow box) — is where they resolve, not the position
             // before them.
             try pass.pending.append(pass.layout.allocator, index);
+            // Its floats are placed as floats between blocks are.
+            if (ifc.has_floats) {
+                var it = FloatGlyphs{ .ifc = ifc };
+                while (it.next()) |float_index| try pass.float(float_index, x0, width);
+            }
             return;
         }
         try pass.resolve();
@@ -230,7 +263,19 @@ const Pass = struct {
                 .h = e.bottom -| e.top,
             });
         }
-        const floats: ?flow.FloatContext = if (pass.line_floats.items.len > 0) .{ .floats = pass.line_floats.items } else null;
+        pass.ifc_top = ifc_top;
+        pass.ifc_x0 = x0;
+        pass.ifc_width = width;
+        const floats: ?flow.FloatContext = if (pass.line_floats.items.len > 0 or ifc.has_floats) .{
+            .floats = &pass.line_floats,
+            .placer = if (ifc.has_floats) .{
+                .ctx = pass,
+                .size = sizeLineFloat,
+                .place = placeLineFloat,
+                .mark = markLineFloats,
+                .reset = resetLineFloats,
+            } else null,
+        } else null;
         ifc.line_boxes.clearRetainingCapacity();
         const result = inline_layout.splitIntoLineBoxes(pass.layout, pass.subtree, ifc, width, floats) catch return;
         bo.border_size = .{ .w = width, .h = result.height };
@@ -422,7 +467,47 @@ const Pass = struct {
         try pass.placeFloat(index, x0, width);
     }
 
+    // The placer of the floats of the IFC being split (`flow.FloatContext.Placer`),
+    // in its coordinates.
+
+    fn sizeLineFloat(ctx: *anyopaque, index: Subtree.Size) Unit {
+        const pass: *Pass = @ptrCast(@alignCast(ctx));
+        return pass.sizeFloat(index, pass.ifc_width)[0];
+    }
+
+    fn placeLineFloat(ctx: *anyopaque, index: Subtree.Size, y: Unit) error{OutOfMemory}!void {
+        const pass: *Pass = @ptrCast(@alignCast(ctx));
+        try pass.positionFloat(index, pass.ifc_x0, pass.ifc_width, pass.ifc_top +| y);
+        const e = pass.exclusions.items[pass.exclusions.items.len - 1];
+        try pass.line_floats.append(pass.layout.allocator, .{
+            .side = e.side,
+            .x = e.left -| pass.ifc_x0,
+            .y = e.top -| pass.ifc_top,
+            .w = e.right -| e.left,
+            .h = e.bottom -| e.top,
+        });
+    }
+
+    fn markLineFloats(ctx: *anyopaque) flow.FloatContext.Mark {
+        const pass: *Pass = @ptrCast(@alignCast(ctx));
+        return .{ .floats = pass.line_floats.items.len, .exclusions = pass.exclusions.items.len, .float_top = pass.float_top };
+    }
+
+    fn resetLineFloats(ctx: *anyopaque, mark: flow.FloatContext.Mark) void {
+        const pass: *Pass = @ptrCast(@alignCast(ctx));
+        pass.line_floats.shrinkRetainingCapacity(mark.floats);
+        pass.exclusions.shrinkRetainingCapacity(mark.exclusions);
+        pass.float_top = mark.float_top;
+    }
+
     fn placeFloat(pass: *Pass, index: Subtree.Size, x0: Unit, width: Unit) !void {
+        _ = pass.sizeFloat(index, width);
+        try pass.positionFloat(index, x0, width, pass.y +| pass.strut.sum());
+    }
+
+    /// §10.3.5 / §10.6.7: float `index`'s used size in a containing block of
+    /// `width`. Returns its margin box's width and height.
+    fn sizeFloat(pass: *Pass, index: Subtree.Size, width: Unit) [2]Unit {
         const subtree = pass.subtree;
         const specified = subtree.items(.specified_margins)[index];
         const m = subtree.items(.block_margins)[index];
@@ -455,12 +540,21 @@ const Pass = struct {
         margins.right = margin_right;
         bo.border_pos.x = margin_left;
         pass.setMargins(index, m);
-        const outer_w = margin_left +| bo.border_size.w +| margin_right;
+        return .{ margin_left +| bo.border_size.w +| margin_right, m[0] +| bo.border_size.h +| m[1] };
+    }
+
+    /// §9.5.1 rules 4-9: float `index` (sized, `sizeFloat`) placed in the
+    /// containing block [x0, x0 + width), its top no higher than `min_y`.
+    fn positionFloat(pass: *Pass, index: Subtree.Size, x0: Unit, width: Unit, min_y: Unit) !void {
+        const subtree = pass.subtree;
+        const bo = subtree.items(.box_offsets)[index];
+        const margins = subtree.items(.margins)[index];
+        const m = [2]Unit{ margins.top, margins.bottom };
+        const outer_w = margins.left +| bo.border_size.w +| margins.right;
         const outer_h = m[0] +| bo.border_size.h +| m[1];
         const side: flow.FloatContext.Side = if (subtree.items(.float_side)[index] == .left) .left else .right;
 
-        // §9.5.1 rules 4-9.
-        var y = @max(pass.y +| pass.strut.sum(), pass.float_top);
+        var y = @max(min_y, pass.float_top);
         if (subtree.items(.clear_side)[index] != .none) {
             if (pass.clearBottom(subtree.items(.clear_side)[index])) |bottom| y = @max(y, bottom);
         }
@@ -490,7 +584,19 @@ const Pass = struct {
             if (child_top == unresolved) continue;
             const offset = &subtree.items(.offset)[child];
             switch (subtree.items(.type)[child]) {
-                .ifc_container => offset.* = .{ .x = 0, .y = child_top -| content_top },
+                .ifc_container => |ifc_id| {
+                    offset.* = .{ .x = 0, .y = child_top -| content_top };
+                    // Its floats: their place is relative to the IFC's top.
+                    const ifc = pass.layout.box_tree.ptr.getIfc(ifc_id);
+                    if (ifc.has_floats) {
+                        var it = FloatGlyphs{ .ifc = ifc };
+                        while (it.next()) |float_index| {
+                            const float_top = pass.top(float_index).*;
+                            if (float_top == unresolved) continue;
+                            subtree.items(.offset)[float_index].y = float_top -| subtree.items(.box_offsets)[float_index].border_pos.y -| child_top;
+                        }
+                    }
+                },
                 .subtree_proxy => offset.y = child_top - content_top,
                 .block => {
                     const bo = subtree.items(.box_offsets)[child];

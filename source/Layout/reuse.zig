@@ -622,7 +622,7 @@ fn shiftInlineBlocks(ifc: *Ifc, delta: i32) void {
             continue;
         }
         var special = Ifc.Special.decode(indices[g + 1]);
-        if (special.kind == .InlineBlock or special.kind == .OutOfFlowInline or special.kind == .OutOfFlowBlock) {
+        if (special.kind == .InlineBlock or special.kind == .OutOfFlowInline or special.kind == .OutOfFlowBlock or special.kind == .Float) {
             special.data = @intCast(@as(i32, special.data) + delta);
             indices[g + 1] = @bitCast(special);
         }

@@ -680,6 +680,20 @@ pub fn outOfFlowElement(box_gen: *BoxGen, node: NodeId, inner_block: BoxTree.Box
     return box_gen.beginFlowMode(.not_root);
 }
 
+/// A float met in an inline formatting context (CSS 2.1 §9.5.1): it does not end
+/// the line — the line goes on after it, beside it when it is placed on that line.
+/// Its block is generated as the IFC container's child, as an out-of-flow box's is
+/// (`flow.floatInInline`); a `Float` glyph marks where it is in the content, and
+/// line breaking places it there through the formatting context (`bfc.zig`).
+pub fn floatElement(box_gen: *BoxGen, node: NodeId, inner_block: BoxTree.BoxStyle.InnerBlock, position: BoxTree.BoxStyle.Position) !void {
+    const layout = box_gen.getLayout();
+    const ifc = box_gen.inline_context.ifc.top.?;
+    const index = try flow.floatInInline(box_gen, node, inner_block, position);
+    ifc.ptr.has_floats = true;
+    try layout.box_tree.appendSpecialGlyph(ifc.ptr, .Float, index);
+    return box_gen.beginFlowMode(.not_root);
+}
+
 pub fn afterInlineMode() noreturn {
     unreachable;
 }
@@ -2212,8 +2226,8 @@ fn ifcSolveMetrics(ifc: *Ifc, subtree: Subtree.View, fonts: *const Fonts) void {
                 .LineBreak => setMetricsLineBreak(metrics),
                 // Advance set by line breaking (the next tab stop).
                 .Tab => metrics.* = .{ .offset = 0, .advance = 0, .width = 0 },
-                // Out of flow: no space in the line.
-                .OutOfFlowInline, .OutOfFlowBlock => metrics.* = .{ .offset = 0, .advance = 0, .width = 0 },
+                // Out of flow, a float: no space in the line.
+                .OutOfFlowInline, .OutOfFlowBlock, .Float => metrics.* = .{ .offset = 0, .advance = 0, .width = 0 },
                 .Symbol => {
                     const w = ifc.symbols.items[special.data].width;
                     metrics.* = .{ .offset = 0, .advance = w, .width = w };
@@ -2535,7 +2549,7 @@ const IFCLineSplitState = struct {
                     switch (special.kind) {
                         // No content: the spaces before them hang too (a
                         // forced break is in the line when box ends follow it).
-                        .BoxStart, .BoxEnd, .OutOfFlowInline, .OutOfFlowBlock, .LineBreak => {},
+                        .BoxStart, .BoxEnd, .OutOfFlowInline, .OutOfFlowBlock, .Float, .LineBreak => {},
                         else => break,
                     }
                     k -|= 2;
@@ -2853,7 +2867,7 @@ fn canBreakInside(ifc: *const Ifc, line: LineRecord) bool {
 
 fn transparentSpecial(kind: Ifc.Special.Kind) bool {
     return switch (kind) {
-        .BoxStart, .BoxEnd, .OutOfFlowInline, .OutOfFlowBlock, .LineBreak => true,
+        .BoxStart, .BoxEnd, .OutOfFlowInline, .OutOfFlowBlock, .Float, .LineBreak => true,
         else => false,
     };
 }
@@ -3018,78 +3032,225 @@ pub const IFCLineSplitResult = struct {
     longest_line_box_length: Unit,
 };
 
-/// CSS 2.1 §9.5: when a line box can't fit any inline content beside
-/// the floats intersecting it, the line is moved down past the
-/// shortest of those floats. Without this fallback, an IFC sandwiched
-/// between wide floats keeps creating tiny `effective_right -
-/// effective_left` gaps and squeezing one glyph per line into a few
-/// pixels — producing the "char-per-line column" bug that wide
-/// auto-resolved Wikipedia floats trigger.
-///
-/// `min_w` is the minimum horizontal space the line needs to be
-/// useful. `nominal_line_h` matches IFC line height and is a
-/// reasonable proxy for "wide enough for one char or short word".
-fn clearLineYUntilFits(
-    fctx: flow.FloatContext,
-    initial_line_y: Unit,
-    line_h: Unit,
-    container_width: Unit,
-    min_w: Unit,
-) struct { line_y: Unit, left: Unit, right: Unit } {
-    var line_y = initial_line_y;
-    // Iteration limit guards against degenerate cases (overlapping
-    // floats whose combined coverage spans many lines).
-    var attempts: u8 = 0;
-    while (attempts < 32) : (attempts +|= 1) {
-        const ex = fctx.getLineExclusion(line_y, line_h, container_width);
-        if (ex.right_limit -| ex.left_offset >= min_w) {
-            return .{ .line_y = line_y, .left = ex.left_offset, .right = ex.right_limit };
-        }
-        // Find the lowest float bottom among floats intersecting this
-        // line range — that's the first y where one of them stops
-        // contributing to the exclusion.
-        var next_clear: ?Unit = null;
-        for (fctx.floats) |f| {
-            if (f.y +| f.h <= line_y) continue;
-            if (f.y >= line_y +| line_h) continue;
-            const bottom = f.y +| f.h;
-            if (next_clear == null or bottom < next_clear.?) next_clear = bottom;
-        }
-        if (next_clear) |nc| {
-            // Step just past this float's bottom. Other floats may
-            // still intersect the new line range, so we loop.
-            line_y = nc;
-        } else {
-            break;
-        }
-    }
-    const ex = fctx.getLineExclusion(line_y, line_h, container_width);
-    return .{ .line_y = line_y, .left = ex.left_offset, .right = ex.right_limit };
-}
-
-/// Ends the current line box and starts the next one below it, shortened
-/// by the floats beside it.
-const LineStepper = struct {
+/// The line boxes of an IFC beside floats (CSS 2.1 §9.5, §9.5.1), as Blink lays
+/// them out (measured): a line box's space is what the floats leave over its whole
+/// height — first taken over the strut's height, and taken again when the line is
+/// taller; a line whose first content does not fit that space moves down below the
+/// floats in its way, while some are; a float met on a line is placed at the line's
+/// top when it fits beside what the line holds (the content before it moves with
+/// the line's start for a left float), else below the line, as are the floats met
+/// after it on that line. A line laid out again starts from what `Snapshot` kept at
+/// its start.
+const Lines = struct {
     floats: ?flow.FloatContext,
-    nominal_line_h: Unit,
     max_w: Unit,
-    min_w: Unit,
+    strut_h: Unit,
+    /// The current line box's top, from the IFC's top.
+    top: Unit = 0,
+    /// The height the current line's space is taken over.
+    height: Unit = 0,
+    left: Unit = 0,
+    right: Unit,
+    /// Floats met on the current line that did not fit on it.
+    deferred: std.ArrayListUnmanaged(Subtree.Size) = .empty,
+    snapshot: Snapshot = .{},
+    /// Times the current line was laid out again (bounded).
+    attempts: u16 = 0,
+    /// The glyph of the first float met on the current line.
+    first_float: ?usize = null,
+    /// The glyph the current line ends after, when it was laid out again to end
+    /// at a soft wrap opportunity before a float it had met (Blink: the float is
+    /// then met again on the next line).
+    force_end: ?usize = null,
 
-    fn next(self: LineStepper, s: *IFCLineSplitState, lc: LineContext, skipped: usize, line_top: *Unit, right: *Unit) !void {
-        try s.finishLineBox(lc, false, right.*);
-        try lc.layout.box_tree.appendLineBox(lc.ifc, s.line_box);
-        s.newLineBox(skipped);
-        line_top.* += self.nominal_line_h;
-        var left: Unit = 0;
-        right.* = self.max_w;
-        if (self.floats) |f| {
-            const cleared = clearLineYUntilFits(f, line_top.*, self.nominal_line_h, self.max_w, self.min_w);
-            line_top.* = cleared.line_y;
-            left = cleared.left;
-            right.* = cleared.right;
+    const Snapshot = struct {
+        /// The glyph the line starts at.
+        i: usize = 2,
+        cursor: Unit = 0,
+        line_box: Ifc.LineBox = undefined,
+        current_inline_box: Ifc.Size = 0,
+        at_line_start: bool = true,
+        max_top_height: Unit = 0,
+        max_bottom_height: Unit = 0,
+        longest_line_box_length: Unit = 0,
+        ending_forced: bool = false,
+        stack: std.ArrayListUnmanaged(Ifc.Size) = .empty,
+        line_start_boxes: std.ArrayListUnmanaged(Ifc.Size) = .empty,
+        mark: ?flow.FloatContext.Mark = null,
+    };
+
+    fn deinit(self: *Lines, allocator: Allocator) void {
+        self.deferred.deinit(allocator);
+        self.snapshot.stack.deinit(allocator);
+        self.snapshot.line_start_boxes.deinit(allocator);
+    }
+
+    const Band = struct { left: Unit, right: Unit };
+
+    /// The space the floats leave over [y, y + h).
+    fn band(self: *const Lines, y: Unit, h: Unit) Band {
+        const f = self.floats orelse return .{ .left = 0, .right = self.max_w };
+        const ex = f.getLineExclusion(y, @max(h, 1), self.max_w);
+        return .{ .left = ex.left_offset, .right = ex.right_limit };
+    }
+
+    /// The highest float bottom below `y` among the floats over [y, y + h).
+    fn nextBottom(self: *const Lines, y: Unit, h: Unit) ?Unit {
+        const f = self.floats orelse return null;
+        var lowest: ?Unit = null;
+        for (f.floats.items) |fl| {
+            if (fl.y +| fl.h <= y or fl.y >= y +| @max(h, 1)) continue;
+            lowest = @min(lowest orelse fl.y +| fl.h, fl.y +| fl.h);
         }
-        s.line_box.x_offset = left;
-        s.cursor = left;
+        return lowest;
+    }
+
+    /// The current line starts at `top` (its baseline is there until the line
+    /// is finished): its space, and what laying it out again starts from.
+    fn startLine(self: *Lines, s: *IFCLineSplitState) !void {
+        self.top = s.line_box.baseline;
+        self.height = self.strut_h;
+        self.attempts = 0;
+        self.first_float = null;
+        self.force_end = null;
+        const b = self.band(self.top, self.height);
+        self.left = b.left;
+        self.right = b.right;
+        s.line_box.x_offset = b.left;
+        s.cursor = b.left;
+        const snap = &self.snapshot;
+        snap.i = @max(s.line_box.elements[0], 2);
+        snap.cursor = s.cursor;
+        snap.line_box = s.line_box;
+        snap.current_inline_box = s.current_inline_box;
+        snap.at_line_start = s.at_line_start;
+        snap.max_top_height = s.max_top_height;
+        snap.max_bottom_height = s.max_bottom_height;
+        snap.longest_line_box_length = s.longest_line_box_length;
+        snap.ending_forced = s.ending_forced;
+        snap.stack.clearRetainingCapacity();
+        try snap.stack.appendSlice(s.allocator, s.inline_box_stack.items);
+        snap.line_start_boxes.clearRetainingCapacity();
+        try snap.line_start_boxes.appendSlice(s.allocator, s.line_start_boxes.items);
+        snap.mark = if (self.floats) |f| if (f.placer) |p| p.mark(p.ctx) else null else null;
+    }
+
+    /// The finished current line, if it must be laid out again: the glyph to
+    /// start it at, the state put back to its start, at its new top / space.
+    fn redo(self: *Lines, s: *IFCLineSplitState) !?usize {
+        if (self.floats == null or self.attempts >= 64) return null;
+        const h = s.line_box.above +| s.line_box.below;
+        if (s.cursor > self.right +| 1 and (self.left > 0 or self.right < self.max_w)) {
+            // §9.5: its content does not fit beside the floats — below them.
+            if (self.nextBottom(self.top, @max(h, self.strut_h))) |y| {
+                try self.restore(s, y, self.strut_h);
+                return self.snapshot.i;
+            }
+        }
+        if (h > self.height) {
+            const b = self.band(self.top, h);
+            if (b.left != self.left or b.right != self.right) {
+                try self.restore(s, self.top, h);
+                return self.snapshot.i;
+            }
+        }
+        return null;
+    }
+
+    fn restore(self: *Lines, s: *IFCLineSplitState, top: Unit, height: Unit) !void {
+        const snap = &self.snapshot;
+        self.attempts += 1;
+        self.first_float = null;
+        if (snap.mark) |m| {
+            const p = self.floats.?.placer.?;
+            p.reset(p.ctx, m);
+        }
+        self.deferred.clearRetainingCapacity();
+        s.cursor = snap.cursor;
+        s.line_box = snap.line_box;
+        s.current_inline_box = snap.current_inline_box;
+        s.at_line_start = snap.at_line_start;
+        s.max_top_height = snap.max_top_height;
+        s.max_bottom_height = snap.max_bottom_height;
+        s.longest_line_box_length = snap.longest_line_box_length;
+        s.ending_forced = snap.ending_forced;
+        s.inline_box_stack.clearRetainingCapacity();
+        try s.inline_box_stack.appendSlice(s.allocator, snap.stack.items);
+        s.line_start_boxes.clearRetainingCapacity();
+        try s.line_start_boxes.appendSlice(s.allocator, snap.line_start_boxes.items);
+        s.inline_blocks_in_this_line_box.clearRetainingCapacity();
+        self.top = top;
+        self.height = height;
+        const b = self.band(top, height);
+        self.left = b.left;
+        self.right = b.right;
+        s.line_box.baseline = top;
+        s.line_box.x_offset = b.left;
+        s.cursor = b.left;
+    }
+
+    /// The floats the finished line deferred go below it.
+    fn placeDeferred(self: *Lines, bottom: Unit) !void {
+        defer self.deferred.clearRetainingCapacity();
+        const f = self.floats orelse return;
+        const p = f.placer orelse return;
+        for (self.deferred.items) |index| try p.place(p.ctx, index, bottom);
+    }
+
+    /// A float met on the current line (§9.5.1): placed now, at the line's top,
+    /// when no float before it on the line was deferred and it fits beside the
+    /// line's content (Blink: its margin box in the space the line has left), or
+    /// when the line has no content yet; else deferred below the line.
+    fn meetFloat(self: *Lines, s: *IFCLineSplitState, index: Subtree.Size, at: usize, last_break_cursor: *Unit) !void {
+        const f = self.floats orelse return;
+        const p = f.placer orelse return;
+        if (self.first_float == null) self.first_float = at;
+        const w = p.size(p.ctx, index);
+        const empty = s.at_line_start and s.cursor == s.line_box.x_offset;
+        if (self.deferred.items.len > 0 or !(empty or s.cursor +| w <= self.right +| 1)) {
+            try self.deferred.append(s.allocator, index);
+            return;
+        }
+        try p.place(p.ctx, index, self.top);
+        const b = self.band(self.top, self.height);
+        const d = b.left -| self.left;
+        if (d != 0) {
+            // The line's start moves: what it holds moves with it.
+            s.line_box.x_offset +|= d;
+            s.cursor +|= d;
+            last_break_cursor.* +|= d;
+            for (s.inline_blocks_in_this_line_box.items) |*info| info.cursor +|= d;
+        }
+        self.left = b.left;
+        self.right = b.right;
+    }
+
+    /// The line ends at the soft wrap opportunity after glyph `break_at`: when a
+    /// float was met after it, the line is laid out again from its start to end
+    /// there (the float is met again on the next line). Returns the glyph to go
+    /// on from then.
+    fn rewindPastFloat(self: *Lines, s: *IFCLineSplitState, break_at: usize) !?usize {
+        const first = self.first_float orelse return null;
+        if (first <= break_at or self.attempts >= 64) return null;
+        try self.restore(s, self.top, self.height);
+        self.force_end = break_at;
+        return self.snapshot.i;
+    }
+
+    fn endsAfter(self: *const Lines, i: usize) bool {
+        return self.force_end == i;
+    }
+
+    /// Ends the current line box and starts the next one below it. Returns the
+    /// glyph to go on from when the line must be laid out again instead.
+    fn next(self: *Lines, s: *IFCLineSplitState, lc: LineContext, skipped: usize) !?usize {
+        try s.finishLineBox(lc, false, self.right);
+        if (try self.redo(s)) |restart| return restart;
+        try lc.layout.box_tree.appendLineBox(lc.ifc, s.line_box);
+        try self.placeDeferred(s.line_box.baseline +| s.max_bottom_height);
+        s.newLineBox(skipped);
+        try self.startLine(s);
+        return null;
     }
 };
 
@@ -3116,7 +3277,7 @@ fn lineHasContent(ifc: *const Ifc, line: Ifc.LineBox) bool {
                 const m = boxes.items(.margins)[b];
                 if (start.border != 0 or start.padding != 0 or end.border != 0 or end.padding != 0 or m.start != 0 or m.end != 0) return true;
             },
-            .OutOfFlowInline, .OutOfFlowBlock => {},
+            .OutOfFlowInline, .OutOfFlowBlock, .Float => {},
             else => return true,
         }
     }
@@ -3188,20 +3349,6 @@ fn splitLines(
     var s = IFCLineSplitState.init(layout.allocator, top_height, bottom_height);
     defer s.deinit(layout.allocator);
     s.record = record;
-    // Minimum useful inline width: ~one font-em-square. Lines narrower
-    // than this trigger the §9.5 line-clear fallback so we don't
-    // produce char-per-line columns when a wide float dominates the
-    // available width.
-    const min_useful_w: Unit = nominal_line_h;
-    var line_top_y: Unit = 0;
-    var effective_left: Unit = 0;
-    var effective_right: Unit = max_line_box_length;
-    if (parent_float_ctx) |fctx| {
-        const cleared = clearLineYUntilFits(fctx, line_top_y, nominal_line_h, max_line_box_length, min_useful_w);
-        line_top_y = cleared.line_y;
-        effective_left = cleared.left;
-        effective_right = cleared.right;
-    }
 
     const glyphs = ifc.glyphs.slice();
 
@@ -3230,14 +3377,13 @@ fn splitLines(
     // CSS Text 3 §5: a word longer than the line overflows it; the line
     // ends at the next soft wrap opportunity.
     var overflowing = false;
-    var effective_right_mut = effective_right;
-    const lines: LineStepper = .{
+    var lines: Lines = .{
         .floats = parent_float_ctx,
-        .nominal_line_h = nominal_line_h,
+        .strut_h = nominal_line_h,
         .max_w = max_line_box_length,
-        .min_w = min_useful_w,
+        .right = max_line_box_length,
     };
-    var line_top = line_top_y;
+    defer lines.deinit(layout.allocator);
 
     {
         const gi = glyphs.items(.index)[0];
@@ -3248,13 +3394,12 @@ fn splitLines(
         s.pushInlineBox(layout.allocator, 0) catch unreachable;
         s.line_box.elements[1] = 2;
         s.line_box.inline_box = null;
-        // Apply first-line float exclusion: shift line origin past any left
-        // float, narrow wrap point at any right float.
-        s.line_box.x_offset = effective_left;
-        s.cursor = effective_left;
+        // The first line's space beside the floats.
+        try lines.startLine(&s);
     }
 
     var i: usize = 2;
+    outer: while (true) {
     while (i < glyphs.len) : (i += 1) {
         const gi = glyphs.items(.index)[i];
         var metrics = glyphs.items(.metrics)[i];
@@ -3286,9 +3431,9 @@ fn splitLines(
                     }
                     if (ends != 0) s.line_box.elements[1] += 2 + ends;
                     s.ending_forced = true;
-                    try lines.next(&s, lc, if (ends != 0) 0 else 2, &line_top, &effective_right_mut);
                     overflowing = false;
                     last_break_i = null;
+                    if (try lines.next(&s, lc, if (ends != 0) 0 else 2)) |restart| i = restart -| 1;
                     continue;
                 },
                 .Tab => {
@@ -3303,9 +3448,9 @@ fn splitLines(
                     metrics.advance = advance;
                 },
                 .InlineBlock, .ZeroGlyphIndex, .Symbol => s.at_line_start = false,
-                // Out of flow: not content of the line (spaces around it
-                // collapse as if it were not there).
-                .OutOfFlowInline, .OutOfFlowBlock => {},
+                // Out of flow, a float: not content of the line (spaces around
+                // it collapse as if it were not there).
+                .OutOfFlowInline, .OutOfFlowBlock, .Float => {},
             }
         } else if (s.at_line_start) {
             if (spaceAt(ifc, i)) |space| {
@@ -3335,7 +3480,7 @@ fn splitLines(
         // Blink `LineBreaker`: content fits in the available width plus one layout
         // unit (`AvailableWidthToFit`, `LayoutUnit::AddEpsilon`; measured: 9345/64 px
         // of text stays on a 146px line, 9346/64 does not).
-        const fit_right = effective_right_mut +| 1;
+        const fit_right = lines.right +| 1;
         if (by_width and !overflowing and counts and !(s.cursor > s.line_box.x_offset or line_had_content) and
             s.cursor +| metrics.advance > fit_right and ifc.overflow_wrap != .break_word)
         {
@@ -3344,6 +3489,12 @@ fn splitLines(
             overflowing = true;
         } else if (by_width and !overflowing and (s.cursor > s.line_box.x_offset or line_had_content) and counts and s.cursor +| metrics.advance > fit_right) {
             if (last_break_i != null and last_break_elements_1 > s.line_box.elements[0]) {
+                if (try lines.rewindPastFloat(&s, last_break_i.?)) |restart| {
+                    overflowing = false;
+                    last_break_i = null;
+                    i = restart -| 1;
+                    continue;
+                }
                 // End the line at the last soft wrap opportunity and lay
                 // out what follows it again on the next line.
                 s.cursor = last_break_cursor;
@@ -3351,14 +3502,19 @@ fn splitLines(
                 s.inline_box_stack.clearRetainingCapacity();
                 try s.inline_box_stack.appendSlice(layout.allocator, last_break_stack.items);
                 s.current_inline_box = last_break_current_inline_box;
-                try lines.next(&s, lc, 0, &line_top, &effective_right_mut);
                 i = last_break_i.?; // the loop's i += 1 resumes after it
                 last_break_i = null;
+                if (try lines.next(&s, lc, 0)) |restart| i = restart -| 1;
                 continue;
             } else if (ifc.overflow_wrap == .break_word) {
                 // overflow-wrap: break-word — an unbreakable word may break
                 // anywhere when the line has no other opportunity.
-                try lines.next(&s, lc, 0, &line_top, &effective_right_mut);
+                if (try lines.next(&s, lc, 0)) |restart| {
+                    overflowing = false;
+                    last_break_i = null;
+                    i = restart -| 1;
+                    continue;
+                }
             } else {
                 overflowing = true;
             }
@@ -3383,6 +3539,8 @@ fn splitLines(
                         .line_relative = if (kind == .OutOfFlowInline) .static_in_line else .static_next_line,
                     });
                 },
+                // CSS 2.1 §9.5.1: placed here, on this line or below it.
+                .Float => try lines.meetFloat(&s, @as(Subtree.Size, special.data), i, &last_break_cursor),
                 .LineBreak => unreachable,
                 else => {},
             }
@@ -3390,12 +3548,17 @@ fn splitLines(
             // past it: taking no space, it stays on the line it follows when
             // the line ends there (as Blink does).
             const kind_tag = @as(std.meta.Tag(BoxTreeManaged.SpecialGlyph), @enumFromInt(@intFromEnum(special.kind)));
-            const moves_break = (kind_tag == .OutOfFlowInline or kind_tag == .OutOfFlowBlock) and
+            const moves_break = (kind_tag == .OutOfFlowInline or kind_tag == .OutOfFlowBlock or kind_tag == .Float) and
                 last_break_i != null and last_break_elements_1 == s.line_box.elements[1];
             s.line_box.elements[1] += 2;
             if (moves_break) {
                 last_break_i = i;
                 last_break_elements_1 = s.line_box.elements[1];
+                if (lines.endsAfter(i)) {
+                    overflowing = false;
+                    last_break_i = null;
+                    if (try lines.next(&s, lc, 0)) |restart| i = restart -| 1;
+                }
                 continue;
             }
         } else {
@@ -3404,10 +3567,10 @@ fn splitLines(
 
         s.cursor +|= metrics.advance;
 
-        if (plan.endsAfter(i)) {
-            try lines.next(&s, lc, 0, &line_top, &effective_right_mut);
+        if (plan.endsAfter(i) or lines.endsAfter(i)) {
             overflowing = false;
             last_break_i = null;
+            if (try lines.next(&s, lc, 0)) |restart| i = restart -| 1;
             continue;
         }
 
@@ -3420,9 +3583,9 @@ fn splitLines(
                 var j = i + 1;
                 while (j < glyphs.len and spaceAt(ifc, j) != null) : (j += 1) last_space = j;
                 if (last_space) |l| if (isBreakAfter(ifc, l)) continue;
-                try lines.next(&s, lc, 0, &line_top, &effective_right_mut);
                 overflowing = false;
                 last_break_i = null;
+                if (try lines.next(&s, lc, 0)) |restart| i = restart -| 1;
                 continue;
             }
             last_break_i = i;
@@ -3446,13 +3609,24 @@ fn splitLines(
     if (s.line_box.elements[1] > s.line_box.elements[0]) {
         if (!lineHasContent(ifc, s.line_box)) {
             const top = s.line_box.baseline;
-            try s.finishLineBox(lc, true, effective_right_mut);
+            try s.finishLineBox(lc, true, lines.right);
             s.line_box.phantom = true;
             try layout.box_tree.appendLineBox(ifc, s.line_box);
+            // A phantom line has no height: its floats go at its top.
+            try lines.placeDeferred(top);
             return .{ .height = top, .longest_line_box_length = s.longest_line_box_length };
         }
-        try s.finishLineBox(lc, false, effective_right_mut);
+        try s.finishLineBox(lc, false, lines.right);
+        if (try lines.redo(&s)) |restart| {
+            overflowing = false;
+            last_break_i = null;
+            i = restart;
+            continue :outer;
+        }
         try layout.box_tree.appendLineBox(ifc, s.line_box);
+        try lines.placeDeferred(s.line_box.baseline +| s.max_bottom_height);
+    }
+    break;
     }
 
     return IFCLineSplitResult{

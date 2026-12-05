@@ -285,6 +285,14 @@ pub fn ifcSizes(layout: *Layout, ifc: *const Ifc, subtree: Subtree.View, subtree
                 },
                 // Out of flow: no contribution.
                 .OutOfFlowInline, .OutOfFlowBlock => {},
+                // A float (CSS Sizing 3 §5.2, as Blink): its max-content
+                // contribution is beside the line's content, its min-content
+                // contribution stands alone.
+                .Float => {
+                    const float = blockContribution(layout, subtree, subtree_id, @intCast(special.data));
+                    line +|= float.max;
+                    result.min = @max(result.min, float.min);
+                },
                 // A preserved tab, at its advance in the last line layout.
                 .ZeroGlyphIndex, .Tab, .Symbol => {
                     line +|= advance;
