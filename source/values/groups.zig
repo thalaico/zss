@@ -302,6 +302,10 @@ pub const Font = struct {
     pointer_events: types.PointerEvents,
     /// CSS Fonts 4 §6.12.
     font_feature_settings: types.FontFeatureSettings,
+    /// CSS Fonts 4 §6.11.
+    font_optical_sizing: types.FontOpticalSizing,
+    /// CSS Fonts 4 §6.13.
+    font_variation_settings: types.FontVariationSettings,
     pub const initial_values = Font{
         .font = .default,
         .font_family = .serif, // the UA "standard font" (Chrome: Times New Roman)
@@ -332,6 +336,8 @@ pub const Font = struct {
         .user_select = .auto,
         .pointer_events = .auto,
         .font_feature_settings = .normal,
+        .font_optical_sizing = .auto,
+        .font_variation_settings = .normal,
     };
 };
 

@@ -286,15 +286,15 @@ const AdvanceTable = struct {
     mutex: std.Thread.Mutex = .{},
     advances: std.AutoHashMapUnmanaged(Key, hb.hb_position_t) = .empty,
     /// The variation coordinates asked with; a `Key` names one by index.
-    variations: std.ArrayListUnmanaged(Variation) = .empty,
+    variations: std.ArrayListUnmanaged(Coords) = .empty,
 
     const Key = struct { glyph: hb.hb_codepoint_t, size_26_6: i32, variation: u32 };
     /// Normalized coordinates (HarfBuzz's 2.14), as many as FreeType is given.
-    const Variation = struct {
+    const Coords = struct {
         len: u8 = 0,
         coords: [16]c_int = @splat(0),
 
-        fn eql(a: *const Variation, b: *const Variation) bool {
+        fn eql(a: *const Coords, b: *const Coords) bool {
             return a.len == b.len and std.mem.eql(c_int, a.coords[0..a.len], b.coords[0..b.len]);
         }
     };
@@ -316,7 +316,7 @@ const AdvanceTable = struct {
 
     /// The key of `glyph` at a size and variation, the variation entered if new
     /// (null: out of memory). Locked.
-    fn key(table: *AdvanceTable, glyph: hb.hb_codepoint_t, size_26_6: i32, variation: *const Variation) ?Key {
+    fn key(table: *AdvanceTable, glyph: hb.hb_codepoint_t, size_26_6: i32, variation: *const Coords) ?Key {
         // The last ones first: a run is shaped with one.
         var i = table.variations.items.len;
         while (i > 0) {
@@ -422,7 +422,7 @@ fn hintedAdvance(font: ?*hb.hb_font_t, font_data: ?*anyopaque, glyph: hb.hb_code
     const size_26_6: i32 = @intFromFloat(std.math.clamp(size_px * 64.0, 0, 1 << 24));
 
     const variable = ft.*.face_flags & hb.FT_FACE_FLAG_MULTIPLE_MASTERS != 0;
-    var variation: AdvanceTable.Variation = .{};
+    var variation: AdvanceTable.Coords = .{};
     if (variable) {
         var len: c_uint = 0;
         const coords = hb.hb_font_get_var_coords_normalized(hb_font, &len);
@@ -540,24 +540,82 @@ pub fn hasWeightAxis(font: *hb.hb_font_t) bool {
     return hb_ot_var_find_axis_info(hb.hb_font_get_face(font), wght_tag, &info) != 0;
 }
 
-/// Set the `wght` axis of a font to `wght` (0: the font's default instance). A face's
-/// HarfBuzz font is shared by every weight it serves: set it before each use.
+/// A HarfBuzz axis value (`Variation.list`).
+pub const HbVariation = hb.hb_variation_t;
+
+/// OpenType variation axis tag `opsz` (HB_OT_TAG_VAR_AXIS_OPTICAL_SIZE).
+pub const opsz_tag: hb.hb_tag_t = (@as(u32, 'o') << 24) | (@as(u32, 'p') << 16) | (@as(u32, 's') << 8) | 'z';
+
+/// Whether a font has the variation axis `tag`.
+pub fn hasAxis(font: *hb.hb_font_t, tag: hb.hb_tag_t) bool {
+    var info: OtVarAxisInfo = undefined;
+    return hb_ot_var_find_axis_info(hb.hb_font_get_face(font), tag, &info) != 0;
+}
+
+/// The variation axis values a text is shaped and drawn with (CSS Fonts 4 §7.2, "font
+/// feature and variation resolution"): the face's `wght` from `font-weight` (step 1,
+/// `Choice.wght`), `opsz` from `font-optical-sizing: auto` (step 4: the font size in
+/// px — Chromium measured), then `font-variation-settings` (step 8), each later value of
+/// an axis replacing an earlier one. 0: the axis is not set.
+pub const Variation = struct {
+    wght: f32 = 0,
+    opsz: f32 = 0,
+    settings: ?*const types.VariationList = null,
+
+    pub fn eql(a: Variation, b: Variation) bool {
+        return a.wght == b.wght and a.opsz == b.opsz and a.settings == b.settings;
+    }
+
+    pub fn isNone(v: Variation) bool {
+        return v.wght == 0 and v.opsz == 0 and v.settings == null;
+    }
+
+    /// The axis values in order (later ones win); at most `max_axes`.
+    pub fn list(v: Variation, out: *[max_axes]hb.hb_variation_t) []const hb.hb_variation_t {
+        var n: usize = 0;
+        if (v.wght != 0) {
+            out[n] = .{ .tag = wght_tag, .value = v.wght };
+            n += 1;
+        }
+        if (v.opsz != 0) {
+            out[n] = .{ .tag = opsz_tag, .value = v.opsz };
+            n += 1;
+        }
+        if (v.settings) |s| for (s.variations) |a| {
+            if (n == out.len) break;
+            out[n] = .{ .tag = hb.hb_tag_from_string(&a.tag, 4), .value = a.value };
+            n += 1;
+        };
+        return out[0..n];
+    }
+
+    pub const max_axes = 34;
+};
+
+/// Set the `wght` axis of a font to `wght` (0: the font's default instance).
 pub fn setWeightVariation(font: *hb.hb_font_t, wght: f32) void {
+    setVariations(font, .{ .wght = wght });
+}
+
+/// Set the variation axes of a font (none: the font's default instance). A face's
+/// HarfBuzz font is shared by every weight and size it serves: set it before each use.
+pub fn setVariations(font: *hb.hb_font_t, variation: Variation) void {
     // A font takes everything but its advances from its parent font (`createHbFont`,
     // `createHintedHbFont`), and its design advances too.
     if (hb.hb_font_get_parent(font)) |parent| {
-        if (hb.hb_font_is_immutable(parent) == 0) setVariation(parent, wght);
+        if (hb.hb_font_is_immutable(parent) == 0) setVariation(parent, variation);
     }
-    setVariation(font, wght);
+    setVariation(font, variation);
 }
 
-fn setVariation(font: *hb.hb_font_t, wght: f32) void {
-    if (wght == 0) {
+fn setVariation(font: *hb.hb_font_t, variation: Variation) void {
+    if (variation.isNone()) {
         hb.hb_font_set_variations(font, null, 0);
         return;
     }
-    const variation: hb.hb_variation_t = .{ .tag = wght_tag, .value = wght };
-    hb.hb_font_set_variations(font, &variation, 1);
+    var buf: [Variation.max_axes]hb.hb_variation_t = undefined;
+    const axes = variation.list(&buf);
+    hb.hb_font_set_variations(font, axes.ptr, @intCast(axes.len));
 }
 
 /// Destroy a HarfBuzz font created with createHbFont().

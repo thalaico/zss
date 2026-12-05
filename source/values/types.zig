@@ -1556,6 +1556,27 @@ pub const DashList = struct {
     values: []const StrokeLength,
 };
 
+/// `font-optical-sizing` (CSS Fonts 4 §6.11).
+pub const FontOpticalSizing = enum { auto, none };
+
+/// `font-variation-settings` (CSS Fonts 4 §6.13): `normal` or axis values, interned by
+/// the environment; one entry per tag (the last given wins), sorted by tag (Chromium's
+/// computed value).
+pub const FontVariationSettings = union(enum) {
+    normal,
+    list: *const VariationList,
+};
+
+pub const VariationList = struct {
+    variations: []const AxisValue,
+};
+
+pub const AxisValue = struct {
+    /// The OpenType axis tag: four characters U+20–U+7E.
+    tag: [4]u8,
+    value: f32,
+};
+
 /// `font-feature-settings` (CSS Fonts 4 §6.12): `normal` or the features, interned by
 /// the environment. The computed list has one entry per tag (the last given wins),
 /// sorted by tag (Chromium's computed value).

@@ -995,7 +995,16 @@ fn addFaceText(layout: *Layout, ifc: *Ifc, box: Ifc.Size, primary_face: ?Fonts.F
     if (font.line_height == .normal and primary_face != null and choice.ft_face != primary_face.? and begin < stop)
         uniteUsedFont(ifc, box, choice.ft_face, size);
     Fonts.setFaceSize(choice.ft_face, choice.hb_font, size);
-    Fonts.setWeightVariation(choice.hb_font, choice.wght);
+    const variation: Fonts.Variation = .{
+        .wght = choice.wght,
+        // CSS Fonts 4 §6.11: `auto` sets `opsz` to the font size (Chromium: in CSS px).
+        .opsz = if (font.font_optical_sizing == .auto and Fonts.hasAxis(choice.hb_font, Fonts.opsz_tag)) size else 0,
+        .settings = switch (font.font_variation_settings) {
+            .normal => null,
+            .list => |l| l,
+        },
+    };
+    Fonts.setVariations(choice.hb_font, variation);
     const glyph_start: u32 = @intCast(ifc.glyphs.len);
     try ifcAddText(layout.box_tree, ifc, text, begin, stop, choice.hb_font, .of(font), .of(font), font.font_feature_settings, item);
     const glyph_end: u32 = @intCast(ifc.glyphs.len);
@@ -1007,7 +1016,7 @@ fn addFaceText(layout: *Layout, ifc: *Ifc, box: Ifc.Size, primary_face: ?Fonts.F
         const last = &runs.items[runs.items.len - 1];
         if (std.meta.eql(last.font_family, font.font_family) and
             last.hb_font == choice.hb_font and
-            last.wght == choice.wght and
+            last.variation.eql(variation) and
             last.font_weight == font.font_weight and
             last.font_style == font.font_style and
             last.text_transform == font.text_transform and
@@ -1030,7 +1039,7 @@ fn addFaceText(layout: *Layout, ifc: *Ifc, box: Ifc.Size, primary_face: ?Fonts.F
         .font_size = size,
         .hb_font = choice.hb_font,
         .ft_face = choice.ft_face,
-        .wght = choice.wght,
+        .variation = variation,
         .pending_family = pending_family,
         .pending_face = pending_face,
     });
@@ -2219,7 +2228,7 @@ fn ifcSolveMetrics(ifc: *Ifc, subtree: Subtree.View, fonts: *const Fonts) void {
                 if (run.hb_font) |run_font| {
                     font = run_font;
                     Fonts.setFaceSize(run.ft_face.?, run_font, run.font_size);
-                    Fonts.setWeightVariation(run_font, run.wght);
+                    Fonts.setVariations(run_font, run.variation);
                 }
             }
             // Advance already stored from hb_shape; fill extents only.

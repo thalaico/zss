@@ -85,6 +85,8 @@ float_colors: std.StringHashMapUnmanaged(*const zss.values.types.FloatColor) = .
 color_mixes: std.StringHashMapUnmanaged(*const zss.values.types.ColorMix) = .empty,
 /// Interned `box-shadow` lists (`internShadowList`).
 shadow_lists: std.StringHashMapUnmanaged(*const zss.values.types.ShadowList) = .empty,
+/// `font-variation-settings` lists (`internVariationList`).
+variation_lists: std.StringHashMapUnmanaged(*const zss.values.types.VariationList) = .empty,
 /// `font-feature-settings` lists (`internFeatureList`).
 feature_lists: std.StringHashMapUnmanaged(*const zss.values.types.FeatureList) = .empty,
 /// `stroke-dasharray` lists (`internDashList`).
@@ -339,6 +341,15 @@ pub fn deinit(env: *Environment) void {
             env.allocator.free(entry.key_ptr.*);
         }
         env.shadow_lists.deinit(env.allocator);
+    }
+    {
+        var it = env.variation_lists.iterator();
+        while (it.next()) |entry| {
+            env.allocator.free(entry.value_ptr.*.variations);
+            env.allocator.destroy(entry.value_ptr.*);
+            env.allocator.free(entry.key_ptr.*);
+        }
+        env.variation_lists.deinit(env.allocator);
     }
     {
         var it = env.feature_lists.iterator();
@@ -997,6 +1008,23 @@ pub fn internShadowList(env: *Environment, list: zss.values.types.ShadowList) !*
     errdefer env.allocator.free(shadows);
     const copy = try env.allocator.create(zss.values.types.ShadowList);
     copy.* = .{ .shadows = shadows };
+    entry.key_ptr.* = owned_key;
+    entry.value_ptr.* = copy;
+    return copy;
+}
+
+/// The environment's copy of the axis values `values` (as `internFeatureList`).
+pub fn internVariationList(env: *Environment, values: []const zss.values.types.AxisValue) !*const zss.values.types.VariationList {
+    const key = std.mem.sliceAsBytes(values);
+    const entry = try env.variation_lists.getOrPut(env.allocator, key);
+    if (entry.found_existing) return entry.value_ptr.*;
+    errdefer env.variation_lists.removeByPtr(entry.key_ptr);
+    const copy_values = try env.allocator.dupe(zss.values.types.AxisValue, values);
+    errdefer env.allocator.free(copy_values);
+    const owned_key = try env.allocator.dupe(u8, key);
+    errdefer env.allocator.free(owned_key);
+    const copy = try env.allocator.create(zss.values.types.VariationList);
+    copy.* = .{ .variations = copy_values };
     entry.key_ptr.* = owned_key;
     entry.value_ptr.* = copy;
     return copy;

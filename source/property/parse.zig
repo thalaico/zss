@@ -1724,6 +1724,8 @@ pub fn font(ctx: *Context, declaration_index: Ast.Index, env: *Environment) !?Re
         .line_height = .{ .declared = line_height },
         // CSS Fonts 4 §2.8: the shorthand resets the other font properties.
         .font_feature_settings = .{ .declared = .normal },
+        .font_optical_sizing = .{ .declared = .auto },
+        .font_variation_settings = .{ .declared = .normal },
     } };
 }
 
@@ -2026,6 +2028,52 @@ pub fn @"font-feature-settings"(ctx: *Context, declaration_index: Ast.Index, env
     }.lt);
     const interned = try env.internFeatureList(list.items);
     return .{ .font = .{ .font_feature_settings = .{ .declared = .{ .list = interned } } } };
+}
+
+/// `auto | none` (CSS Fonts 4 §6.11).
+pub fn @"font-optical-sizing"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"font-optical-sizing") {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.keyword(ctx, types.FontOpticalSizing, &.{ .{ "auto", .auto }, .{ "none", .none } }) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .font = .{ .font_optical_sizing = .{ .declared = value } } };
+}
+
+/// `normal | [ <opentype-tag> <number> ]#` (CSS Fonts 4 §6.13). The computed list keeps
+/// the last value of each tag, sorted by tag (Chromium's).
+pub fn @"font-variation-settings"(ctx: *Context, declaration_index: Ast.Index, env: *Environment) !?ReturnType(.@"font-variation-settings") {
+    ctx.initDecl(declaration_index);
+    if (values.parse.keyword(ctx, bool, &.{.{ "normal", true }}) != null) {
+        if (!ctx.empty()) return null;
+        return .{ .font = .{ .font_variation_settings = .{ .declared = .normal } } };
+    }
+    ctx.initDeclList(declaration_index) orelse return null;
+    var list: std.ArrayListUnmanaged(types.AxisValue) = .empty;
+    defer list.deinit(env.allocator);
+    while (ctx.nextListItem()) |_| {
+        const location = values.parse.string(ctx) orelse return null;
+        var buf: [5]u8 = undefined;
+        const text = ctx.source_code.copyString(location, .{ .buffer = &buf }) catch return null;
+        if (text.len != 4) return null;
+        for (text) |ch| if (ch < 0x20 or ch > 0x7e) return null;
+        const value = values.parse.numberValue(ctx) orelse return null;
+        if (!std.math.isFinite(value)) return null;
+        ctx.endListItem() orelse return null;
+        const axis: types.AxisValue = .{ .tag = text[0..4].*, .value = value };
+        for (list.items) |*a| {
+            if (std.mem.eql(u8, &a.tag, &axis.tag)) {
+                a.value = value;
+                break;
+            }
+        } else try list.append(env.allocator, axis);
+    }
+    if (list.items.len == 0) return null;
+    std.mem.sort(types.AxisValue, list.items, {}, struct {
+        fn lt(_: void, a: types.AxisValue, b: types.AxisValue) bool {
+            return std.mem.order(u8, &a.tag, &b.tag) == .lt;
+        }
+    }.lt);
+    const interned = try env.internVariationList(list.items);
+    return .{ .font = .{ .font_variation_settings = .{ .declared = .{ .list = interned } } } };
 }
 
 pub fn @"letter-spacing"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"letter-spacing") {
