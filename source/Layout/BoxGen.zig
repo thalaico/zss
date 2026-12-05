@@ -265,6 +265,11 @@ fn analyzeNode(layout: *Layout, comptime is_root: IsRoot, parent_blockifies: boo
             if (used_box_style.outer == .@"inline" and used_box_style.outer.@"inline" == .@"inline" and
                 layout.inputs.env.getNodeProperty(.replaced, node) != .no)
                 used_box_style.outer = .{ .@"inline" = .{ .block = .flow } };
+            // HTML §15.3.6 (`br { display-outside: newline; }`): a `br` that
+            // generates a box is a line break whatever its `display`, `float`
+            // or `position` (Chromium measured: `display: block` too).
+            if (used_box_style.outer != .none and layout.inputs.env.nodeTagEql(node, "br"))
+                used_box_style = .{ .outer = .{ .@"inline" = .@"inline" }, .position = .static };
             return .{ node, used_box_style };
         },
     }

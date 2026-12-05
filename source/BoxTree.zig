@@ -770,6 +770,10 @@ pub const InlineFormattingContext = struct {
     has_floats: bool = false,
     /// The list marker shapes of `Symbol` glyphs.
     symbols: std.ArrayListUnmanaged(Symbol) = .empty,
+    /// The `br` elements of `LineBreak` glyphs: a glyph's data indexes this
+    /// list, `no_line_break_node` for a preserved newline (or past the list's
+    /// limit).
+    line_break_nodes: std.ArrayListUnmanaged(NodeId) = .empty,
 
     /// Longest line-box length produced by splitIntoLineBoxes — i.e. the
     /// max-content width of this IFC. Stored so that consumers needing the
@@ -1004,7 +1008,8 @@ pub const InlineFormattingContext = struct {
             /// in either's elements — but when inline boxes end right after it
             /// (`<span>a<br></span>`), it and their ends are the last elements
             /// of the line it ends (CSS 2.1 §9.4.2: such a box is not split).
-            /// data has no meaning.
+            /// data is the index of its `br` element in `line_break_nodes`,
+            /// or `no_line_break_node`.
             LineBreak = 6,
             /// The static position of an absolutely positioned box that was
             /// inline-level (in the line) or block-level (at the start of
@@ -1037,8 +1042,17 @@ pub const InlineFormattingContext = struct {
         }
     };
 
+    /// `LineBreak` data of a forced break that is no `br` element's.
+    pub const no_line_break_node: u16 = std.math.maxInt(u16);
+
+    /// The `br` element a `LineBreak` glyph's data names, if any.
+    pub fn lineBreakNode(ifc: *const InlineFormattingContext, data: u16) ?NodeId {
+        return if (data < ifc.line_break_nodes.items.len) ifc.line_break_nodes.items[data] else null;
+    }
+
     fn deinit(ifc: *InlineFormattingContext, allocator: Allocator) void {
         ifc.symbols.deinit(allocator);
+        ifc.line_break_nodes.deinit(allocator);
         ifc.glyphs.deinit(allocator);
         ifc.text_nodes.deinit(allocator);
         ifc.break_opportunities.deinit(allocator);

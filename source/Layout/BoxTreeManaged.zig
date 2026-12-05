@@ -78,8 +78,8 @@ pub const SpecialGlyph = union(enum(u16)) {
     InlineBlock: Subtree.Size,
     Tab: u16,
     /// Represents a mandatory line break in the text.
-    /// data has no meaning.
-    LineBreak,
+    /// data indexes `Ifc.line_break_nodes` (`Ifc.no_line_break_node`: none).
+    LineBreak: u16,
     /// Where an absolutely positioned box would have been in the line (its
     /// static position, CSS 2.1 §10.3.7), for a box that was inline-level
     /// before it was blockified: in the line. Takes no space.
@@ -102,8 +102,8 @@ pub fn appendSpecialGlyph(
     const special: Ifc.Special = .{
         .kind = zss.meta.coerceEnum(Ifc.Special.Kind, tag),
         .data = switch (tag) {
-            .ZeroGlyphIndex, .LineBreak => undefined,
-            .BoxStart, .BoxEnd, .InlineBlock, .Tab, .OutOfFlowInline, .OutOfFlowBlock, .Symbol, .Float => data,
+            .ZeroGlyphIndex => undefined,
+            .LineBreak, .BoxStart, .BoxEnd, .InlineBlock, .Tab, .OutOfFlowInline, .OutOfFlowBlock, .Symbol, .Float => data,
         },
     };
     try ifc.glyphs.append(box_tree.ptr.allocator, .{ .index = 0, .metrics = undefined });

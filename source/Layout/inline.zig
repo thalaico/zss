@@ -386,7 +386,7 @@ pub fn inlineElement(box_gen: *BoxGen, node: NodeId, inner_inline: BoxStyle.Inne
             // etc.
             if (layout.computer.env.nodeTagEql(node, "br")) {
                 try box_gen.inline_context.noteContent(layout.allocator);
-                try ifcAddLineBreak(layout.box_tree, ifc.ptr);
+                try ifcAddLineBreak(layout.box_tree, ifc.ptr, node);
                 ctx.ifc.top.?.has_visible_content = true;
                 layout.advanceNode();
                 return;
@@ -890,9 +890,16 @@ fn addSymbol(box_gen: *BoxGen, ifc: *Ifc, shape: zss.values.types.MarkerShape, f
     ifc.ends_in_collapsible_space = false;
 }
 
-fn ifcAddLineBreak(box_tree: BoxTreeManaged, ifc: *Ifc) !void {
+/// A forced line break; `br` is the element it is, if any (its geometry, CSSOM
+/// View: `Ifc.line_break_nodes`).
+fn ifcAddLineBreak(box_tree: BoxTreeManaged, ifc: *Ifc, br: ?NodeId) !void {
     try ifc.break_text.append(box_tree.ptr.allocator, '\n');
-    try box_tree.appendSpecialGlyph(ifc, .LineBreak, {});
+    var data = Ifc.no_line_break_node;
+    if (br) |node| if (ifc.line_break_nodes.items.len < Ifc.no_line_break_node) {
+        data = @intCast(ifc.line_break_nodes.items.len);
+        try ifc.line_break_nodes.append(box_tree.ptr.allocator, node);
+    };
+    try box_tree.appendSpecialGlyph(ifc, .LineBreak, data);
 }
 
 /// CSS Text 3 §4.1.1 white space processing of one text run, then shaping.
@@ -1096,7 +1103,7 @@ fn ifcAddText(box_tree: BoxTreeManaged, ifc: *Ifc, text: []const u8, begin: usiz
             if (white_space.preLine()) seg.dropTrailingCollapsedSpace();
             try seg.flush(box_tree, ifc, buffer, font, item, wrap);
             if (white_space.preLine()) dropTrailingCollapsibleSpace(ifc);
-            try ifcAddLineBreak(box_tree, ifc);
+            try ifcAddLineBreak(box_tree, ifc, null);
             item.* = .{};
             setSrc(ifc, 2, i);
             // pre-line: spaces after the break collapse away too.
