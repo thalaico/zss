@@ -401,6 +401,56 @@ const TtHeaderStart = extern struct {
 };
 extern fn FT_Get_Font_Format(face: hb.FT_Face) ?[*:0]const u8;
 
+/// How a web font is hinted to have Chromium's advances (headless, Linux). Blink gives a
+/// web font the renderer's default render style (`FontPlatformData`: no family for
+/// `QuerySystemRenderStyle`); headless Chromium's default is `--font-render-hinting=full`,
+/// which `WebFontRenderStyle::ApplyToSkFont` passes to Skia as `kNormal`, without
+/// subpixel positioning, and Skia rasterizes web fonts with Fontations on Linux. Measured
+/// (62 glyphs × 7 sizes each, whole-pixel advances): a TrueType font with no instructions
+/// at all — FreeType's own test for auto-hinting: `maxSizeOfInstructions` 0, no `fpgm`,
+/// no `prep` (tailwindcss.com's InterVariable) — has the advances of FreeType's
+/// auto-hinter at FT_LOAD_TARGET_NORMAL (strong: stems snapped horizontally too); every
+/// other font those of FT_LOAD_TARGET_LIGHT (an instructed TrueType font: the v40
+/// interpreter, which leaves advances alone; DejaVu Math, Liberation, Noto, Ubuntu, Inter
+/// 4). Not measured: CFF fonts (light).
+pub fn webFontHinting(face: hb.FT_Face) Hinting {
+    return if (uninstructedTrueType(face)) .normal else .light;
+}
+
+/// FreeType `FT_Load_Glyph`'s test for a TrueType font without hinting: glyph
+/// outlines, `maxp.maxSizeOfInstructions` 0, no font program, no control value program.
+fn uninstructedTrueType(face: hb.FT_Face) bool {
+    const format = FT_Get_Font_Format(face) orelse return false;
+    if (!std.mem.eql(u8, std.mem.span(format), "TrueType")) return false;
+    // FT_SFNT_MAXP is 1.
+    const maxp: *const TtMaxProfileStart = @ptrCast(@alignCast(FT_Get_Sfnt_Table(face, 1) orelse return false));
+    if (maxp.maxSizeOfInstructions != 0) return false;
+    for ([_]*const [4]u8{ "fpgm", "prep" }) |tag| {
+        var len: c_ulong = 0;
+        const t: c_ulong = (@as(c_ulong, tag[0]) << 24) | (@as(c_ulong, tag[1]) << 16) | (@as(c_ulong, tag[2]) << 8) | tag[3];
+        if (FT_Load_Sfnt_Table(face, t, 0, null, &len) == 0 and len != 0) return false;
+    }
+    return true;
+}
+
+/// FreeType's `TT_MaxProfile` up to `maxSizeOfInstructions`.
+const TtMaxProfileStart = extern struct {
+    version: c_long,
+    numGlyphs: u16,
+    maxPoints: u16,
+    maxContours: u16,
+    maxCompositePoints: u16,
+    maxCompositeContours: u16,
+    maxZones: u16,
+    maxTwilightPoints: u16,
+    maxStorage: u16,
+    maxFunctionDefs: u16,
+    maxInstructionDefs: u16,
+    maxStackElements: u16,
+    maxSizeOfInstructions: u16,
+};
+extern fn FT_Load_Sfnt_Table(face: hb.FT_Face, tag: c_ulong, offset: c_long, buffer: ?[*]u8, length: *c_ulong) c_int;
+
 fn integerPpem(face: hb.FT_Face) bool {
     const format = FT_Get_Font_Format(face) orelse return false;
     if (!std.mem.eql(u8, std.mem.span(format), "TrueType")) return false;
