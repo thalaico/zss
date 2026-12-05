@@ -233,6 +233,7 @@ fn place(
         const content_h = solve.clampSize(@max(0, border_h -| edges), view.items(.min_block_size)[index], view.items(.max_block_size)[index]);
         bo.border_size.h = content_h +| edges;
         bo.content_size.h = content_h;
+        relayout.contentHeightBecameDefinite(layout, view, subtree_id, index);
     } else if (!flags.height_auto) {
         // A percentage height, likewise against the final containing block
         // (§10.5: it has a height here even when the block's own is auto).
@@ -267,6 +268,7 @@ fn place(
                 );
                 bo.content_size.h = content_h;
                 bo.border_size.h = content_h +| edges;
+                relayout.contentHeightBecameDefinite(layout, view, subtree_id, index);
             } else if (block_limits_stretch and flags.specified_block_size >= 0) {
                 // A specified height within limits that follow the space.
                 relayout.setContentHeight(view, index, solve.clampSize(flags.specified_block_size, view.items(.min_block_size)[index], view.items(.max_block_size)[index]));
@@ -279,6 +281,9 @@ fn place(
         const content_h = solve.clampSize(@max(0, border_h -| edges), view.items(.min_block_size)[index], view.items(.max_block_size)[index]);
         bo.border_size.h = content_h +| edges;
         bo.content_size.h = content_h;
+        // CSS Position 3 §4.2: the height is definite; a flex or grid container
+        // aligns its items in it, percentage heights inside resolve against it.
+        relayout.contentHeightBecameDefinite(layout, view, subtree_id, index);
     } else if (block_limits_stretch and flags.height_auto) {
         // The content's height (§10.6.4), within the limits as they are now.
         relayout.relayoutContent(layout, view, subtree_id, index, bo.content_size.w);

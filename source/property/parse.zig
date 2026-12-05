@@ -53,6 +53,8 @@ fn parseList(ctx: *Context, declaration_index: Ast.Index, fba: *Fba, parse_fn: a
         list[list_len] = value;
         list_len += 1;
     } else {
+        // `<x>#` is one or more items (CSS Values 4 §2.4): an empty value is invalid.
+        if (list_len == 0) return null;
         return list[0..list_len];
     }
 
@@ -1591,7 +1593,7 @@ pub fn @"background-image"(ctx: *Context, declaration_index: Ast.Index, fba: *Fb
         list[list_len] = value;
         list_len += 1;
     } else {
-        return .{ .background = .{ .image = .{ .declared = list[0..list_len] } } };
+        if (list_len > 0) return .{ .background = .{ .image = .{ .declared = list[0..list_len] } } };
     }
 
     urls.reset(url_save_point);

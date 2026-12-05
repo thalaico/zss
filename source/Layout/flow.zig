@@ -544,13 +544,21 @@ pub fn solveAllSizesIn(
     const font_size_px = computer.resolvedFontSizePx(.box_gen);
 
     // Resolve em values in specified sizes using element's computed font-size.
-    const specified_sizes = resolveBlockEm(BlockComputedSizes{
+    var specified_sizes = resolveBlockEm(BlockComputedSizes{
         .content_width = computer.getSpecifiedValue(.box_gen, .content_width),
         .horizontal_edges = computer.getSpecifiedValue(.box_gen, .horizontal_edges),
         .content_height = computer.getSpecifiedValue(.box_gen, .content_height),
         .vertical_edges = computer.getSpecifiedValue(.box_gen, .vertical_edges),
         .insets = computer.getSpecifiedValue(.box_gen, .insets),
     }, font_size_px, computer.resolvedRootFontSizePx(.box_gen));
+    // HTML §15.5.2 (button layout) and the other form controls' rendering: an `auto`
+    // inline size is the fit-content inline size, whatever the `display` (Blink
+    // `AutoWidthShouldFitContent`: input, select, textarea, button). A flex or grid
+    // item is sized by its container, an absolutely positioned box by its insets
+    // (stretched, measured).
+    if (specified_sizes.content_width.width == .auto and !parent_is_flex_or_grid and position != .absolute and position != .fixed and
+        autoWidthFitsContent(computer.env, computer.current.node))
+        specified_sizes.content_width.width = .fit_content;
     const percentage_base_unit = switch (containing_block_width) {
         .normal => |value| value,
         .stf => 0,
@@ -1333,6 +1341,15 @@ fn queryContainer(computer: *const StyleComputer) bool {
 /// Set the containment flags of the current node's box and, under size containment,
 /// its explicit intrinsic inner sizes (CSS Sizing 4 §5.2: the `contain-intrinsic-*`
 /// length; `auto` without a last remembered size is the length too).
+/// The elements whose `auto` inline size is their fit-content size (HTML §15.5).
+fn autoWidthFitsContent(env: *const zss.Environment, node: zss.Environment.NodeId) bool {
+    if (env.getNodeProperty(.category, node) != .element) return false;
+    for ([_][]const u8{ "button", "input", "select", "textarea" }) |tag| {
+        if (env.nodeTagEql(node, tag)) return true;
+    }
+    return false;
+}
+
 pub fn setContainment(computer: *const StyleComputer, flags: *BoxTree.Subtree.IntrinsicFlags) void {
     const c = containmentOf(computer);
     flags.contain = c.size;

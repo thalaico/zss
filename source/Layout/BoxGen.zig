@@ -320,7 +320,26 @@ fn dispatchBlockElement(
     switch (is_root) {
         .root => try initial.blockElement(box_gen, node, inner_box_style, box_style.position),
         .not_root => sw: switch (current_mode) {
-            .flow => {
+            // `mode` is the arm's own: the inline arm comes back here with its
+            // parent's mode (`continue :sw`), while `current_mode` stays `.inline`.
+            inline .flow, .stf => |mode| {
+                // CSS 2.1 §10.3.7: the static position is that of the box the element
+                // would have with `position: static` — an inline-level one when its
+                // display before blockification was (§9.7): it starts the inline
+                // formatting context there, as an inline would, and is its marker
+                // (`text-align` places it; Chromium measured). Not in a flex or grid
+                // container: Flexbox §4.1 / Grid §9 give its static position.
+                if ((box_style.position == .absolute or box_style.position == .fixed) and originallyInlineLevel(box_gen) and !parentIsItemContainer(box_gen)) {
+                    const size_mode: SizeMode = switch (mode) {
+                        .flow => flow.beforeInlineMode(),
+                        .stf => try stf.beforeInlineMode(box_gen),
+                        else => comptime unreachable,
+                    };
+                    try beginInlineMode(box_gen, .not_root, size_mode);
+                    try @"inline".reopenSplitInlines(box_gen);
+                    return @"inline".outOfFlowElement(box_gen, node, inner_box_style, box_style.position);
+                }
+                if (mode == .stf) return stf.blockElement(box_gen, node, inner_box_style, box_style.position);
                 // An unchanged element takes over its previous boxes.
                 if (try reuse.tryReuse(box_gen, node, box_style)) return;
                 // Table boxes by computed `display` (CSS 2.1 §17.2), not by
@@ -328,7 +347,6 @@ fn dispatchBlockElement(
                 if (try table.dispatch(box_gen, node, box_style)) return;
                 try flow.blockElement(box_gen, node, inner_box_style, box_style.position);
             },
-            .stf => try stf.blockElement(box_gen, node, inner_box_style, box_style.position),
             .@"inline" => {
                 // Out of flow: the line goes on (CSS 2.1 §9.6).
                 if (box_style.position == .absolute or box_style.position == .fixed) {
@@ -356,6 +374,21 @@ fn dispatchBlockElement(
             },
         },
     }
+}
+
+/// The current element's display before blockification is inline-level.
+fn originallyInlineLevel(box_gen: *BoxGen) bool {
+    const specified = box_gen.getLayout().computer.getSpecifiedValue(.box_gen, .box_style);
+    return switch (specified.display) {
+        .@"inline", .inline_block, .inline_flex, .inline_grid => true,
+        else => false,
+    };
+}
+
+/// The block the current element is generated in is a flex or grid container.
+fn parentIsItemContainer(box_gen: *BoxGen) bool {
+    const parent_info = box_gen.stacks.block_info.top orelse return false;
+    return parent_info.is_flex_container or parent_info.is_grid_container;
 }
 
 fn dispatchInlineElement(

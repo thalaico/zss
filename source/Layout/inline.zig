@@ -2611,12 +2611,13 @@ const IFCLineSplitState = struct {
         // CSS Text 3 §7.1 (horizontal-tb, ltr): `cursor` is the end of the
         // line's content, its hanging spaces left out (§4.1.2).
         const remaining = right -| self.cursor;
-        const shift: Unit = if (phantom or remaining <= 0) 0 else switch (lc.ifc.text_align) {
+        const aligned: Unit = if (remaining <= 0) 0 else switch (lc.ifc.text_align) {
             .center, .@"-webkit-center" => @divFloor(remaining, 2),
             .right, .end, .@"-webkit-right" => remaining,
             // left / start; justify is not implemented (start-aligned).
             else => 0,
         };
+        const shift: Unit = if (phantom) 0 else aligned;
         self.line_box.align_shift = shift;
         if (!phantom) if (self.record) |r| try r.append(self.allocator, .{
             .start = self.line_box.elements[0],
@@ -2639,7 +2640,9 @@ const IFCLineSplitState = struct {
             // end of its content: those spaces hang (CSS Text 3 §4.1.2).
             const x = switch (info.line_relative) {
                 .static_next_line => self.line_box.x_offset,
-                .static_in_line => @min(info.cursor, self.cursor) +| shift,
+                // Aligned also on a line with nothing else (CSS 2.1 §9.4.2: a
+                // zero-height line still has its place; Chromium measured).
+                .static_in_line => @min(info.cursor, self.cursor) +| aligned,
                 else => info.cursor +| shift,
             };
             info.offset.* = .{ .x = x, .y = top };
