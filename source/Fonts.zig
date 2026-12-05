@@ -165,7 +165,10 @@ pub fn createHbFont(face: FT_Face) ?*hb.hb_font_t {
 /// loading) and the HarfBuzz scale in 16.16 (Blink: the size × 65536 as an int,
 /// truncated; `ptem` the size). The advances of a `createHbFont` font follow the
 /// 26.6 size (`linearAdvance`).
-pub fn setFaceSize(ft_face: FT_Face, hb_font: *hb.hb_font_t, size_px: f32) void {
+pub fn setFaceSize(ft_face: FT_Face, hb_font: *hb.hb_font_t, computed_size_px: f32) void {
+    // The font is made at the platform size (`platformSize`: Chromium measured, 10
+    // digits of Arial at 12.515625px are 11831/64 px wide — the advances of 12.51px).
+    const size_px = platformSize(computed_size_px);
     const size_26_6: i32 = @intFromFloat(size_px * 64.0);
     _ = hb.FT_Set_Char_Size(ft_face, 0, size_26_6, 72, 72);
     const max_scale: f32 = @floatFromInt(std.math.maxInt(c_int) - 128);
@@ -651,6 +654,33 @@ pub const Variation = struct {
     }
 
     pub const max_axes = 34;
+
+    /// The variation of a text of `size_px` px in `choice`'s face under `axes`.
+    pub fn of(choice: Choice, size_px: f32, axes: Axes) Variation {
+        return .{
+            .wght = choice.wght,
+            // CSS Fonts 4 §6.11: `auto` sets `opsz` to the font size (Chromium: in CSS px).
+            .opsz = if (axes.optical_sizing and hasAxis(choice.hb_font, opsz_tag)) size_px else 0,
+            .settings = axes.settings,
+        };
+    }
+};
+
+/// What an element's font gives the variation axes besides its weight:
+/// `font-optical-sizing` and `font-variation-settings` (`Variation.of`).
+pub const Axes = struct {
+    optical_sizing: bool = true,
+    settings: ?*const types.VariationList = null,
+
+    pub fn of(font: anytype) Axes {
+        return .{
+            .optical_sizing = font.font_optical_sizing == .auto,
+            .settings = switch (font.font_variation_settings) {
+                .normal => null,
+                .list => |l| l,
+            },
+        };
+    }
 };
 
 /// Set the `wght` axis of a font to `wght` (0: the font's default instance).
@@ -1145,8 +1175,8 @@ pub const LineMetrics = struct {
 ///
 /// A variable face's metrics are those of an instance (the `MVAR` table moves the
 /// x-height, the ascender and the descender with the axes, and FreeType applies it
-/// to the face when its coordinates are set): the instance of the element's weight
-/// on the face its text takes for U+0020 (`faceFor`), the default instance when
+/// to the face when its coordinates are set): the instance of the element's weight,
+/// optical size and variation settings (`axes`, `Variation.of`) on the face its text takes for U+0020 (`faceFor`), the default instance when
 /// that is another face. The face is set to it here — it keeps whatever instance a
 /// hinted advance (`hintedAdvance`) or an earlier call left, and the metrics of a
 /// box then depended on the text shaped before it.
@@ -1156,7 +1186,8 @@ pub const LineMetrics = struct {
 /// (measured: five values for one face and weight in a load of nextjs.org). It is
 /// the file's `sxHeight` plus the `xhgt` delta at the instance, rounded to a font
 /// unit as FreeType rounds it.
-pub fn lineMetrics(fonts: *const Fonts, handle: Handle, font_size_px: f32, chain: []const types.FontFamily, weight: types.FontWeight, style: types.FontStyle) LineMetrics {
+pub fn lineMetrics(fonts: *const Fonts, handle: Handle, computed_size_px: f32, chain: []const types.FontFamily, weight: types.FontWeight, style: types.FontStyle, axes: Axes) LineMetrics {
+    const font_size_px = platformSize(computed_size_px);
     const entry = fonts.entryFor(handle) orelse return .{};
     const face = entry.ft_face;
     if (face.*.units_per_EM == 0) return .{};
@@ -1166,7 +1197,9 @@ pub fn lineMetrics(fonts: *const Fonts, handle: Handle, font_size_px: f32, chain
         var fixed: [16]hb.FT_Fixed = undefined;
         var n: usize = 0;
         if (fonts.faceFor(chain, handle, weight, style, ' ', 0)) |choice| if (choice.ft_face == face) {
-            setWeightVariation(choice.hb_font, choice.wght);
+            // The instance its text is drawn with: weight, optical size and settings
+            // (Chromium measured: Inter's x-height at 16px is that of `opsz` 16).
+            setVariations(choice.hb_font, Variation.of(choice, font_size_px, axes));
             var len: c_uint = 0;
             const coords = hb.hb_font_get_var_coords_normalized(choice.hb_font, &len);
             n = @min(len, fixed.len);
@@ -1207,6 +1240,16 @@ pub fn lineMetrics(fonts: *const Fonts, handle: Handle, font_size_px: f32, chain
 /// spec's fallbacks where a measure is not known: 0.5em (`ex`, `ch`), the ascent
 /// (`cap`), 1em (`ic`). Advances are unhinted, at the size truncated to 26.6 (Chromium
 /// measured: 16px Liberation Sans gives 1ch = 1139 / 2048 × 16 px).
+/// The size a font is made at for a computed font size: Blink's font cache truncates
+/// it to 1/100 px (`FontCache::GetFontPlatformData`, `FontCacheKey::
+/// PrecisionMultiplier()` = 100), and the font's metrics are those of that size —
+/// Chromium measured: at 13.3333px the x-height and cap height of Liberation Serif,
+/// DejaVu Math TeX Gyre, Inter and Arial are those of 13.33px.
+pub fn platformSize(size_px: f32) f32 {
+    if (!(size_px > 0) or size_px > 1e6) return size_px;
+    return @floor(size_px * 100.0) / 100.0;
+}
+
 pub const UnitMetrics = struct {
     ex: f32,
     cap: f32,
@@ -1216,8 +1259,9 @@ pub const UnitMetrics = struct {
     normal_line_height: f32,
 };
 
-pub fn unitMetrics(fonts: *const Fonts, handle: Handle, font_size_px: f32, chain: []const types.FontFamily, weight: types.FontWeight, style: types.FontStyle) UnitMetrics {
-    const m = fonts.lineMetrics(handle, font_size_px, chain, weight, style);
+pub fn unitMetrics(fonts: *const Fonts, handle: Handle, computed_size_px: f32, chain: []const types.FontFamily, weight: types.FontWeight, style: types.FontStyle, axes: Axes) UnitMetrics {
+    const font_size_px = platformSize(computed_size_px);
+    const m = fonts.lineMetrics(handle, font_size_px, chain, weight, style, axes);
     var x_height = m.x_height;
     var cap_height = m.cap_height;
     // A font without OS/2 `sxHeight` / `sCapHeight` (version < 2: DejaVu Sans Mono):
@@ -1233,12 +1277,13 @@ pub fn unitMetrics(fonts: *const Fonts, handle: Handle, font_size_px: f32, chain
         };
     }
     return .{
-        .ex = if (x_height > 0) x_height else font_size_px / 2,
+        // The fallbacks are ems (CSS Values 4 §6.1.1): of the computed size.
+        .ex = if (x_height > 0) x_height else computed_size_px / 2,
         .cap = if (cap_height > 0) cap_height else m.ascent,
-        .ch = fonts.advanceOf(handle, font_size_px, chain, weight, style, '0') orelse font_size_px / 2,
+        .ch = fonts.advanceOf(handle, font_size_px, chain, weight, style, axes, '0') orelse computed_size_px / 2,
         // Blink takes U+6C34 from the primary font only (Chromium measured: Arial has
         // none and 1ic is 1em though a CJK face here has it).
-        .ic = if (fonts.entryFor(handle)) |entry| (if (hb.FT_Get_Char_Index(entry.ft_face, 0x6C34) != 0) fonts.advanceOf(handle, font_size_px, chain, weight, style, 0x6C34) else null) orelse font_size_px else font_size_px,
+        .ic = if (fonts.entryFor(handle)) |entry| (if (hb.FT_Get_Char_Index(entry.ft_face, 0x6C34) != 0) fonts.advanceOf(handle, font_size_px, chain, weight, style, axes, 0x6C34) else null) orelse computed_size_px else computed_size_px,
         .normal_line_height = m.ascent + m.descent + m.line_gap,
     };
 }
@@ -1264,16 +1309,23 @@ fn hintedLetterTop(face: FT_Face, size_px: f32, cp: u21) ?f32 {
     return @as(f32, @floatFromInt(face.*.glyph.*.metrics.horiBearingY)) / 64.0;
 }
 
-/// The unhinted advance of `cp` in px in the face of `chain` that renders it, at its
-/// weight's instance; null when no face has it.
-fn advanceOf(fonts: *const Fonts, handle: Handle, font_size_px: f32, chain: []const types.FontFamily, weight: types.FontWeight, style: types.FontStyle, cp: u21) ?f32 {
+/// The advance of `cp` in px in the face of `chain` that renders it, at its weight's
+/// instance — the advance its text gets: a web face's hinted whole-pixel advance
+/// (`createHintedHbFont`, Chromium measured: 10ch of Liberation Serif at 13.3333px is
+/// 70px), any other face's unhinted one; null when no face has it.
+fn advanceOf(fonts: *const Fonts, handle: Handle, font_size_px: f32, chain: []const types.FontFamily, weight: types.FontWeight, style: types.FontStyle, axes: Axes, cp: u21) ?f32 {
     const choice = fonts.faceFor(chain, handle, weight, style, cp, 0) orelse return null;
     const face = choice.ft_face;
     if (face.*.units_per_EM == 0) return null;
     const index = hb.FT_Get_Char_Index(face, cp);
     if (index == 0) return null;
+    if (hb.hb_font_get_user_data(choice.hb_font, &whole_px_key) != null) {
+        if (face.*.face_flags & hb.FT_FACE_FLAG_MULTIPLE_MASTERS != 0) setVariations(choice.hb_font, Variation.of(choice, font_size_px, axes));
+        setFaceSize(face, choice.hb_font, font_size_px);
+        return @as(f32, @floatFromInt(hb.hb_font_get_glyph_h_advance(choice.hb_font, index))) / @as(f32, hb_units_per_px);
+    }
     if (face.*.face_flags & hb.FT_FACE_FLAG_MULTIPLE_MASTERS != 0) {
-        setWeightVariation(choice.hb_font, choice.wght);
+        setVariations(choice.hb_font, Variation.of(choice, font_size_px, axes));
         var fixed: [16]hb.FT_Fixed = undefined;
         var len: c_uint = 0;
         const coords = hb.hb_font_get_var_coords_normalized(choice.hb_font, &len);

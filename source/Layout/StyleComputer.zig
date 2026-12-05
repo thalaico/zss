@@ -539,16 +539,18 @@ fn fontUnits(sc: *const StyleComputer, store: *zss.values.calc.MetricsStore, fon
         .em => |e| .{ 2, e * size },
         .rem, .mixed => .{ 0, 0 },
     };
-    const key: zss.values.calc.MetricsStore.FontKey = .{ @intFromEnum(handle), @bitCast(size), @intFromEnum(font.font_chain), @intFromEnum(font.font_weight), @as(u32, @intFromEnum(font.font_style)) | lh_tag << 8, @bitCast(lh_value) };
-    if (store.cachedUnits(key)) |units| return units;
-    const m = fonts.unitMetrics(handle, size, sc.env.fontChain(font.font_chain), font.font_weight, font.font_style);
+    const axes: Fonts.Axes = .of(font);
+    const key: zss.values.calc.MetricsStore.FontKey = .{ @intFromEnum(handle), @bitCast(size), @intFromEnum(font.font_chain), @intFromEnum(font.font_weight), @as(u32, @intFromEnum(font.font_style)) | lh_tag << 8 | @as(u32, @intFromBool(axes.optical_sizing)) << 16, @bitCast(lh_value) };
+    // Variation settings are not in the key: such an element's metrics are not cached.
+    if (axes.settings == null) if (store.cachedUnits(key)) |units| return units;
+    const m = fonts.unitMetrics(handle, size, sc.env.fontChain(font.font_chain), font.font_weight, font.font_style, axes);
     const lh: f32 = switch (lh_tag) {
         0 => m.normal_line_height,
         1 => lh_value * size,
         else => lh_value,
     };
     const units: zss.values.calc.MetricsStore.FontUnits = .{ m.ex, m.cap, m.ch, m.ic, lh };
-    store.cacheUnits(key, units);
+    if (axes.settings == null) store.cacheUnits(key, units);
     return units;
 }
 

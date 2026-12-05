@@ -731,7 +731,7 @@ fn setInlineBoxMetrics(layout: *Layout, ifc: *Ifc, index: Ifc.Size, font: anytyp
         .none => .invalid,
     };
     const size = font.font_size.px_val();
-    const m = layout.inputs.fonts.lineMetrics(handle, size, layout.computer.env.fontChain(font.font_chain), font.font_weight, font.font_style);
+    const m = layout.inputs.fonts.lineMetrics(handle, size, layout.computer.env.fontChain(font.font_chain), font.font_weight, font.font_style, .of(font));
     const ascent: Unit = zss.math.unitsFromFloat(m.ascent * upp);
     const descent: Unit = zss.math.unitsFromFloat(m.descent * upp);
     const content: Unit = ascent +| descent;
@@ -875,7 +875,7 @@ fn addSymbol(box_gen: *BoxGen, ifc: *Ifc, shape: zss.values.types.MarkerShape, f
     const layout = box_gen.getLayout();
     const allocator = layout.box_tree.ptr.allocator;
     const size_px = font.font_size.px_val();
-    const m = layout.inputs.fonts.lineMetrics(handle, size_px, layout.computer.env.fontChain(font.font_chain), font.font_weight, font.font_style);
+    const m = layout.inputs.fonts.lineMetrics(handle, size_px, layout.computer.env.fontChain(font.font_chain), font.font_weight, font.font_style, .of(font));
     const ascent_px: i32 = @intFromFloat(@round(m.ascent));
     const third: i32 = @divTrunc(ascent_px * 2, 3);
     const disclosure_size: Unit = zss.math.unitsFromFloat(size_px * 0.66 * @as(f32, @floatFromInt(units_per_pixel)));
@@ -1018,15 +1018,7 @@ fn addFaceText(layout: *Layout, ifc: *Ifc, box: Ifc.Size, primary_face: ?Fonts.F
     if (font.line_height == .normal and primary_face != null and choice.ft_face != primary_face.? and begin < stop)
         uniteUsedFont(ifc, box, choice.ft_face, size);
     Fonts.setFaceSize(choice.ft_face, choice.hb_font, size);
-    const variation: Fonts.Variation = .{
-        .wght = choice.wght,
-        // CSS Fonts 4 §6.11: `auto` sets `opsz` to the font size (Chromium: in CSS px).
-        .opsz = if (font.font_optical_sizing == .auto and Fonts.hasAxis(choice.hb_font, Fonts.opsz_tag)) size else 0,
-        .settings = switch (font.font_variation_settings) {
-            .normal => null,
-            .list => |l| l,
-        },
-    };
+    const variation: Fonts.Variation = .of(choice, size, .of(font));
     Fonts.setVariations(choice.hb_font, variation);
     const glyph_start: u32 = @intCast(ifc.glyphs.len);
     try ifcAddText(layout.box_tree, ifc, text, begin, stop, choice.hb_font, .of(font), .of(font), font.font_feature_settings, item);
