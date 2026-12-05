@@ -104,6 +104,9 @@ const Meta = struct {
     active_groups_important: Set = .{},
     all_normal: ?CssWideKeyword = null,
     all_important: ?CssWideKeyword = null,
+    /// The block declares a property that disables native appearance for widgets
+    /// (CSS UI 4 §7.2.1), of either importance.
+    disables_native_appearance: bool = false,
 
     const Set = std.EnumSet(groups.Tag);
 };
@@ -154,6 +157,20 @@ pub fn deinit(decls: *Declarations, allocator: Allocator) void {
     var pending_it = decls.pending_map.valueIterator();
     while (pending_it.next()) |block| block.deinit(allocator);
     decls.pending_map.deinit(allocator);
+}
+
+/// Whether `block` declares a property that disables native appearance for
+/// widgets (CSS UI 4 §7.2.1: the background properties, the border colors,
+/// styles, widths, images and radii), or `all`.
+pub fn disablesNativeAppearance(decls: *const Declarations, block: Block) bool {
+    const index = @intFromEnum(block);
+    if (index >= decls.meta.items.len) return false;
+    return decls.meta.items[index].disables_native_appearance;
+}
+
+/// Note that the block being parsed declares such a property.
+pub fn noteDisablesNativeAppearance(decls: *Declarations) void {
+    decls.current.meta.disables_native_appearance = true;
 }
 
 pub fn openBlock(decls: *Declarations, allocator: Allocator) !Block {

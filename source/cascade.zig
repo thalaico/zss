@@ -217,6 +217,10 @@ pub const Database = struct {
         /// none). The same blocks give the same cascaded values, so
         /// `restyle` reports an element as changed only when this changes.
         applied_hash: u64 = 0,
+        /// The Author Origin declares a property that disables native appearance
+        /// for widgets (CSS UI 4 §7.2.1): a devolvable widget is devolved. NOT
+        /// DONE: a value rolled back by `revert` / `revert-layer` still counts.
+        devolved: bool = false,
 
         pub const PendingValue = struct {
             property: zss.property.Property,
@@ -1710,6 +1714,8 @@ const RunContext = struct {
     /// The attributes the matcher's pseudo-classes read (:checked, :lang(),
     /// :link, :placeholder-shown, ...), interned by `run`.
     pseudo_class_attributes: [pseudo_class_attribute_names.len]Environment.AttributeName = undefined,
+    /// The origin whose sources are being traversed (`BlockImportance.author`).
+    origin: Origin = .user_agent,
 
     const pseudo_class_attribute_names = [_][]const u8{ "checked", "selected", "disabled", "href", "placeholder", "value", "readonly", "required", "lang", "type", "contenteditable" };
 
@@ -1721,6 +1727,9 @@ const RunContext = struct {
     const BlockImportance = struct {
         block: Block,
         importance: Importance,
+        /// The block is of the Author Origin (rules, style attributes,
+        /// presentational hints).
+        author: bool = false,
     };
 
     fn appendDeclBlock(ctx: *RunContext, node: zss.Environment.NodeId, block: Block, importance: Importance) !void {
@@ -1729,7 +1738,7 @@ const RunContext = struct {
         if (!gop.found_existing) {
             gop.value_ptr.* = .{};
         }
-        try gop.value_ptr.append(allocator, .{ .block = block, .importance = importance });
+        try gop.value_ptr.append(allocator, .{ .block = block, .importance = importance, .author = ctx.origin == .author });
     }
 
     fn appendPseudoDeclBlock(ctx: *RunContext, node: zss.Environment.NodeId, pseudo: selectors.PseudoElement, block: Block, importance: Importance) !void {
@@ -2027,6 +2036,7 @@ pub fn restyle(indexes: *const RestyleIndexes, env: *Environment, nodes: []const
 
     var candidates: std.ArrayListUnmanaged(SelectorEntry) = .{};
     for (restyle_phases, indexes.phases) |phase, sources| {
+        ctx.origin = phase.origin;
         for (sources) |entry_source| {
             const source = entry_source.source;
             const index = &entry_source.index;
@@ -2193,7 +2203,9 @@ fn applyInCascadeOrder(env: *Environment, storage: *Database.Storage, items: []R
         }
     }.lessThan);
     var hasher = std.hash.Wyhash.init(0);
+    storage.devolved = false;
     for (items) |item| {
+        if (item.author and env.decls.disablesNativeAppearance(item.block)) storage.devolved = true;
         try storage.applyDeclBlock(&env.cascade_db, env.allocator, &env.decls, item.block, item.importance);
         hasher.update(std.mem.asBytes(&@as(u64, @intFromEnum(item.block))));
         hasher.update(&.{@intFromEnum(item.importance)});
@@ -2203,6 +2215,7 @@ fn applyInCascadeOrder(env: *Environment, storage: *Database.Storage, items: []R
 }
 
 fn traverseList(ctx: *RunContext, list: *const List, env: *const Environment, origin: Origin, importance: Importance) !void {
+    ctx.origin = origin;
     const node_list = switch (origin) {
         .user => list.user,
         .animation => list.animation,
@@ -2229,6 +2242,7 @@ fn traverseList(ctx: *RunContext, list: *const List, env: *const Environment, or
 }
 
 fn traverseListMerged(ctx: *RunContext, list: *const List, env: *const Environment, origin: Origin) !void {
+    ctx.origin = origin;
     const node_list = switch (origin) {
         .user => list.user,
         .animation => list.animation,

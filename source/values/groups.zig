@@ -212,7 +212,8 @@ pub const Tag = enum {
 
     pub fn FieldEnum(comptime tag: Tag) type {
         const Group = tag.Value();
-        @setEvalBranchQuota(@typeInfo(Group).@"struct".fields.len * 5000);
+        // std.meta.FieldEnum is quadratic in the field count.
+        @setEvalBranchQuota(@typeInfo(Group).@"struct".fields.len * @typeInfo(Group).@"struct".fields.len * 200 + 10000);
         return std.meta.FieldEnum(Group);
     }
 
@@ -380,6 +381,7 @@ pub const BoxStyle = struct {
     container_type: types.ContainerType,
     container_name: types.ContainerNames,
     content_visibility: types.ContentVisibility,
+    appearance: types.Appearance,
     contain: types.Contain,
     contain_intrinsic_width: types.ContainIntrinsicSize,
     contain_intrinsic_height: types.ContainIntrinsicSize,
@@ -414,6 +416,7 @@ pub const BoxStyle = struct {
         .container_type = .normal,
         .container_name = .none,
         .content_visibility = .visible,
+        .appearance = .none,
         .contain = .none,
         .contain_intrinsic_width = .{},
         .contain_intrinsic_height = .{},

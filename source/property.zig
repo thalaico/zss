@@ -49,6 +49,8 @@ pub const Property = enum {
     @"aspect-ratio",
     @"container-type",
     @"content-visibility",
+    appearance,
+    @"-webkit-appearance",
     contain,
     @"contain-intrinsic-width",
     @"contain-intrinsic-height",
@@ -329,6 +331,7 @@ pub const Property = enum {
             .@"container-type"         => &.{.{.box_style       , &.{.container_type}}},
             .@"container-name"         => &.{.{.box_style       , &.{.container_name}}},
             .@"content-visibility"     => &.{.{.box_style       , &.{.content_visibility}}},
+            .appearance, .@"-webkit-appearance" => &.{.{.box_style, &.{.appearance}}},
             .contain                   => &.{.{.box_style       , &.{.contain}}},
             .@"contain-intrinsic-width"       => &.{.{.box_style, &.{.contain_intrinsic_width}}},
             .@"contain-intrinsic-height"      => &.{.{.box_style, &.{.contain_intrinsic_height}}},
@@ -823,6 +826,7 @@ fn parseDeclaration(
                 const text = declarationValueText(ctx, declaration_index) orelse return;
                 try env.decls.addPending(env.allocator, .{ .property = comptime_property, .text = text, .importance = importance, .mask = mask });
                 try env.decls.addValues(env.allocator, importance, comptime_property.declaredValueFromCwk(.unset));
+                if (comptime disablesNativeAppearance(comptime_property)) env.decls.noteDisablesNativeAppearance();
             },
         }
         return;
@@ -831,6 +835,7 @@ fn parseDeclaration(
         .all => {
             const cwk = parse.all(ctx, declaration_index) orelse return;
             env.decls.addAll(importance, cwk);
+            env.decls.noteDisablesNativeAppearance();
         },
         inline else => |comptime_property| {
             const parse_fn = @field(parse, @tagName(comptime_property));
@@ -857,8 +862,26 @@ fn parseDeclaration(
                 return;
 
             try env.decls.addValues(env.allocator, importance, value);
+            if (comptime disablesNativeAppearance(comptime_property)) env.decls.noteDisablesNativeAppearance();
         },
     }
+}
+
+/// Whether `property` sets any of the properties that disable native appearance for
+/// widgets (CSS UI 4 §7.2.1): a background property, a border color, style, width,
+/// image or radius — a shorthand counts through its longhands.
+fn disablesNativeAppearance(comptime property: Property) bool {
+    inline for (comptime property.affectedFields()) |group_fields| {
+        switch (group_fields[0]) {
+            .background_color, .background_clip, .background, .border_colors, .border_styles, .border_radii => return true,
+            .horizontal_edges, .vertical_edges => inline for (group_fields[1]) |field| {
+                const name = @tagName(field);
+                if (comptime std.mem.startsWith(u8, name, "border_")) return true;
+            },
+            else => {},
+        }
+    }
+    return false;
 }
 
 test "parsing properties from a stylesheet" {

@@ -1474,6 +1474,18 @@ pub fn aspectRatio(ctx: *Context) ?types.AspectRatio {
 }
 
 /// `container-type` (CSS Conditional 5 §5.1): normal | size | inline-size.
+/// `appearance` (CSS UI 4 §7.2).
+pub fn appearance(ctx: *Context) ?types.Appearance {
+    const T = types.Appearance;
+    const kv = comptime blk: {
+        const fields = @typeInfo(T).@"enum".fields;
+        var list: [fields.len]SourceCode.KV(T) = undefined;
+        for (fields, 0..) |f, i| list[i] = .{ f.name, @enumFromInt(f.value) };
+        break :blk list;
+    };
+    return keyword(ctx, T, &kv);
+}
+
 pub fn contentVisibility(ctx: *Context) ?types.ContentVisibility {
     return keyword(ctx, types.ContentVisibility, &.{
         .{ "visible", .visible },

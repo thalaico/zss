@@ -51,7 +51,14 @@ const default_input_size: u32 = 20;
 const default_textarea_cols: u32 = 20;
 const default_textarea_rows: u32 = 2;
 
-const Kind = enum { text_input, textarea, select };
+const Kind = enum { text_input, textarea, select, toggle };
+
+/// The size of a checkbox or radio button with its native appearance: Blink's
+/// `LayoutTheme` sets an `auto` width or height to 13px (each on its own; the UA sheet
+/// makes it the border box), measured: a computed `width` / `height` of 13px. Under
+/// `appearance: none` it has no size of its own (CSS UI 4 §7.2: its primitive
+/// appearance, an element with no content: 0 × 0, measured).
+const toggle_size_px: f32 = 13;
 
 /// Give a form control's `auto` width and height their intrinsic values.
 /// No-op for other elements, for controls without a usable font, and for
@@ -66,6 +73,9 @@ const ControlFont = struct {
     /// CSS `line-height: normal` the way Blink computes it: ascent, descent
     /// and line gap each rounded to whole pixels, then summed.
     line_height_px: f32,
+    /// The font's height: rounded ascent + rounded descent (Blink
+    /// `FontMetrics::Height`).
+    font_height_px: f32,
     /// The rounded ascent: the baseline's distance below the line's top.
     ascent_px: f32,
 };
@@ -82,13 +92,13 @@ fn controlFont(layout: *Layout, node: NodeId) ?ControlFont {
     if (design.units_per_em == 0) return null;
     const scale = font_size_px / @as(f32, @floatFromInt(design.units_per_em));
     const ascent_px = @round(@as(f32, @floatFromInt(design.ascender)) * scale);
+    const font_height_px = ascent_px + @round(@as(f32, @floatFromInt(design.descender)) * scale);
     return .{
         .props = font_props,
         .handle = handle,
         .size_px = font_size_px,
-        .line_height_px = ascent_px +
-            @round(@as(f32, @floatFromInt(design.descender)) * scale) +
-            @round(@as(f32, @floatFromInt(design.line_gap)) * scale),
+        .line_height_px = font_height_px + @round(@as(f32, @floatFromInt(design.line_gap)) * scale),
+        .font_height_px = font_height_px,
         .ascent_px = ascent_px,
     };
 }
@@ -101,9 +111,11 @@ fn controlFont(layout: *Layout, node: NodeId) ?ControlFont {
 /// the UA).
 pub fn baseline(layout: *Layout, node: NodeId, box_offsets: zss.BoxTree.BoxOffsets) ?zss.math.Unit {
     const env = layout.inputs.env;
-    // A checkbox or radio button aligns by its border-box bottom, its
-    // bottom margin below the baseline (Blink `LayoutTheme::BaselinePosition`).
-    if (env.nodeTagEql(node, "input")) {
+    // A checkbox or radio button with its native appearance aligns by its
+    // border-box bottom, its bottom margin below the baseline (Blink
+    // `LayoutTheme::BaselinePosition`); under `appearance: none` it is an
+    // empty inline-block (no baseline of its own here).
+    if (env.nodeTagEql(node, "input") and nativeAppearance(layout, node)) {
         var buf: [32]u8 = undefined;
         if (attributeString(env, node, "type", &buf)) |t| {
             if (std.ascii.eqlIgnoreCase(t, "checkbox") or std.ascii.eqlIgnoreCase(t, "radio")) return box_offsets.border_size.h;
@@ -120,9 +132,22 @@ pub fn baseline(layout: *Layout, node: NodeId, box_offsets: zss.BoxTree.BoxOffse
         return box_offsets.content_pos.y +| @divFloor(line_h -| content, 2) +| ascent;
     }
     const kind = kindOf(env, node) orelse return null;
-    if (kind == .textarea) return null;
+    if (kind == .textarea or kind == .toggle) return null;
     const font = controlFont(layout, node) orelse return null;
     const upp: f32 = @floatFromInt(zss.math.units_per_pixel);
+    if (kind == .select) {
+        // The line centred in the content box, the font's height centred in the
+        // line, each offset floored (measured: a 16px Arial select with
+        // `appearance: none` and line heights 10, 16, 17, 24 and 40px aligns
+        // its text on one baseline).
+        const line_h: zss.math.Unit = zss.math.unitsFromFloat(selectLineHeightPx(layout, node, font) * upp);
+        const font_h: zss.math.Unit = zss.math.unitsFromFloat(font.font_height_px * upp);
+        const ascent: zss.math.Unit = zss.math.unitsFromFloat(font.ascent_px * upp);
+        const px = zss.math.units_per_pixel;
+        const half_space = @divFloor(@divFloor(box_offsets.content_size.h -| line_h, 2), px) * px;
+        const half_leading = @divFloor(@divFloor(line_h -| font_h, 2), px) * px;
+        return box_offsets.content_pos.y +| half_space +| half_leading +| ascent;
+    }
     const line_h: zss.math.Unit = zss.math.unitsFromFloat(font.line_height_px * upp);
     const ascent: zss.math.Unit = zss.math.unitsFromFloat(font.ascent_px * upp);
     return box_offsets.content_pos.y +| @divFloor(box_offsets.content_size.h -| line_h, 2) +| ascent;
@@ -137,6 +162,17 @@ fn usedLineHeightPx(layout: *Layout, node: NodeId, font: ControlFont) f32 {
         .length => |px| px,
         // Computed to lengths (StyleComputer.computeFont).
         .em, .rem, .mixed => unreachable,
+    };
+}
+
+/// The line height of a select's text: the used `line-height`, where `normal`
+/// is the primary font's height — rounded ascent + descent, no line gap
+/// (Chromium measured over Arial, Liberation Serif / Mono at 8–40px; with
+/// its native appearance `line-height` computes to `normal`, StyleComputer).
+fn selectLineHeightPx(layout: *Layout, node: NodeId, font: ControlFont) f32 {
+    return switch (layout.computer.computedFontForNode(.box_gen, node).line_height) {
+        .normal => font.font_height_px,
+        else => usedLineHeightPx(layout, node, font),
     };
 }
 
@@ -194,6 +230,27 @@ pub fn applyIntrinsicSizes(layout: *Layout, node: NodeId, sizes: *BlockUsedSizes
     const env = layout.inputs.env;
     const kind = kindOf(env, node) orelse return;
     if (sizes.get(.inline_size) != null and !sizes.was_auto_inline_size and sizes.get(.block_size) != null) return;
+    const native = nativeAppearance(layout, node);
+    if (kind == .toggle) {
+        if (!native) return;
+        // 13px as a specified size: of the border box under `box-sizing:
+        // border-box` (the UA sheet's), else of the content box.
+        const border_box = layout.computer.getSpecifiedValueForNode(.box_gen, .content_width, node).box_sizing == .border_box;
+        const toggle = solve.positiveLength(.px, toggle_size_px);
+        if (sizes.get(.inline_size) == null or sizes.was_auto_inline_size) {
+            const edges = if (border_box) sizes.border_inline_start +| sizes.border_inline_end +| sizes.padding_inline_start +| sizes.padding_inline_end else 0;
+            sizes.setValue(.inline_size, @max(0, toggle -| edges));
+            sizes.was_auto_inline_size = false;
+            sizes.intrinsic.width = .fixed;
+        }
+        if (sizes.get(.block_size) == null) {
+            const edges = if (border_box) sizes.border_block_start +| sizes.border_block_end +| sizes.padding_block_start +| sizes.padding_block_end else 0;
+            sizes.setValue(.block_size, @max(0, toggle -| edges));
+            sizes.intrinsic.height_auto = false;
+            sizes.intrinsic.height_percentage = null;
+        }
+        return;
+    }
 
     const font = controlFont(layout, node) orelse return;
     // Size containment: the computer is on `node` at every caller.
@@ -204,7 +261,6 @@ pub fn applyIntrinsicSizes(layout: *Layout, node: NodeId, sizes: *BlockUsedSizes
     const fonts = layout.inputs.fonts;
     const handle = font.handle;
     const chars = fonts.getCharWidthMetrics(handle, font_size_px);
-    const line_height_px = font.line_height_px;
 
     var width_px: f32 = 0;
     var height_px: f32 = 0;
@@ -222,12 +278,15 @@ pub fn applyIntrinsicSizes(layout: *Layout, node: NodeId, sizes: *BlockUsedSizes
             // (measured: `line-height: 5px` makes two rows 10px).
             height_px = usedLineHeightPx(layout, node, font) * @as(f32, @floatFromInt(rows));
         },
+.toggle => unreachable,
         .select => {
             fonts.setFontSizeVariant(handle, font_props.font_weight, font_props.font_style, font_size_px);
             const hb_font = fonts.getVariant(handle, font_props.font_weight, font_props.font_style);
             const options: f32 = if (containment.size == .size) 0 else @ceil(widestOptionWidth(env, node, hb_font));
-            width_px = options + select_arrow_area_px;
-            height_px = line_height_px + select_block_padding_px;
+            // The drop-down arrow's area and the block padding are the native
+            // appearance's (measured: `appearance: none` takes 20px and 2px off).
+            width_px = options + if (native) select_arrow_area_px else 0;
+            height_px = selectLineHeightPx(layout, node, font) + if (native) select_block_padding_px else 0;
         },
     }
     const upp: f32 = @floatFromInt(zss.math.units_per_pixel);
@@ -253,6 +312,17 @@ pub fn applyIntrinsicSizes(layout: *Layout, node: NodeId, sizes: *BlockUsedSizes
     }
 }
 
+/// Whether `node` asks for its native appearance (CSS UI 4 §7.2).
+fn nativeAppearance(layout: *Layout, node: NodeId) bool {
+    return layout.computer.getSpecifiedValueForNode(.box_gen, .box_style, node).appearance.native();
+}
+
+/// Whether `node` is an `input` in the Checkbox or Radio Button state.
+pub fn isToggle(env: *const Environment, node: NodeId) bool {
+    if (!env.nodeTagEql(node, "input")) return false;
+    return kindOf(env, node) == .toggle;
+}
+
 fn kindOf(env: *const Environment, node: NodeId) ?Kind {
     if (env.nodeTagEql(node, "textarea")) return .textarea;
     if (env.nodeTagEql(node, "select")) return .select;
@@ -261,7 +331,8 @@ fn kindOf(env: *const Environment, node: NodeId) ?Kind {
     const type_value = attributeString(env, node, "type", &buf) orelse return .text_input;
     // HTML §4.10.5 — the types with no text entry widget. An unknown type
     // is "text" (the invalid value default).
-    const widgetless = [_][]const u8{ "hidden", "checkbox", "radio", "submit", "button", "reset", "image", "file", "range", "color" };
+    if (std.ascii.eqlIgnoreCase(type_value, "checkbox") or std.ascii.eqlIgnoreCase(type_value, "radio")) return .toggle;
+    const widgetless = [_][]const u8{ "hidden", "submit", "button", "reset", "image", "file", "range", "color" };
     for (widgetless) |t| if (std.ascii.eqlIgnoreCase(type_value, t)) return null;
     return .text_input;
 }

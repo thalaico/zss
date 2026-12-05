@@ -164,6 +164,31 @@ pub const BoxSizing = enum {
 
 /// `content-visibility` (CSS Contain 2 §4). `auto` is not parsed: whether an
 /// element is relevant to the user is not computed yet.
+/// `appearance` (CSS UI 4 §7.2): `none | auto | <compat-auto> | <compat-special>`;
+/// the computed value is the keyword. Every keyword but `none` asks a widget for its
+/// native appearance (the compat keywords "have the same effect as auto").
+/// `base` / `base-select` are rejected: no widget here has a base appearance.
+pub const Appearance = enum {
+    none,
+    auto,
+    searchfield,
+    textarea,
+    checkbox,
+    radio,
+    menulist,
+    listbox,
+    meter,
+    @"progress-bar",
+    button,
+    textfield,
+    @"menulist-button",
+
+    /// A widget with this value has its native appearance.
+    pub fn native(a: Appearance) bool {
+        return a != .none;
+    }
+};
+
 pub const ContentVisibility = enum {
     visible,
     /// The element skips its contents (§4: size, layout, style and paint

@@ -757,6 +757,21 @@ pub fn @"content-visibility"(ctx: *Context, declaration_index: Ast.Index) ?Retur
     return .{ .box_style = .{ .content_visibility = .{ .declared = value } } };
 }
 
+pub fn appearance(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.appearance) {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.appearance(ctx) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .box_style = .{ .appearance = .{ .declared = value } } };
+}
+
+/// CSS UI 4 §7.2: a legacy name alias of `appearance`.
+pub fn @"-webkit-appearance"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"-webkit-appearance") {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.appearance(ctx) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .box_style = .{ .appearance = .{ .declared = value } } };
+}
+
 pub fn contain(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.contain) {
     ctx.initDecl(declaration_index);
     const value = values.parse.contain(ctx) orelse return null;

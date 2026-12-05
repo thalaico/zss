@@ -17,6 +17,7 @@ const SpecifiedValues = groups.Tag.SpecifiedValues;
 const ComputedValues = groups.Tag.ComputedValues;
 
 const solve = @import("./solve.zig");
+const form_controls = @import("./form_controls.zig");
 
 const StyleComputer = @This();
 
@@ -646,6 +647,52 @@ pub fn resolvedFontSizePxForNode(sc: *const StyleComputer, comptime stage: Stage
 }
 
 fn getSpecifiedValueForElement(
+    self: *const StyleComputer,
+    comptime stage: Stage,
+    comptime group: groups.Tag,
+    node: NodeId,
+    cascaded_values: *const CascadeStorage,
+) SpecifiedValues(group) {
+    var specified = self.cascadedSpecifiedValue(stage, group, node, cascaded_values);
+    switch (group) {
+        .horizontal_edges, .vertical_edges, .border_styles, .border_colors, .border_radii => if (self.nativeToggle(stage, node, cascaded_values)) {
+            // A checkbox or radio button with its native appearance honours neither
+            // padding nor border (CSS UI 4 §7.2: a widget's look is the UA's; Blink
+            // `LayoutTheme::AdjustCheckboxStyle` / `AdjustRadioStyle` reset both,
+            // measured: computed `padding: 0px`, `border: 0px none` whatever the
+            // author sets). Margins stay.
+            const initial = group.initialValues();
+            switch (group) {
+                .horizontal_edges => inline for (.{ "padding_left", "padding_right", "border_left", "border_right" }) |f| {
+                    @field(specified, f) = @field(initial, f);
+                },
+                .vertical_edges => inline for (.{ "padding_top", "padding_bottom", "border_top", "border_bottom" }) |f| {
+                    @field(specified, f) = @field(initial, f);
+                },
+                else => specified = initial,
+            }
+        },
+        .font => if (self.env.nodeTagEql(node, "select") and
+            self.cascadedSpecifiedValue(stage, .box_style, node, cascaded_values).appearance.native())
+        {
+            // A select with its native appearance: `line-height: normal` whatever the
+            // author sets (HTML §15.5.16 `select { line-height: initial }`, taken by
+            // Blink `LayoutTheme::AdjustMenuListStyle` over `!important` too —
+            // measured; under `appearance: none` the author's value stays).
+            specified.line_height = .normal;
+        },
+        else => {},
+    }
+    return specified;
+}
+
+/// Whether `node` is a checkbox or radio button whose `appearance` is native.
+fn nativeToggle(self: *const StyleComputer, comptime stage: Stage, node: NodeId, cascaded_values: *const CascadeStorage) bool {
+    if (!form_controls.isToggle(self.env, node)) return false;
+    return self.cascadedSpecifiedValue(stage, .box_style, node, cascaded_values).appearance.native();
+}
+
+fn cascadedSpecifiedValue(
     self: *const StyleComputer,
     comptime stage: Stage,
     comptime group: groups.Tag,
