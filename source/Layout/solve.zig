@@ -179,6 +179,7 @@ pub fn boxStyle(specified: SpecifiedValues(.box_style), comptime is_root: zss.La
         .justify_items = specified.justify_items,
         .justify_self = specified.justify_self,
         .align_content = specified.align_content,
+        .align_content_overflow = specified.align_content_overflow,
         .order = specified.order,
         .column_gap = specified.column_gap,
         .row_gap = specified.row_gap,

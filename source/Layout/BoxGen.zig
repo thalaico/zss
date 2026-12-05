@@ -94,6 +94,7 @@ pub const GridContainerInfo = struct {
     justify_content: zss.values.types.JustifyContent = .normal,
     /// `align-content`: how the rows are.
     align_content: zss.values.types.JustifyContent = .normal,
+    align_content_overflow: zss.values.types.OverflowPosition = .none,
     /// The container's and the root's font sizes, for `em` / `rem` track sizes.
     font_size_px: f32 = 16,
     root_font_size_px: f32 = 16,
@@ -122,6 +123,7 @@ pub const FlexContainerInfo = struct {
     justify_content: zss.values.types.JustifyContent = .normal,
     align_items: zss.values.types.AlignItems = .normal,
     align_content: zss.values.types.JustifyContent = .normal,
+    align_content_overflow: zss.values.types.OverflowPosition = .none,
     row_gap: zss.values.types.Gap = .normal,
     column_gap: zss.values.types.Gap = .normal,
     /// The container's and the root's font sizes, for `em` / `rem` gaps.
@@ -1009,6 +1011,8 @@ pub fn popFlowBlock(
     const inner_block: BoxTree.BoxStyle.InnerBlock =
         if (block_info.is_flex_container) .flex else if (block_info.is_grid_container) .grid else .flow;
     setDataBlock(subtree, block.index, block_info.sizes, block.skip, width, height, block_info.node, block_info.out_of_flow, inner_block);
+    // CSS Box Alignment 3 §5.1.1: the contents as a unit in the content box.
+    if (inner_block == .flow) flow.setContentExtent(subtree, block.index, natural_height);
     subtree.items(.block_margins)[block.index] = .{ specified_margin_top, specified_margin_bottom };
     subtree.items(.bfc_floats)[block.index] = block_info.bfc_has_floats;
     subtree.items(.float_side)[block.index] = block_info.float_side;

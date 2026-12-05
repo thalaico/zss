@@ -100,6 +100,7 @@ pub fn layoutBfc(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id,
     var height = pass.y;
     for (pass.exclusions.items) |e| height = @max(height, e.bottom);
     pass.writeOffsets(root, root + skip, 0);
+    flow.contentOffsetsSet(subtree, root, height);
     return height;
 }
 

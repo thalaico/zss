@@ -1768,6 +1768,7 @@ fn inlineBlockSolveSizes(
     used.was_auto_inline_size = false;
     used.intrinsic = flow.intrinsicFlags(env, specified);
     flow.setContainment(computer, &used.intrinsic);
+    flow.setContentAlignment(computer, &used.intrinsic);
     used.percent_width = flow.percentWidth(env, specified);
     used.specified_margins = flow.specifiedMargins(env, specified);
 

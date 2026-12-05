@@ -516,6 +516,17 @@ pub const IntrinsicFlags = struct {
         /// are laid out (script may ask where they are, as in Chromium) but not
         /// painted and not hit (the host).
         skips_contents: bool = false,
+        /// `align-content` of a block container (CSS Box Alignment 3 §5.1.1): its
+        /// contents as a unit in its content box (`flow.alignBlockContent`). `normal`
+        /// for any other box (flex, grid and table cells align their own way).
+        align_content: values.types.JustifyContent = .normal,
+        align_content_overflow: values.types.OverflowPosition = .none,
+        /// The block-axis extent of the contents as they were laid out (from the
+        /// content box top, the last margin included: the box is an independent
+        /// formatting context when it aligns), and how far `alignBlockContent` has
+        /// moved its children since their offsets were last set.
+        content_extent: math.Unit = 0,
+        content_shift: math.Unit = 0,
 
         pub const Width = enum(u3) {
             auto,

@@ -260,7 +260,7 @@ fn layoutGridInner(
     const columns = try makeTracks(&g, .column, container_width);
     try sizeTracks(&g, .column, columns, .{ .definite = container_width });
     if (stretchesTracks(info.justify_content)) stretchAutoTracks(&g, .column, columns, container_width);
-    const column_positions = try trackPositions(&g, .column, columns, container_width, info.justify_content);
+    const column_positions = try trackPositions(&g, .column, columns, container_width, info.justify_content, .none);
 
     // The items in their columns (§10.3): the grid area is the containing block.
     for (g.items) |*item| {
@@ -306,7 +306,7 @@ fn layoutGridInner(
     // A percentage row gap is zero while the rows give the `auto` height, and then
     // of that height, which stays (measured against Chromium).
     if (container_height == null) g.resolveGaps(container_width, grid_height);
-    const row_positions = try trackPositions(&g, .row, rows, container_height orelse grid_height, info.align_content);
+    const row_positions = try trackPositions(&g, .row, rows, container_height orelse grid_height, info.align_content, info.align_content_overflow);
 
     // The items in their rows (§10.4, Box Alignment 3 §6.2).
     for (g.items) |*item| {
@@ -991,7 +991,7 @@ fn stretchesTracks(content: types.JustifyContent) bool {
 
 /// The start edge of every track in the container's content box, with the tracks
 /// distributed along the axis by `content` (Box Alignment 3 §5.1, CSS Grid 2 §10.5).
-fn trackPositions(g: *const Grid, axis: Axis, tracks: []const Track, container: Unit, content: types.JustifyContent) ![]Unit {
+fn trackPositions(g: *const Grid, axis: Axis, tracks: []const Track, container: Unit, content: types.JustifyContent, overflow: types.OverflowPosition) ![]Unit {
     const positions = try g.arena.alloc(Unit, tracks.len);
     var visible: Unit = 0;
     for (tracks) |track| {
@@ -1001,7 +1001,7 @@ fn trackPositions(g: *const Grid, axis: Axis, tracks: []const Track, container: 
     var start: Unit = 0;
     var between: Unit = 0;
     if (visible > 0) switch (content) {
-        .normal, .stretch, .start, .flex_start, .left => {},
+        .normal, .stretch, .start, .flex_start, .left, .baseline => {},
         // Overflowing tracks do not move before the start edge with a distribution
         // (its fallback is `start`), they do with `center` and `end`.
         .end, .flex_end, .right => start = free,
@@ -1018,6 +1018,8 @@ fn trackPositions(g: *const Grid, axis: Axis, tracks: []const Track, container: 
             start = between;
         },
     };
+    // `safe` (CSS Box Alignment 3 §4.4): overflowing tracks start at the start edge.
+    if (overflow == .safe and free < 0) start = 0;
     var position = start;
     var seen = false;
     for (tracks, positions) |track, *out| {

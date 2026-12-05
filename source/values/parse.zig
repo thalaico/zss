@@ -1238,11 +1238,33 @@ pub fn justifyContent(ctx: *Context) ?types.JustifyContent {
     });
 }
 
-/// `align-content` (CSS Box Alignment 3 §5.1): <content-distribution> and
-/// <content-position> without an overflow position; `baseline` is not built.
-pub fn alignContent(ctx: *Context) ?types.JustifyContent {
-    return keyword(ctx, types.JustifyContent, &.{
+/// `align-content` (CSS Box Alignment 3 §5.1): normal | <baseline-position> |
+/// <content-distribution> | <overflow-position>? <content-position>.
+/// `last baseline` is rejected (not done; Chromium 145 rejects it too).
+pub fn alignContent(ctx: *Context) ?types.AlignContent {
+    const save_point = ctx.savePoint();
+    if (keyword(ctx, enum { first }, &.{.{ "first", .first }}) != null) {
+        if (keyword(ctx, enum { baseline }, &.{.{ "baseline", .baseline }}) != null) return .{ .value = .baseline };
+        ctx.resetPoint(save_point);
+        return null;
+    }
+    const position_overflow = keyword(ctx, types.OverflowPosition, &.{ .{ "safe", .safe }, .{ "unsafe", .unsafe } }) orelse .none;
+    if (position_overflow != .none) {
+        const content_position = keyword(ctx, types.JustifyContent, &.{
+            .{ "center", .center },
+            .{ "start", .start },
+            .{ "end", .end },
+            .{ "flex-start", .flex_start },
+            .{ "flex-end", .flex_end },
+        }) orelse {
+            ctx.resetPoint(save_point);
+            return null;
+        };
+        return .{ .value = content_position, .overflow = position_overflow };
+    }
+    const value = keyword(ctx, types.JustifyContent, &.{
         .{ "normal", .normal },
+        .{ "baseline", .baseline },
         .{ "flex-start", .flex_start },
         .{ "flex-end", .flex_end },
         .{ "center", .center },
@@ -1252,7 +1274,8 @@ pub fn alignContent(ctx: *Context) ?types.JustifyContent {
         .{ "start", .start },
         .{ "end", .end },
         .{ "stretch", .stretch },
-    });
+    }) orelse return null;
+    return .{ .value = value };
 }
 
 pub fn alignItems(ctx: *Context) ?types.AlignItems {

@@ -426,6 +426,20 @@ pub const JustifyContent = enum {
     /// `align-content`, which has this type too.
     left,
     right,
+    /// `baseline` / `first baseline` of `align-content` (CSS-ALIGN-3 §5.1, §9.3); no
+    /// value of `justify-content`. Aligned as its fallback, `start` (§4.2: no
+    /// baseline content alignment is done).
+    baseline,
+};
+
+/// `<overflow-position>` (CSS-ALIGN-3 §4.4): `safe` / `unsafe` before a
+/// `<content-position>`; `none` when not given (the default overflow alignment).
+pub const OverflowPosition = enum { none, safe, unsafe };
+
+/// The computed `align-content`: a value and its overflow position.
+pub const AlignContent = struct {
+    value: JustifyContent,
+    overflow: OverflowPosition = .none,
 };
 
 pub const AlignItems = enum {

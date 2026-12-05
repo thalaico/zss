@@ -413,7 +413,8 @@ pub fn justification(value: types.JustifyContent, column: bool, reverse: bool) J
     const at_start: Justification = if (reverse) .flex_end else .flex_start;
     const at_end: Justification = if (reverse) .flex_start else .flex_end;
     return switch (value) {
-        .normal, .stretch, .flex_start => .flex_start,
+        // (`baseline` is a value of `align-content` only; aligned as `start`.)
+        .normal, .stretch, .flex_start, .baseline => .flex_start,
         .flex_end => .flex_end,
         .center => .center,
         .space_between => .space_between,
@@ -1224,8 +1225,8 @@ fn alignLines(f: *Flex, lines: []Line, inner_cross: Unit, lines_extent: Unit, ga
         .end, .right => at_end,
         else => |v| v,
     };
-    const lead: i64 = switch (value) {
-        .normal, .stretch, .flex_start, .start, .end, .left, .right => 0,
+    const lead: i64 = if (f.info.align_content_overflow == .safe and free < 0) 0 else switch (value) {
+        .normal, .stretch, .flex_start, .start, .end, .left, .right, .baseline => 0,
         .flex_end => free,
         .center => @divTrunc(free, 2),
         .space_between => blk: {

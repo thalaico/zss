@@ -171,6 +171,12 @@ fn blockElementIn(box_gen: *BoxGen, node: NodeId, inner_block: BoxStyle.InnerBlo
                 if (sizes.intrinsic.layout_contained or sizes.intrinsic.paint_contained or queryContainer(computer)) {
                     info.is_bfc = true;
                 }
+                // CSS Box Alignment 3 §5.1.1: an `align-content` other than `normal`
+                // makes a block container an independent formatting context.
+                if (sizes.intrinsic.align_content != .normal) info.is_bfc = true;
+                // HTML §15.5.3: a button establishes a new formatting context for its
+                // contents, whatever its `display`.
+                if (isButton(computer)) info.is_bfc = true;
             }
             return index;
         },
@@ -192,6 +198,7 @@ pub fn setupContainer(box_gen: *BoxGen, inner_block: BoxStyle.InnerBlock, box_st
             .justify_content = box_style_specified.justify_content,
             .align_items = box_style_specified.align_items,
             .align_content = box_style_specified.align_content,
+            .align_content_overflow = box_style_specified.align_content_overflow,
             .row_gap = box_style_specified.row_gap,
             .column_gap = box_style_specified.column_gap,
             .font_size_px = basis.font_size,
@@ -216,6 +223,7 @@ pub fn setupContainer(box_gen: *BoxGen, inner_block: BoxStyle.InnerBlock, box_st
             .auto_rows = template.auto_rows,
             .justify_content = box_style_specified.justify_content,
             .align_content = box_style_specified.align_content,
+            .align_content_overflow = box_style_specified.align_content_overflow,
             .font_size_px = basis.font_size,
             .root_font_size_px = basis.root_font_size,
             .metrics = basis.metrics,
@@ -568,6 +576,7 @@ pub fn solveAllSizesIn(
     sizes.was_auto_inline_size = false;
     sizes.intrinsic = intrinsicFlags(computer.env, specified_sizes);
     setContainment(computer, &sizes.intrinsic);
+    setContentAlignment(computer, &sizes.intrinsic);
     sizes.percent_width = percentWidth(computer.env, specified_sizes);
     sizes.specified_margins = specifiedMargins(computer.env, specified_sizes);
     const env = computer.env;
@@ -1349,6 +1358,87 @@ fn autoWidthFitsContent(env: *const zss.Environment, node: zss.Environment.NodeI
     return false;
 }
 
+/// `align-content` of a block container (CSS Box Alignment 3 §5.1.1): flex and grid
+/// containers align their lines and tracks (`flex.zig`, `grid.zig`), a table cell
+/// its content in place of `vertical-align` (`table.zig`), a table and its other
+/// parts not at all.
+pub fn setContentAlignment(computer: *const StyleComputer, flags: *BoxTree.Subtree.IntrinsicFlags) void {
+    const box_style = computer.getSpecifiedValue(.box_gen, .box_style);
+    switch (box_style.display) {
+        .block, .@"inline", .inline_block, .list_item, .flow_root, .table_caption => {},
+        // A table cell: `align-content: normal` is its `vertical-align` (§5.1.1:
+        // `top` start, `middle` center, `bottom` end; `baseline` and the others
+        // start here — cells are not aligned by their baselines).
+        .table_cell => if (box_style.align_content == .normal) {
+            flags.align_content = switch (box_style.vertical_align) {
+                .middle => .center,
+                .bottom => .end,
+                else => .normal,
+            };
+            return;
+        },
+        .flex, .inline_flex, .grid, .inline_grid, .none, .contents => return,
+        // HTML §15.5.3: a button with any other `display` behaves as `flow-root`.
+        else => if (!isButton(computer)) return,
+    }
+    flags.align_content = box_style.align_content;
+    flags.align_content_overflow = box_style.align_content_overflow;
+}
+
+fn isButton(computer: *const StyleComputer) bool {
+    const node = computer.current.node;
+    return computer.env.getNodeProperty(.category, node) == .element and computer.env.nodeTagEql(node, "button");
+}
+
+/// Where `align-content` puts content that leaves `free` of its alignment
+/// container (CSS Box Alignment 3 §5.1.1, §4.4): a `<content-distribution>` takes
+/// its fallback (`space-between` and `stretch` start, `space-around` and
+/// `space-evenly` center, §5.3), `baseline` its fallback `start`; overflowing
+/// content is aligned at the start (safe) unless `unsafe` is given — for a block
+/// container also when it scrolls in the block axis (Chromium measured: the
+/// "smart" default of §4.4 keeps the content reachable). Blink's rounding
+/// (measured): the half of the free space truncated.
+pub fn contentAlignmentOffset(value: zss.values.types.JustifyContent, overflow: zss.values.types.OverflowPosition, free: Unit) Unit {
+    if (free < 0 and overflow != .unsafe) return 0;
+    return switch (value) {
+        .normal, .start, .flex_start, .baseline, .space_between, .stretch, .left, .right => 0,
+        .end, .flex_end => free,
+        .center, .space_around, .space_evenly => @divTrunc(free, 2),
+    };
+}
+
+/// Align the contents of block container `index` in its content box as its
+/// `align-content` says (CSS Box Alignment 3 §5.1.1): the alignment subject is its
+/// contents as a unit (`content_extent` high), so every child moves by one offset.
+/// Called wherever the box's content height or its children's offsets were set.
+pub fn alignBlockContent(subtree: Subtree.View, index: Subtree.Size) void {
+    const flags = &subtree.items(.intrinsic)[index];
+    if (flags.align_content == .normal and flags.content_shift == 0) return;
+    const free = subtree.items(.box_offsets)[index].content_size.h -| flags.content_extent;
+    const target = contentAlignmentOffset(flags.align_content, flags.align_content_overflow, free);
+    const delta = target -| flags.content_shift;
+    if (delta == 0) return;
+    const skips = subtree.items(.skip);
+    const offsets = subtree.items(.offset);
+    var child = index + 1;
+    while (child < index + skips[index]) : (child += skips[child]) offsets[child].y +|= delta;
+    flags.content_shift = target;
+}
+
+/// The children of block `index` were given new offsets for contents `extent`
+/// high (nothing aligned yet).
+pub fn contentOffsetsSet(subtree: Subtree.View, index: Subtree.Size, extent: Unit) void {
+    const flags = &subtree.items(.intrinsic)[index];
+    flags.content_extent = extent;
+    flags.content_shift = 0;
+}
+
+/// Block `index`'s contents are `extent` high (its children keep their offsets).
+pub fn setContentExtent(subtree: Subtree.View, index: Subtree.Size, extent: Unit) void {
+    subtree.items(.intrinsic)[index].content_extent = extent;
+    alignBlockContent(subtree, index);
+}
+
 pub fn setContainment(computer: *const StyleComputer, flags: *BoxTree.Subtree.IntrinsicFlags) void {
     const c = containmentOf(computer);
     flags.contain = c.size;
@@ -1616,6 +1706,7 @@ pub fn offsetChildBlocks(
     // children are self-collapsing (cursor == 0), their collapsed margins
     // do not contribute to the parent's content height (CSS 2.1 §10.6.3).
     const has_content = cursor > 0;
+    contentOffsetsSet(subtree, index, if (has_content) cursor +| strut.sum() else cursor);
     return .{
         .auto_height = if (has_content) cursor +| strut.sum() else cursor,
         .escaped_top = escaped_top,

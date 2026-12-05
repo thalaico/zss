@@ -177,6 +177,8 @@ pub fn dispatch(box_gen: *BoxGen, node: NodeId, box_style: BoxStyle) !bool {
     const layout = box_gen.getLayout();
     const box_style_values = layout.computer.getComputedValue(.box_gen, .box_style) orelse return false;
     const display = box_style_values.display;
+    // HTML §15.5.3: a button whose `display` is a table type behaves as `flow-root`.
+    if (layout.inputs.env.getNodeProperty(.category, node) == .element and layout.inputs.env.nodeTagEql(node, "button")) return false;
     const parent_role: Role = if (box_gen.stacks.block_info.top) |info| info.table_role else .none;
     const open_table: ?*Table = if (box_gen.table_context.open.items.len > 0) box_gen.table_context.open.items[box_gen.table_context.open.items.len - 1] else null;
 
@@ -609,19 +611,14 @@ fn layoutGrid(layout: *Layout, subtree: Subtree.View, t: *Table, available: Unit
         const bo = &box_offsets[cell.block];
         var h = t.spacing_v * @as(Unit, @intCast(cell.span_rows - 1));
         for (row_h[cell.row .. cell.row + cell.span_rows]) |rh| h += rh;
-        const content_h = bo.content_size.h;
+        // The cell's content box fills the row(s); its content is aligned in it
+        // (CSS 2.1 §17.5.4 `vertical-align`, or `align-content`, CSS Box Alignment 3
+        // §5.1.1: `flow.setContentAlignment`) by moving the children.
         const top_edge = bo.content_pos.y;
         const bottom_edge = bo.border_size.h -| bo.content_pos.y -| bo.content_size.h;
         bo.border_size.h = h;
-        const free = h -| top_edge -| bottom_edge -| content_h;
-        // CSS 2.1 §17.5.4: other values align the cell like baseline.
-        const shift: Unit = switch (cell.vertical_align) {
-            .middle => @divFloor(free, 2),
-            .bottom => free,
-            else => 0,
-        };
-        bo.content_pos.y = top_edge +| @max(0, shift);
-        bo.content_size.h = h -| bo.content_pos.y -| bottom_edge;
+        bo.content_size.h = @max(0, h -| top_edge -| bottom_edge);
+        flow.alignBlockContent(subtree, cell.block);
         subtree.items(.offset)[cell.block] = .{ .x = col_x[cell.col] - t.spacing_h, .y = 0 };
     }
 

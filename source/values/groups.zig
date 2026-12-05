@@ -360,6 +360,8 @@ pub const BoxStyle = struct {
     justify_self: types.AlignSelf,
     /// `align-content` (the values of `justify-content` without `left` / `right`).
     align_content: types.JustifyContent,
+    /// The `<overflow-position>` of `align-content` (CSS-ALIGN-3 §4.4).
+    align_content_overflow: types.OverflowPosition,
     /// `order` (CSS Display 3 §3): flex and grid items are laid out by it.
     order: i32,
     column_gap: types.Gap,
@@ -396,6 +398,7 @@ pub const BoxStyle = struct {
         .justify_items = .normal,
         .justify_self = .auto,
         .align_content = .normal,
+        .align_content_overflow = .none,
         .order = 0,
         .column_gap = .normal,
         .row_gap = .normal,

@@ -192,17 +192,22 @@ pub fn @"align-content"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType
     ctx.initDecl(declaration_index);
     const value = values.parse.alignContent(ctx) orelse return null;
     if (!ctx.empty()) return null;
-    return .{ .box_style = .{ .align_content = .{ .declared = value } } };
+    return .{ .box_style = .{ .align_content = .{ .declared = value.value }, .align_content_overflow = .{ .declared = value.overflow } } };
 }
 
 // CSS Box Alignment 3 §5.4: place-content: <'align-content'> <'justify-content'>?
 // (a single value is both; one that `justify-content` does not take is `start`).
+// An overflow position is not built for `justify-content`: a single value with
+// one is rejected (not done).
 pub fn @"place-content"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"place-content") {
     ctx.initDecl(declaration_index);
     const a = values.parse.alignContent(ctx) orelse return null;
-    const j = if (ctx.empty()) a else values.parse.justifyContent(ctx) orelse return null;
+    const j: types.JustifyContent = if (ctx.empty()) blk: {
+        if (a.overflow != .none) return null;
+        break :blk if (a.value == .baseline) .start else a.value;
+    } else values.parse.justifyContent(ctx) orelse return null;
     if (!ctx.empty()) return null;
-    return .{ .box_style = .{ .align_content = .{ .declared = a }, .justify_content = .{ .declared = j } } };
+    return .{ .box_style = .{ .align_content = .{ .declared = a.value }, .align_content_overflow = .{ .declared = a.overflow }, .justify_content = .{ .declared = j } } };
 }
 
 // CSS Display 3 §3: order: <integer>

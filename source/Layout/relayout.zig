@@ -267,6 +267,7 @@ fn relayoutContentAuto(layout: *Layout, subtree: Subtree.View, subtree_id: Subtr
     if (subtree.items(.bfc_floats)[index]) {
         const height = @max(bfc.layoutBfc(layout, subtree, subtree_id, index, skip, content_w), markers.place(layout, subtree, index, skip, subtree.items(.box_offsets)[index].content_pos.x));
         contentLaidOut(subtree, index, height);
+        flow.setContentExtent(subtree, index, height);
         if (subtree.items(.intrinsic)[index].height_auto) setContentHeight(subtree, index, height);
         return;
     }
@@ -287,6 +288,7 @@ fn relayoutContentAuto(layout: *Layout, subtree: Subtree.View, subtree_id: Subtr
     const marker_floor = markers.place(layout, subtree, index, skip, subtree.items(.box_offsets)[index].content_pos.x);
     const auto_height = @max(result.auto_height, marker_floor);
     contentLaidOut(subtree, index, auto_height);
+    flow.setContentExtent(subtree, index, auto_height);
     if (!subtree.items(.intrinsic)[index].height_auto) return;
     // The last child's bottom margin collapses with this block's (§8.3.1).
     const end_edges = bo.border_size.h -| bo.content_pos.y -| bo.content_size.h;
@@ -343,7 +345,10 @@ pub fn resolvePercentHeights(layout: *Layout, subtree: Subtree.View, subtree_id:
             relayoutContentAuto(layout, subtree, subtree_id, child, cbo.content_size.w);
         } else resolvePercentHeights(layout, subtree, subtree_id, child);
     }
-    if (any) _ = flow.offsetChildBlocks(subtree, index, skip, bo.content_size.w, positioningEdge(subtree, index), layout.box_tree.ptr);
+    if (any) {
+        _ = flow.offsetChildBlocks(subtree, index, skip, bo.content_size.w, positioningEdge(subtree, index), layout.box_tree.ptr);
+        flow.alignBlockContent(subtree, index);
+    }
 }
 
 /// Block `index` got a definite content height from the grid it is an item of (a
@@ -366,6 +371,7 @@ pub fn contentHeightBecameDefinite(layout: *Layout, subtree: Subtree.View, subtr
         return;
     }
     resolvePercentHeights(layout, subtree, subtree_id, index);
+    flow.alignBlockContent(subtree, index);
 }
 
 /// Block `index` has a height that depends on a base not known (again): a grid item
@@ -431,4 +437,5 @@ pub fn setContentHeight(subtree: Subtree.View, index: Subtree.Size, height: Unit
     const bottom = bo.border_size.h -| bo.content_pos.y -| bo.content_size.h;
     bo.content_size.h = height;
     bo.border_size.h = top +| height +| bottom;
+    flow.alignBlockContent(subtree, index);
 }
