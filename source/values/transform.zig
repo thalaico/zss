@@ -185,6 +185,8 @@ pub const Context = struct {
     table: *const calc.Table,
     font_size: f32,
     root_font_size: f32,
+    /// For a math function of a shared list, whose own record is still pending.
+    metrics: calc.MetricsRef = .none,
 };
 
 /// A <length-percentage> in px against `base` (the reference box's width or height).
@@ -194,7 +196,7 @@ pub fn lengthPercentage(ctx: Context, v: types.LengthPercentage, base: f64) f64 
         .em => |em| clampLength(@as(f64, em) * ctx.font_size),
         .rem => |rem| clampLength(@as(f64, rem) * ctx.root_font_size),
         .percentage => |p| @as(f64, p.number) / 100.0 * base,
-        .calc => |c| ctx.table.eval(c.id, if (c.font_size != 0) c.font_size else ctx.font_size, if (c.root_font_size != 0) c.root_font_size else ctx.root_font_size, @floatCast(base)) orelse 0,
+        .calc => |c| ctx.table.eval(c.id, .{ .font_size = if (c.font_size != 0) c.font_size else ctx.font_size, .root_font_size = if (c.root_font_size != 0) c.root_font_size else ctx.root_font_size, .metrics = ctx.table.metricsOf(if (c.metrics == .pending) ctx.metrics else c.metrics) }, @floatCast(base)) orelse 0,
     };
 }
 
@@ -262,7 +264,7 @@ pub fn elementMatrix(table: *const calc.Table, t: anytype, ref: [4]f64, font_siz
     switch (t.transform) {
         .none => {},
         .list => |l| {
-            const list_ctx: Context = .{ .table = table, .font_size = if (l.font_size != 0) l.font_size else font_size, .root_font_size = if (l.root_font_size != 0) l.root_font_size else root_font_size };
+            const list_ctx: Context = .{ .table = table, .font_size = if (l.font_size != 0) l.font_size else font_size, .root_font_size = if (l.root_font_size != 0) l.root_font_size else root_font_size, .metrics = l.metrics };
             m = multiply(m, listMatrix(list_ctx, l.list, ref[2], ref[3]));
         },
     }

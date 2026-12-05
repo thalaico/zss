@@ -188,13 +188,17 @@ const Grid = struct {
     /// box in its axis, zero while that is indefinite.
     fn resolveGaps(g: *Grid, width: ?Unit, height: ?Unit) void {
         g.gaps = .{
-            solve.gap(g.env(), g.info.column_gap, g.info.font_size_px, g.info.root_font_size_px, width),
-            solve.gap(g.env(), g.info.row_gap, g.info.font_size_px, g.info.root_font_size_px, height),
+            solve.gap(g.env(), g.info.column_gap, g.fontBasis(), width),
+            solve.gap(g.env(), g.info.row_gap, g.fontBasis(), height),
         };
     }
 
     fn env(g: *const Grid) *const zss.Environment {
         return g.layout.inputs.env;
+    }
+
+    fn fontBasis(g: *const Grid) types.FontBasis {
+        return .{ .font_size = g.info.font_size_px, .root_font_size = g.info.root_font_size_px, .metrics = g.info.metrics };
     }
 };
 
@@ -571,7 +575,7 @@ fn breadthHasPercentage(breadth: types.GridBreadth) bool {
 /// A <length-percentage> of a track in layout units; null when it is a percentage
 /// of an indefinite size.
 fn resolveSize(g: *const Grid, size: types.LengthPercentage, base: ?Unit) ?Unit {
-    return switch (size.resolveEm(g.info.font_size_px, g.info.root_font_size_px)) {
+    return switch (size.resolveEm(g.fontBasis())) {
         .px => |px| solve.positiveLength(.px, px),
         .em, .rem => unreachable,
         .percentage => |percentage| if (base) |b| solve.positivePercentage(percentage, b) else null,
@@ -1646,11 +1650,7 @@ fn areaDependentSize(g: *const Grid, node: zss.Environment.NodeId, value: anytyp
         .calc => |c| blk: {
             const env = g.layout.inputs.env;
             if (!solve.calcHasPercentage(env, c)) break :blk null;
-            break :blk solve.positiveCalc(env, .{
-                .id = c.id,
-                .font_size = g.layout.computer.resolvedFontSizePxForNode(.box_gen, node),
-                .root_font_size = g.info.root_font_size_px,
-            }, base);
+            break :blk solve.positiveCalc(env, g.layout.computer.fontBasisForNode(.box_gen, node).calc(c), base);
         },
         else => null,
     };

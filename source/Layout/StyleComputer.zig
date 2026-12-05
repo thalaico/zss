@@ -9,6 +9,8 @@ const Environment = zss.Environment;
 const NodeId = Environment.NodeId;
 const Stack = zss.Stack;
 const selectors = zss.selectors;
+const Fonts = zss.Fonts;
+const types = zss.values.types;
 
 const groups = zss.values.groups;
 const SpecifiedValues = groups.Tag.SpecifiedValues;
@@ -97,6 +99,8 @@ const Current = struct {
 };
 
 env: *const Environment,
+/// For the font metrics of `ex`, `ch`, `cap`, `ic`, `lh` (`fontBasis`); none: they are 0.
+fonts: ?*const Fonts = null,
 current: Current,
 allocator: Allocator,
 active_stage: Stage = undefined,
@@ -139,6 +143,8 @@ fn StageData(comptime stage: Stage) type {
 }
 
 pub fn init(env: *const Environment, allocator: Allocator) StyleComputer {
+    // The fonts of this layout may not be those of the last (a web font arrived).
+    if (env.calc.metrics_store) |store| store.startLayout();
     return .{
         .env = env,
         .allocator = allocator,
@@ -238,7 +244,7 @@ pub fn refreshPaintValues(sc: *StyleComputer, comptime stage: Stage, node: NodeI
     entry.opacity = sc.getSpecifiedValueForElement(stage, .opacity, node, cascaded);
     const font_px: f32 = if (entry.font) |f| f.font_size.px_val() else 16;
     entry.box_shadow = computeBoxShadow(sc.getSpecifiedValueForElement(stage, .box_shadow, node, cascaded), font_px, rootFontSizePx(stage, sc, node));
-    entry.transform = computeTransform(sc.getSpecifiedValueForElement(stage, .transform, node, cascaded), font_px, rootFontSizePx(stage, sc, node));
+    entry.transform = computeTransform(sc.getSpecifiedValueForElement(stage, .transform, node, cascaded), if (entry.font) |f| sc.fontBasisOf(stage, node, f) else .of(16, rootFontSizePx(stage, sc, node)));
     entry.svg_paint = computeSvgPaint(sc.getSpecifiedValueForElement(stage, .svg_paint, node, cascaded), font_px, rootFontSizePx(stage, sc, node));
 }
 
@@ -309,7 +315,7 @@ pub fn stageCosmeticValues(sc: *StyleComputer, comptime stage: Stage) void {
         cur.transform = if (zss.values.transform.isInitial(specified))
             specified
         else
-            computeTransform(specified, cur.font.?.font_size.px_val(), rootFontSizePx(stage, sc, sc.current.node));
+            computeTransform(specified, sc.fontBasisOf(stage, sc.current.node, cur.font.?));
     }
 }
 
@@ -355,12 +361,13 @@ pub fn commitNode(sc: *StyleComputer, comptime stage: Stage) void {
 /// requires each group to be set once.
 fn completeComputedValues(sc: *StyleComputer, comptime stage: Stage) void {
     const cur = &sc.stagePtr(stage).current_computed;
-    const font_px = sc.resolvedFontSizePx(stage);
-    const root_px = rootFontSizePx(stage, sc, sc.current.node);
+    const basis = sc.fontBasis(stage);
+    const font_px = basis.font_size;
+    const root_px = basis.root_font_size;
 
     inline for (.{ .content_width, .content_height, .horizontal_edges, .vertical_edges, .insets }) |group| {
         if (@field(cur, @tagName(group)) == null) {
-            @field(cur, @tagName(group)) = resolveEmLengths(group, sc.getSpecifiedValue(stage, group), font_px, root_px);
+            @field(cur, @tagName(group)) = resolveEmLengths(group, sc.getSpecifiedValue(stage, group), basis);
         }
     }
     if (cur.z_index == null) cur.z_index = sc.getSpecifiedValue(stage, .z_index);
@@ -368,7 +375,7 @@ fn completeComputedValues(sc: *StyleComputer, comptime stage: Stage) void {
     // The grid properties keep their font-relative lengths (a track list is shared
     // by the elements that declare it): who reads them resolves `em` / `rem`.
     if (cur.grid_template == null) cur.grid_template = sc.getSpecifiedValue(stage, .grid_template);
-    if (cur.transform == null) cur.transform = computeTransform(sc.getSpecifiedValue(stage, .transform), font_px, root_px);
+    if (cur.transform == null) cur.transform = computeTransform(sc.getSpecifiedValue(stage, .transform), basis);
     if (cur.counters == null) cur.counters = sc.getSpecifiedValue(stage, .counters);
     if (cur.box_shadow == null) cur.box_shadow = computeBoxShadow(sc.getSpecifiedValue(stage, .box_shadow), font_px, root_px);
     if (cur.svg_paint == null) cur.svg_paint = computeSvgPaint(sc.getSpecifiedValue(stage, .svg_paint), font_px, root_px);
@@ -378,8 +385,8 @@ fn completeComputedValues(sc: *StyleComputer, comptime stage: Stage) void {
 /// sizes, as `computeBoxShadow`); percentages stay; paints are as specified.
 pub fn computeSvgPaint(specified: SpecifiedValues(.svg_paint), font_px: f32, root_px: f32) ComputedValues(.svg_paint) {
     var v = specified;
-    v.stroke_width = v.stroke_width.resolveEm(font_px, root_px);
-    v.stroke_dashoffset = v.stroke_dashoffset.resolveEm(font_px, root_px);
+    v.stroke_width = v.stroke_width.resolveEm(.of(font_px, root_px));
+    v.stroke_dashoffset = v.stroke_dashoffset.resolveEm(.of(font_px, root_px));
     switch (v.stroke_dasharray) {
         .none => {},
         // An inherited list keeps the font sizes of the element that declared it
@@ -409,26 +416,27 @@ pub fn computeBoxShadow(specified: SpecifiedValues(.box_shadow), font_px: f32, r
 /// CSS Transforms 1 §3-§4, 2 §5: lengths made absolute. A transform list is shared by
 /// the elements that declare it: its value records the font sizes its `em` / `rem`
 /// lengths resolve against.
-pub fn computeTransform(specified: SpecifiedValues(.transform), font_px: f32, root_px: f32) ComputedValues(.transform) {
+pub fn computeTransform(specified: SpecifiedValues(.transform), basis: types.FontBasis) ComputedValues(.transform) {
     var v = specified;
     switch (v.transform) {
         .none => {},
         .list => |*l| {
-            l.font_size = font_px;
-            l.root_font_size = root_px;
+            l.font_size = basis.font_size;
+            l.root_font_size = basis.root_font_size;
+            l.metrics = basis.metrics;
         },
     }
     switch (v.translate) {
         .none => {},
         .xyz => |*t| {
-            t.x = t.x.resolveEm(font_px, root_px);
-            t.y = t.y.resolveEm(font_px, root_px);
-            t.z = t.z.resolveEm(font_px, root_px);
+            t.x = t.x.resolveEm(basis);
+            t.y = t.y.resolveEm(basis);
+            t.z = t.z.resolveEm(basis);
         },
     }
-    v.origin.x = v.origin.x.resolveEm(font_px, root_px);
-    v.origin.y = v.origin.y.resolveEm(font_px, root_px);
-    v.origin.z = v.origin.z.resolveEm(font_px, root_px);
+    v.origin.x = v.origin.x.resolveEm(basis);
+    v.origin.y = v.origin.y.resolveEm(basis);
+    v.origin.z = v.origin.z.resolveEm(basis);
     return v;
 }
 
@@ -455,7 +463,7 @@ pub fn completeTable(sc: *StyleComputer, comptime stage: Stage, group: Environme
         if (s.current_computed.box_style == null) {
             const specified = sc.getSpecifiedValue(stage, .box_style);
             const computed, _ = solve.boxStyle(specified, .not_root, false);
-            sc.setComputedValue(stage, .box_style, computed);
+            sc.setComputedValue(stage, .box_style, sc.withBoxStyleMetrics(stage, node, computed));
             sc.stageCosmeticValues(stage);
         }
         sc.completeComputedValues(stage);
@@ -481,6 +489,87 @@ pub fn getTextFont(sc: *const StyleComputer, comptime stage: Stage) ComputedValu
 /// Resolves em values against the parent's computed font-size.
 /// The current element's computed font size in px.
 /// The root element's computed font size, for `rem` (CSS Values 4 §6.1.1).
+/// What the current element's font-relative lengths resolve against (CSS Values 4 §6.1).
+pub fn fontBasis(sc: *const StyleComputer, comptime stage: Stage) types.FontBasis {
+    return sc.fontBasisOf(stage, sc.current.node, sc.computedFont(stage));
+}
+
+pub fn fontBasisForNode(sc: *const StyleComputer, comptime stage: Stage, node: NodeId) types.FontBasis {
+    return sc.fontBasisOf(stage, node, sc.computedFontForNode(stage, node));
+}
+
+/// The basis of `node` whose computed `font` is `font`. Its metrics record is made
+/// only when a value of the document has a `Metric` unit (the parser made the store).
+pub fn fontBasisOf(sc: *const StyleComputer, comptime stage: Stage, node: NodeId, font: ComputedValues(.font)) types.FontBasis {
+    return .{
+        .font_size = font.font_size.px_val(),
+        .root_font_size = rootFontSizePx(stage, sc, node),
+        .metrics = sc.metricsRecord(stage, node, font),
+    };
+}
+
+/// CSS Values 4 §6.1.1: `ex`, `cap` of the first available font, `ch`, `ic` of the
+/// font that renders "0" / "水", `lh` the computed `line-height`; the `r` units the
+/// root element's (on the root too: these units are not taken in the font properties).
+fn metricsRecord(sc: *const StyleComputer, comptime stage: Stage, node: NodeId, font: ComputedValues(.font)) zss.values.calc.MetricsRef {
+    const store = sc.env.calc.metrics_store orelse return .none;
+    const fonts = sc.fonts orelse return .none;
+    const own = fontUnits(sc, store, fonts, font);
+    const root_units = store.root_units orelse blk: {
+        var root = node;
+        while (root.parent(sc.env)) |p| root = p;
+        const units = if (root.value == node.value) own else fontUnits(sc, store, fonts, sc.computedFontForNode(stage, root));
+        store.root_units = units;
+        break :blk units;
+    };
+    return store.record(own, root_units);
+}
+
+fn fontUnits(sc: *const StyleComputer, store: *zss.values.calc.MetricsStore, fonts: *const Fonts, font: ComputedValues(.font)) zss.values.calc.MetricsStore.FontUnits {
+    const handle: Fonts.Handle = switch (font.font) {
+        .default => fonts.queryFamily(font.font_family),
+        .none => .invalid,
+    };
+    const size = font.font_size.px_val();
+    const lh_tag: u32, const lh_value: f32 = switch (font.line_height) {
+        .normal => .{ 0, 0 },
+        .number => |n| .{ 1, n },
+        .length => |l| .{ 2, l },
+        // Specified only (computed to a length by `computeFont`).
+        .em => |e| .{ 2, e * size },
+        .rem, .mixed => .{ 0, 0 },
+    };
+    const key: zss.values.calc.MetricsStore.FontKey = .{ @intFromEnum(handle), @bitCast(size), @intFromEnum(font.font_chain), @intFromEnum(font.font_weight), @as(u32, @intFromEnum(font.font_style)) | lh_tag << 8, @bitCast(lh_value) };
+    if (store.cachedUnits(key)) |units| return units;
+    const m = fonts.unitMetrics(handle, size, sc.env.fontChain(font.font_chain), font.font_weight, font.font_style);
+    const lh: f32 = switch (lh_tag) {
+        0 => m.normal_line_height,
+        1 => lh_value * size,
+        else => lh_value,
+    };
+    const units: zss.values.calc.MetricsStore.FontUnits = .{ m.ex, m.cap, m.ch, m.ic, lh };
+    store.cacheUnits(key, units);
+    return units;
+}
+
+/// The box style group keeps font-relative lengths for its readers to resolve (gaps,
+/// `flex-basis`, `contain-intrinsic-*`); a math function of it with `ex`, `ch`, … takes
+/// the element's metrics record here, its font sizes from the reader.
+pub fn withBoxStyleMetrics(sc: *const StyleComputer, comptime stage: Stage, node: NodeId, box_style: ComputedValues(.box_style)) ComputedValues(.box_style) {
+    if (sc.env.calc.metrics_store == null) return box_style;
+    var v = box_style;
+    var basis: ?types.FontBasis = null;
+    const ptrs = .{ &v.row_gap, &v.column_gap, &v.flex_basis, &v.contain_intrinsic_width.length, &v.contain_intrinsic_height.length };
+    inline for (ptrs) |ptr| switch (ptr.*) {
+        .calc => |*c| if (c.metrics == .pending) {
+            if (basis == null) basis = sc.fontBasisForNode(stage, node);
+            c.metrics = basis.?.metrics;
+        },
+        else => {},
+    };
+    return v;
+}
+
 pub fn resolvedRootFontSizePx(sc: *const StyleComputer, comptime stage: Stage) f32 {
     return rootFontSizePx(stage, sc, sc.current.node);
 }
@@ -494,9 +583,8 @@ pub fn resolvedFontSizePx(sc: *const StyleComputer, comptime stage: Stage) f32 {
 /// The current element's border radii with `em` / `rem` resolved (CSS Values 4 §6.1).
 pub fn computedBorderRadii(sc: *const StyleComputer, comptime stage: Stage) ComputedValues(.border_radii) {
     var v = sc.getSpecifiedValue(stage, .border_radii);
-    const font_px = sc.resolvedFontSizePx(stage);
-    const root_px = sc.resolvedRootFontSizePx(stage);
-    inline for (.{ "top_left", "top_right", "bottom_right", "bottom_left" }) |name| @field(v, name) = @field(v, name).resolveEm(font_px, root_px);
+    const basis = sc.fontBasis(stage);
+    inline for (.{ "top_left", "top_right", "bottom_right", "bottom_left" }) |name| @field(v, name) = @field(v, name).resolveEm(basis);
     return v;
 }
 
@@ -687,7 +775,7 @@ fn computeFont(comptime stage: Stage, specified: SpecifiedValues(.font), sc: *co
         break :blk inherited.get(sc, stage);
     } else root_parent_font;
     const size_root_px: f32 = switch (specified.font_size) {
-        .rem => rootFontSizePx(stage, sc, node),
+        .rem => fontRootFontSizePx(stage, sc, node),
         else => 16,
     };
     const facts = computedFontSize(specified.font_size, specified.font_size_info, specified.generic_monospace, .{
@@ -722,7 +810,7 @@ fn computeFont(comptime stage: Stage, specified: SpecifiedValues(.font), sc: *co
     // element's own font size; the computed value is the length.
     // CSS 2.1 §17.6.1: border-spacing computes to two absolute lengths.
     {
-        const root_px = rootFontSizePx(stage, sc, node);
+        const root_px = fontRootFontSizePx(stage, sc, node);
         result.border_spacing = .{
             .h = .{ .px = specified.border_spacing.h.resolvePx(size, root_px) },
             .v = .{ .px = specified.border_spacing.v.resolvePx(size, root_px) },
@@ -730,8 +818,8 @@ fn computeFont(comptime stage: Stage, specified: SpecifiedValues(.font), sc: *co
     }
     switch (specified.line_height) {
         .em => |m| result.line_height = .{ .length = m * size },
-        .rem => |m| result.line_height = .{ .length = m * rootFontSizePx(stage, sc, node) },
-        .mixed => |m| result.line_height = .{ .length = @max(m.px + m.em * size + m.rem * rootFontSizePx(stage, sc, node), 0) },
+        .rem => |m| result.line_height = .{ .length = m * fontRootFontSizePx(stage, sc, node) },
+        .mixed => |m| result.line_height = .{ .length = @max(m.px + m.em * size + m.rem * fontRootFontSizePx(stage, sc, node), 0) },
         else => {},
     }
     // CSS Text 3 §7: `letter-spacing` and `word-spacing` compute to an absolute
@@ -742,7 +830,7 @@ fn computeFont(comptime stage: Stage, specified: SpecifiedValues(.font), sc: *co
             .normal => .{ .length = .{ .px = 0 } },
             .length => |l| .{ .length = l },
             .linear => |l| .{ .length = .{
-                .px = zss.values.calc.clampPx(l.px + l.em * size + (if (l.rem != 0) l.rem * rootFontSizePx(stage, sc, node) else 0)),
+                .px = zss.values.calc.clampPx(l.px + l.em * size + (if (l.rem != 0) l.rem * fontRootFontSizePx(stage, sc, node) else 0)),
                 .percentage = l.percentage,
             } },
         };
@@ -809,8 +897,17 @@ fn keywordFontSize(k: u3, monospace: bool) f32 {
     return if (monospace) fixed[k] else standard[k];
 }
 
-/// The root element's computed font size, for `rem`.
+/// The root element's computed font size, for `rem` (and the other root-relative units)
+/// outside the font properties: on the root itself its own font size (CSS Values 4
+/// §6.1.2; Chromium measured: `padding-left: 2rch` on a 30px root).
 fn rootFontSizePx(comptime stage: Stage, sc: *const StyleComputer, node: NodeId) f32 {
+    if (node.parent(sc.env) == null) return sc.resolvedFontSizePxForNode(stage, node);
+    return fontRootFontSizePx(stage, sc, node);
+}
+
+/// The root element's computed font size for `rem` in the font properties: on the root
+/// itself the initial font size (CSS Values 4 §6.1.2).
+fn fontRootFontSizePx(comptime stage: Stage, sc: *const StyleComputer, node: NodeId) f32 {
     var root = node;
     while (root.parent(sc.env)) |p| root = p;
     // The root's own `rem` refers to the initial font size.
@@ -826,7 +923,7 @@ fn rootFontSizePx(comptime stage: Stage, sc: *const StyleComputer, node: NodeId)
 /// The length fields of the groups whose computed values differ from their specified
 /// values only by `em` / `rem` (CSS-VALUES-4 §6.1.2: against the element's own font
 /// size; percentages and `auto` stay).
-fn resolveEmLengths(comptime group: groups.Tag, specified: SpecifiedValues(group), font_px: f32, root_px: f32) ComputedValues(group) {
+fn resolveEmLengths(comptime group: groups.Tag, specified: SpecifiedValues(group), basis: types.FontBasis) ComputedValues(group) {
     const fields = comptime switch (group) {
         .content_width => .{ "width", "min_width", "max_width" },
         .content_height => .{ "height", "min_height", "max_height" },
@@ -836,7 +933,7 @@ fn resolveEmLengths(comptime group: groups.Tag, specified: SpecifiedValues(group
         else => @compileError("no em lengths in " ++ @tagName(group)),
     };
     var v = specified;
-    inline for (fields) |name| @field(v, name) = @field(v, name).resolveEm(font_px, root_px);
+    inline for (fields) |name| @field(v, name) = @field(v, name).resolveEm(basis);
     return v;
 }
 
@@ -857,20 +954,19 @@ fn specifiedToComputed(comptime stage: Stage, comptime group: groups.Tag, specif
                 solve.boxStyle(specified, .root, false)
             else
                 solve.boxStyle(specified, .not_root, false);
-            return computed_value;
+            return sc.withBoxStyleMetrics(stage, node, computed_value);
         },
         .font => return computeFont(stage, specified, sc, node),
         .content_width, .content_height, .horizontal_edges, .vertical_edges, .insets => {
-            return resolveEmLengths(group, specified, sc.resolvedFontSizePxForNode(stage, node), rootFontSizePx(stage, sc, node));
+            return resolveEmLengths(group, specified, sc.fontBasisForNode(stage, node));
         },
-        .transform => return computeTransform(specified, sc.resolvedFontSizePxForNode(stage, node), rootFontSizePx(stage, sc, node)),
+        .transform => return computeTransform(specified, sc.fontBasisForNode(stage, node)),
         .box_shadow => return computeBoxShadow(specified, sc.resolvedFontSizePxForNode(stage, node), rootFontSizePx(stage, sc, node)),
         .svg_paint => return computeSvgPaint(specified, sc.resolvedFontSizePxForNode(stage, node), rootFontSizePx(stage, sc, node)),
         .border_radii => {
             var v = specified;
-            const font_px = sc.resolvedFontSizePxForNode(stage, node);
-            const root_px = rootFontSizePx(stage, sc, node);
-            inline for (.{ "top_left", "top_right", "bottom_right", "bottom_left" }) |name| @field(v, name) = @field(v, name).resolveEm(font_px, root_px);
+            const basis = sc.fontBasisForNode(stage, node);
+            inline for (.{ "top_left", "top_right", "bottom_right", "bottom_left" }) |name| @field(v, name) = @field(v, name).resolveEm(basis);
             return v;
         },
         else => return specified,

@@ -1494,11 +1494,11 @@ fn setDataRootInlineBox(ifc: *const Ifc, inline_box_index: Ifc.Size) void {
 fn setDataInlineBox(computer: *StyleComputer, ifc: Ifc.Slice, inline_box_index: Ifc.Size, node: NodeId, percentage_base_unit: Unit) void {
     // TODO: Also use the logical properties ('padding-inline-start', 'border-block-end', etc.).
     const env = computer.env;
-    // Resolve em values in edges using element's computed font-size.
-    const font_size_px = computer.resolvedFontSizePx(.box_gen);
+    // Font-relative lengths against the element's font (CSS Values 4 §6.1).
+    const basis = computer.fontBasis(.box_gen);
     const specified = .{
-        .horizontal_edges = resolveHorizontalEdgesEm(computer.getSpecifiedValue(.box_gen, .horizontal_edges), font_size_px, computer.resolvedRootFontSizePx(.box_gen)),
-        .vertical_edges = resolveVerticalEdgesEm(computer.getSpecifiedValue(.box_gen, .vertical_edges), font_size_px, computer.resolvedRootFontSizePx(.box_gen)),
+        .horizontal_edges = resolveHorizontalEdgesEm(computer.getSpecifiedValue(.box_gen, .horizontal_edges), basis),
+        .vertical_edges = resolveVerticalEdgesEm(computer.getSpecifiedValue(.box_gen, .vertical_edges), basis),
         .border_styles = computer.getSpecifiedValue(.box_gen, .border_styles),
     };
 
@@ -1544,7 +1544,7 @@ fn setDataInlineBox(computer: *StyleComputer, ifc: Ifc.Slice, inline_box_index: 
         const multiplier = solve.borderWidthMultiplier(specified.border_styles.left);
         switch (specified.horizontal_edges.border_left) {
             .px => |value| {
-                const width = value * multiplier;
+                const width = solve.snapBorderWidth(value) * multiplier;
                 computed.horizontal_edges.border_left = .{ .px = width };
                 used.border_inline_start = solve.positiveLength(.px, width);
             },
@@ -1597,7 +1597,7 @@ fn setDataInlineBox(computer: *StyleComputer, ifc: Ifc.Slice, inline_box_index: 
         const multiplier = solve.borderWidthMultiplier(specified.border_styles.right);
         switch (specified.horizontal_edges.border_right) {
             .px => |value| {
-                const width = value * multiplier;
+                const width = solve.snapBorderWidth(value) * multiplier;
                 computed.horizontal_edges.border_right = .{ .px = width };
                 used.border_inline_end = solve.positiveLength(.px, width);
             },
@@ -1631,7 +1631,7 @@ fn setDataInlineBox(computer: *StyleComputer, ifc: Ifc.Slice, inline_box_index: 
         const multiplier = solve.borderWidthMultiplier(specified.border_styles.top);
         switch (specified.vertical_edges.border_top) {
             .px => |value| {
-                const width = value * multiplier;
+                const width = solve.snapBorderWidth(value) * multiplier;
                 computed.vertical_edges.border_top = .{ .px = width };
                 used.border_block_start = solve.positiveLength(.px, width);
             },
@@ -1664,7 +1664,7 @@ fn setDataInlineBox(computer: *StyleComputer, ifc: Ifc.Slice, inline_box_index: 
         const multiplier = solve.borderWidthMultiplier(specified.border_styles.bottom);
         switch (specified.vertical_edges.border_bottom) {
             .px => |value| {
-                const width = value * multiplier;
+                const width = solve.snapBorderWidth(value) * multiplier;
                 computed.vertical_edges.border_bottom = .{ .px = width };
                 used.border_block_end = solve.positiveLength(.px, width);
             },
@@ -1746,15 +1746,14 @@ fn inlineBlockSolveSizes(
     position: BoxTree.BoxStyle.Position,
     containing_block_size: ContainingBlockSize,
 ) BlockUsedSizes {
-    // Resolve em values using element's computed font-size.
-    const font_size_px = computer.resolvedFontSizePx(.box_gen);
+    // Font-relative lengths against the element's font (CSS Values 4 §6.1).
     const specified = flow.resolveBlockEm(BlockComputedSizes{
         .content_width = computer.getSpecifiedValue(.box_gen, .content_width),
         .horizontal_edges = computer.getSpecifiedValue(.box_gen, .horizontal_edges),
         .content_height = computer.getSpecifiedValue(.box_gen, .content_height),
         .vertical_edges = computer.getSpecifiedValue(.box_gen, .vertical_edges),
         .insets = computer.getSpecifiedValue(.box_gen, .insets),
-    }, font_size_px, computer.resolvedRootFontSizePx(.box_gen));
+    }, computer.fontBasis(.box_gen));
     const border_styles = computer.getSpecifiedValue(.box_gen, .border_styles);
     const env = computer.env;
     var computed: BlockComputedSizes = undefined;
@@ -1771,7 +1770,7 @@ fn inlineBlockSolveSizes(
         const multiplier = solve.borderWidthMultiplier(border_styles.left);
         switch (specified.horizontal_edges.border_left) {
             .px => |value| {
-                const width = value * multiplier;
+                const width = solve.snapBorderWidth(value) * multiplier;
                 computed.horizontal_edges.border_left = .{ .px = width };
                 used.border_inline_start = solve.positiveLength(.px, width);
             },
@@ -1788,7 +1787,7 @@ fn inlineBlockSolveSizes(
         const multiplier = solve.borderWidthMultiplier(border_styles.right);
         switch (specified.horizontal_edges.border_right) {
             .px => |value| {
-                const width = value * multiplier;
+                const width = solve.snapBorderWidth(value) * multiplier;
                 computed.horizontal_edges.border_right = .{ .px = width };
                 used.border_inline_end = solve.positiveLength(.px, width);
             },
@@ -1954,7 +1953,7 @@ fn inlineBlockSolveSizes(
         const multiplier = solve.borderWidthMultiplier(border_styles.top);
         switch (specified.vertical_edges.border_top) {
             .px => |value| {
-                const width = value * multiplier;
+                const width = solve.snapBorderWidth(value) * multiplier;
                 computed.vertical_edges.border_top = .{ .px = width };
                 used.border_block_start = solve.positiveLength(.px, width);
             },
@@ -1971,7 +1970,7 @@ fn inlineBlockSolveSizes(
         const multiplier = solve.borderWidthMultiplier(border_styles.bottom);
         switch (specified.vertical_edges.border_bottom) {
             .px => |value| {
-                const width = value * multiplier;
+                const width = solve.snapBorderWidth(value) * multiplier;
                 computed.vertical_edges.border_bottom = .{ .px = width };
                 used.border_block_end = solve.positiveLength(.px, width);
             },
@@ -3587,9 +3586,13 @@ fn splitLines(
                 while (j < glyphs.len and spaceAt(ifc, j) != null) : (j += 1) last_space = j;
                 if (last_space) |l| if (isBreakAfter(ifc, l)) continue;
                 overflowing = false;
-                last_break_i = null;
-                if (try lines.next(&s, lc, 0)) |restart| i = restart -| 1;
-                continue;
+                if (!(by_width and nextItemFits(glyphs, i, s.cursor, fit_right))) {
+                    last_break_i = null;
+                    if (try lines.next(&s, lc, 0)) |restart| i = restart -| 1;
+                    continue;
+                }
+                // The next item brings the line back within its width: the line
+                // goes on, and may still end here.
             }
             last_break_i = i;
             last_break_cursor = s.cursor;
@@ -3638,6 +3641,22 @@ fn splitLines(
         else
             0, // TODO: This is never reached because the root inline box always creates at least 1 line box.
         .longest_line_box_length = s.longest_line_box_length,
+    };
+}
+
+/// On a line that overflows, does the item after the soft wrap opportunity at
+/// glyph `i` bring the line back within its width? An inline box start whose
+/// negative margin moves the cursor back to `fit_right` or before it, or an
+/// atomic inline whose whole margin box (with a negative margin) ends there:
+/// the opportunity then does not end the line (Blink `LineBreaker::
+/// HandleOpenTag`, measured: only the next item counts — an atomic inline that
+/// first adds width ends the line —, and an atomic inline must fit whole).
+fn nextItemFits(glyphs: anytype, i: usize, cursor: Unit, fit_right: Unit) bool {
+    if (i + 2 >= glyphs.len or glyphs.items(.index)[i + 1] != 0) return false;
+    const special = Ifc.Special.decode(glyphs.items(.index)[i + 2]);
+    return switch (@as(std.meta.Tag(BoxTreeManaged.SpecialGlyph), @enumFromInt(@intFromEnum(special.kind)))) {
+        .BoxStart, .InlineBlock => cursor +| glyphs.items(.metrics)[i + 1].advance <= fit_right,
+        else => false,
     };
 }
 
@@ -3720,25 +3739,25 @@ fn entryBaseline(layout: *Layout, subtree: Subtree.View, index: Subtree.Size, co
 }
 
 /// Resolve em values in horizontal edges to px.
-fn resolveHorizontalEdgesEm(edges: ComputedValues(.horizontal_edges), fs: f32, rfs: f32) ComputedValues(.horizontal_edges) {
+fn resolveHorizontalEdgesEm(edges: ComputedValues(.horizontal_edges), basis: zss.values.types.FontBasis) ComputedValues(.horizontal_edges) {
     return .{
-        .margin_left = edges.margin_left.resolveEm(fs, rfs),
-        .margin_right = edges.margin_right.resolveEm(fs, rfs),
-        .padding_left = edges.padding_left.resolveEm(fs, rfs),
-        .padding_right = edges.padding_right.resolveEm(fs, rfs),
-        .border_left = edges.border_left.resolveEm(fs, rfs),
-        .border_right = edges.border_right.resolveEm(fs, rfs),
+        .margin_left = edges.margin_left.resolveEm(basis),
+        .margin_right = edges.margin_right.resolveEm(basis),
+        .padding_left = edges.padding_left.resolveEm(basis),
+        .padding_right = edges.padding_right.resolveEm(basis),
+        .border_left = edges.border_left.resolveEm(basis),
+        .border_right = edges.border_right.resolveEm(basis),
     };
 }
 
 /// Resolve em values in vertical edges to px.
-fn resolveVerticalEdgesEm(edges: ComputedValues(.vertical_edges), fs: f32, rfs: f32) ComputedValues(.vertical_edges) {
+fn resolveVerticalEdgesEm(edges: ComputedValues(.vertical_edges), basis: zss.values.types.FontBasis) ComputedValues(.vertical_edges) {
     return .{
-        .margin_top = edges.margin_top.resolveEm(fs, rfs),
-        .margin_bottom = edges.margin_bottom.resolveEm(fs, rfs),
-        .padding_top = edges.padding_top.resolveEm(fs, rfs),
-        .padding_bottom = edges.padding_bottom.resolveEm(fs, rfs),
-        .border_top = edges.border_top.resolveEm(fs, rfs),
-        .border_bottom = edges.border_bottom.resolveEm(fs, rfs),
+        .margin_top = edges.margin_top.resolveEm(basis),
+        .margin_bottom = edges.margin_bottom.resolveEm(basis),
+        .padding_top = edges.padding_top.resolveEm(basis),
+        .padding_bottom = edges.padding_bottom.resolveEm(basis),
+        .border_top = edges.border_top.resolveEm(basis),
+        .border_bottom = edges.border_bottom.resolveEm(basis),
     };
 }

@@ -546,7 +546,7 @@ fn flexBaseSize(f: *Flex, item: *Item) Unit {
         .percentage => |p| if (main) |m| solve.percentage(p, m) else null,
         .calc => |c| blk: {
             if (main == null and solve.calcHasPercentage(env, c)) break :blk null;
-            break :blk solve.positiveCalc(env, .{ .id = c.id, .font_size = layout.computer.resolvedFontSizePxForNode(.box_gen, node.?), .root_font_size = f.info.root_font_size_px }, main);
+            break :blk solve.positiveCalc(env, layout.computer.fontBasisForNode(.box_gen, node.?).calc(c), main);
         },
     };
     // A: a definite used flex basis. The floor of the content box at zero that

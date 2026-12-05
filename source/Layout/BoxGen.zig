@@ -97,6 +97,8 @@ pub const GridContainerInfo = struct {
     /// The container's and the root's font sizes, for `em` / `rem` track sizes.
     font_size_px: f32 = 16,
     root_font_size_px: f32 = 16,
+    /// The container's font metrics record (`ex`, `ch`, …; `types.FontBasis`).
+    metrics: zss.values.calc.MetricsRef = .none,
     /// `align-items` / `justify-items` (CSS Box Alignment 3 §6.1, §6.2).
     align_items: zss.values.types.AlignItems = .normal,
     justify_items: zss.values.types.AlignItems = .normal,
@@ -125,7 +127,13 @@ pub const FlexContainerInfo = struct {
     /// The container's and the root's font sizes, for `em` / `rem` gaps.
     font_size_px: f32 = 16,
     root_font_size_px: f32 = 16,
+    /// The container's font metrics record (`ex`, `ch`, …; `types.FontBasis`).
+    metrics: zss.values.calc.MetricsRef = .none,
     env: ?*const zss.Environment = null,
+
+    pub fn fontBasis(info: *const FlexContainerInfo) zss.values.types.FontBasis {
+        return .{ .font_size = info.font_size_px, .root_font_size = info.root_font_size_px, .metrics = info.metrics };
+    }
 
     pub fn isColumn(info: *const FlexContainerInfo) bool {
         return info.direction == .column or info.direction == .column_reverse;
@@ -139,12 +147,12 @@ pub const FlexContainerInfo = struct {
     /// column (CSS Box Alignment 3 §8); `main_size`: the container's inner main
     /// size when definite.
     pub fn mainGap(info: *const FlexContainerInfo, main_size: ?zss.math.Unit) zss.math.Unit {
-        return solve.gap(info.env.?, if (info.isColumn()) info.row_gap else info.column_gap, info.font_size_px, info.root_font_size_px, main_size);
+        return solve.gap(info.env.?, if (info.isColumn()) info.row_gap else info.column_gap, info.fontBasis(), main_size);
     }
 
     /// The gap between lines.
     pub fn crossGap(info: *const FlexContainerInfo, cross_size: ?zss.math.Unit) zss.math.Unit {
-        return solve.gap(info.env.?, if (info.isColumn()) info.column_gap else info.row_gap, info.font_size_px, info.root_font_size_px, cross_size);
+        return solve.gap(info.env.?, if (info.isColumn()) info.column_gap else info.row_gap, info.fontBasis(), cross_size);
     }
 };
 
@@ -251,7 +259,7 @@ fn analyzeNode(layout: *Layout, comptime is_root: IsRoot, parent_blockifies: boo
                 else => {},
             };
             const computed_box_style, var used_box_style = solve.boxStyle(specified_box_style, is_root, parent_blockifies);
-            layout.computer.setComputedValue(.box_gen, .box_style, computed_box_style);
+            layout.computer.setComputedValue(.box_gen, .box_style, layout.computer.withBoxStyleMetrics(.box_gen, node, computed_box_style));
             // CSS 2.1 §9.2.2: an inline-level replaced element is an atomic
             // inline-level box, laid out as an inline-block with no content.
             if (used_box_style.outer == .@"inline" and used_box_style.outer.@"inline" == .@"inline" and
@@ -1446,7 +1454,7 @@ fn writeBlockCosmetic(
     }
 
     // Resolve insets for positioned elements.
-    const font_size_px: f32 = if (bgc.font) |f| f.font_size.px_val() else 16.0;
+    const basis: zss.values.types.FontBasis = if (bgc.font) |f| layout.computer.fontBasisOf(.box_gen, node, f) else .of(16, layout.computer.resolvedRootFontSizePx(.box_gen));
     const cb_size = math.Size{
         .w = containing_block_width,
         .h = containing_block_height orelse 0,
@@ -1458,16 +1466,16 @@ fn writeBlockCosmetic(
         .static, .sticky => {},
         .relative => {
             const insets_spec = bgc.insets orelse return;
-            solveInsetsRelative(layout.inputs.env, insets_spec, cb_size, font_size_px, layout.computer.resolvedRootFontSizePx(.box_gen), used_insets);
+            solveInsetsRelative(layout.inputs.env, insets_spec, cb_size, basis, used_insets);
         },
         .absolute => {
             const insets_spec = bgc.insets orelse return;
-            solveInsetsAbsolute(layout.inputs.env, insets_spec, cb_size, font_size_px, layout.computer.resolvedRootFontSizePx(.box_gen), used_insets);
+            solveInsetsAbsolute(layout.inputs.env, insets_spec, cb_size, basis, used_insets);
         },
         .fixed => {
             const insets_spec = bgc.insets orelse return;
             const icb_size = layout.viewport;
-            solveInsetsAbsolute(layout.inputs.env, insets_spec, icb_size, font_size_px, layout.computer.resolvedRootFontSizePx(.box_gen), used_insets);
+            solveInsetsAbsolute(layout.inputs.env, insets_spec, icb_size, basis, used_insets);
         },
     }
 
@@ -1567,41 +1575,40 @@ fn solveInsetsRelative(
     env: *const zss.Environment,
     specified: zss.values.groups.Tag.SpecifiedValues(.insets),
     containing_block_size: math.Size,
-    font_size_px: f32,
-    root_font_size_px: f32,
+    basis: zss.values.types.FontBasis,
     used: *BoxTree.Insets,
 ) void {
     const left: ?math.Unit = switch (specified.left) {
         .px => |v| solve.length(.px, v),
         .percentage => |v| solve.percentage(v, containing_block_size.w),
-        .calc => |v| solve.calc(env, .{ .id = v.id, .font_size = font_size_px, .root_font_size = root_font_size_px }, containing_block_size.w).?,
+        .calc => |v| solve.calc(env, basis.calc(v), containing_block_size.w).?,
         .auto => null,
-        .em => |v| solve.length(.px, v * font_size_px),
-        .rem => |v| solve.length(.px, v * root_font_size_px),
+        .em => |v| solve.length(.px, v * basis.font_size),
+        .rem => |v| solve.length(.px, v * basis.root_font_size),
     };
     const right: ?math.Unit = switch (specified.right) {
         .px => |v| -solve.length(.px, v),
         .percentage => |v| -solve.percentage(v, containing_block_size.w),
-        .calc => |v| -solve.calc(env, .{ .id = v.id, .font_size = font_size_px, .root_font_size = root_font_size_px }, containing_block_size.w).?,
+        .calc => |v| -solve.calc(env, basis.calc(v), containing_block_size.w).?,
         .auto => null,
-        .em => |v| -solve.length(.px, v * font_size_px),
-        .rem => |v| -solve.length(.px, v * root_font_size_px),
+        .em => |v| -solve.length(.px, v * basis.font_size),
+        .rem => |v| -solve.length(.px, v * basis.root_font_size),
     };
     const top: ?math.Unit = switch (specified.top) {
         .px => |v| solve.length(.px, v),
         .percentage => |v| solve.percentage(v, containing_block_size.h),
-        .calc => |v| solve.calc(env, .{ .id = v.id, .font_size = font_size_px, .root_font_size = root_font_size_px }, containing_block_size.h).?,
+        .calc => |v| solve.calc(env, basis.calc(v), containing_block_size.h).?,
         .auto => null,
-        .em => |v| solve.length(.px, v * font_size_px),
-        .rem => |v| solve.length(.px, v * root_font_size_px),
+        .em => |v| solve.length(.px, v * basis.font_size),
+        .rem => |v| solve.length(.px, v * basis.root_font_size),
     };
     const bottom: ?math.Unit = switch (specified.bottom) {
         .px => |v| -solve.length(.px, v),
         .percentage => |v| -solve.percentage(v, containing_block_size.h),
-        .calc => |v| -solve.calc(env, .{ .id = v.id, .font_size = font_size_px, .root_font_size = root_font_size_px }, containing_block_size.h).?,
+        .calc => |v| -solve.calc(env, basis.calc(v), containing_block_size.h).?,
         .auto => null,
-        .em => |v| -solve.length(.px, v * font_size_px),
-        .rem => |v| -solve.length(.px, v * root_font_size_px),
+        .em => |v| -solve.length(.px, v * basis.font_size),
+        .rem => |v| -solve.length(.px, v * basis.root_font_size),
     };
     used.* = .{
         .x = left orelse right orelse 0,
@@ -1613,8 +1620,7 @@ fn solveInsetsAbsolute(
     env: *const zss.Environment,
     specified: zss.values.groups.Tag.SpecifiedValues(.insets),
     containing_block_size: math.Size,
-    font_size_px: f32,
-    root_font_size_px: f32,
+    basis: zss.values.types.FontBasis,
     used: *BoxTree.Insets,
 ) void {
     var left: math.Unit = 0;
@@ -1622,18 +1628,18 @@ fn solveInsetsAbsolute(
     switch (specified.left) {
         .px => |v| left = solve.length(.px, v),
         .percentage => |v| left = solve.percentage(v, containing_block_size.w),
-        .calc => |v| left = solve.calc(env, .{ .id = v.id, .font_size = font_size_px, .root_font_size = root_font_size_px }, containing_block_size.w).?,
+        .calc => |v| left = solve.calc(env, basis.calc(v), containing_block_size.w).?,
         .auto => {},
-        .em => |v| left = solve.length(.px, v * font_size_px),
-        .rem => |v| left = solve.length(.px, v * root_font_size_px),
+        .em => |v| left = solve.length(.px, v * basis.font_size),
+        .rem => |v| left = solve.length(.px, v * basis.root_font_size),
     }
     switch (specified.top) {
         .px => |v| top = solve.length(.px, v),
         .percentage => |v| top = solve.percentage(v, containing_block_size.h),
-        .calc => |v| top = solve.calc(env, .{ .id = v.id, .font_size = font_size_px, .root_font_size = root_font_size_px }, containing_block_size.h).?,
+        .calc => |v| top = solve.calc(env, basis.calc(v), containing_block_size.h).?,
         .auto => {},
-        .em => |v| top = solve.length(.px, v * font_size_px),
-        .rem => |v| top = solve.length(.px, v * root_font_size_px),
+        .em => |v| top = solve.length(.px, v * basis.font_size),
+        .rem => |v| top = solve.length(.px, v * basis.root_font_size),
     }
     used.* = .{ .x = left, .y = top };
 }

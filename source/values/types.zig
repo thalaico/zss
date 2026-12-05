@@ -812,6 +812,28 @@ pub const Calc = struct {
     id: @import("calc.zig").Id,
     font_size: f32,
     root_font_size: f32,
+    /// The font metrics its `ex` / `ch` / `cap` / `ic` / `lh` terms (and the root
+    /// variants) resolve against: `pending` from the parser when it has such a
+    /// term, a record of the calc table once computed (`FontBasis.calc`).
+    metrics: @import("calc.zig").MetricsRef = .none,
+};
+
+/// What the font-relative lengths of an element resolve against at computed-value time
+/// (CSS Values 4 §6.1): its font size, the root element's, and the record of its font
+/// metrics for `ex` / `ch` / `cap` / `ic` / `lh` and the root variants (`.none` when no
+/// value of the document has such a unit: `StyleComputer.fontBasis`).
+pub const FontBasis = struct {
+    font_size: f32,
+    root_font_size: f32,
+    metrics: @import("calc.zig").MetricsRef = .none,
+
+    pub fn of(font_size: f32, root_font_size: f32) FontBasis {
+        return .{ .font_size = font_size, .root_font_size = root_font_size };
+    }
+
+    pub fn calc(b: FontBasis, c: Calc) Calc {
+        return .{ .id = c.id, .font_size = b.font_size, .root_font_size = b.root_font_size, .metrics = if (c.metrics == .pending) b.metrics else c.metrics };
+    }
 };
 
 pub const LengthPercentageAuto = union(enum) {
@@ -826,11 +848,11 @@ pub const LengthPercentageAuto = union(enum) {
 
     /// Resolve em and rem to px using the element's and the root's computed
     /// font size. After resolution, .em and .rem are unreachable.
-    pub fn resolveEm(self: LengthPercentageAuto, font_size_px: f32, root_font_size_px: f32) LengthPercentageAuto {
+    pub fn resolveEm(self: LengthPercentageAuto, basis: FontBasis) LengthPercentageAuto {
         return switch (self) {
-            .em => |v| .{ .px = v * font_size_px },
-            .rem => |v| .{ .px = v * root_font_size_px },
-            .calc => |c| .{ .calc = .{ .id = c.id, .font_size = font_size_px, .root_font_size = root_font_size_px } },
+            .em => |v| .{ .px = v * basis.font_size },
+            .rem => |v| .{ .px = v * basis.root_font_size },
+            .calc => |c| .{ .calc = basis.calc(c) },
             else => self,
         };
     }
@@ -872,11 +894,11 @@ pub const Size = union(enum) {
     fit_content,
     stretch,
 
-    pub fn resolveEm(self: Size, font_size_px: f32, root_font_size_px: f32) Size {
+    pub fn resolveEm(self: Size, basis: FontBasis) Size {
         return switch (self) {
-            .em => |v| .{ .px = v * font_size_px },
-            .rem => |v| .{ .px = v * root_font_size_px },
-            .calc => |c| .{ .calc = .{ .id = c.id, .font_size = font_size_px, .root_font_size = root_font_size_px } },
+            .em => |v| .{ .px = v * basis.font_size },
+            .rem => |v| .{ .px = v * basis.root_font_size },
+            .calc => |c| .{ .calc = basis.calc(c) },
             else => self,
         };
     }
@@ -903,11 +925,11 @@ pub const LengthPercentage = union(enum) {
     /// A math function that did not fold (CSS Values 4 §10).
     calc: Calc,
 
-    pub fn resolveEm(self: LengthPercentage, font_size_px: f32, root_font_size_px: f32) LengthPercentage {
+    pub fn resolveEm(self: LengthPercentage, basis: FontBasis) LengthPercentage {
         return switch (self) {
-            .em => |v| .{ .px = v * font_size_px },
-            .rem => |v| .{ .px = v * root_font_size_px },
-            .calc => |c| .{ .calc = .{ .id = c.id, .font_size = font_size_px, .root_font_size = root_font_size_px } },
+            .em => |v| .{ .px = v * basis.font_size },
+            .rem => |v| .{ .px = v * basis.root_font_size },
+            .calc => |c| .{ .calc = basis.calc(c) },
             else => self,
         };
     }
@@ -933,11 +955,11 @@ pub const MaxSize = union(enum) {
     fit_content,
     stretch,
 
-    pub fn resolveEm(self: MaxSize, font_size_px: f32, root_font_size_px: f32) MaxSize {
+    pub fn resolveEm(self: MaxSize, basis: FontBasis) MaxSize {
         return switch (self) {
-            .em => |v| .{ .px = v * font_size_px },
-            .rem => |v| .{ .px = v * root_font_size_px },
-            .calc => |c| .{ .calc = .{ .id = c.id, .font_size = font_size_px, .root_font_size = root_font_size_px } },
+            .em => |v| .{ .px = v * basis.font_size },
+            .rem => |v| .{ .px = v * basis.root_font_size },
+            .calc => |c| .{ .calc = basis.calc(c) },
             else => self,
         };
     }
@@ -962,10 +984,10 @@ pub const BorderWidth = union(enum) {
     medium,
     thick,
 
-    pub fn resolveEm(self: BorderWidth, font_size_px: f32, root_font_size_px: f32) BorderWidth {
+    pub fn resolveEm(self: BorderWidth, basis: FontBasis) BorderWidth {
         return switch (self) {
-            .em => |v| .{ .px = v * font_size_px },
-            .rem => |v| .{ .px = v * root_font_size_px },
+            .em => |v| .{ .px = v * basis.font_size },
+            .rem => |v| .{ .px = v * basis.root_font_size },
             else => self,
         };
     }
@@ -981,8 +1003,8 @@ pub const BorderRadius = struct {
 
     pub const zero: BorderRadius = .{ .x = .{ .px = 0 }, .y = .{ .px = 0 } };
 
-    pub fn resolveEm(self: BorderRadius, font_size_px: f32, root_font_size_px: f32) BorderRadius {
-        return .{ .x = self.x.resolveEm(font_size_px, root_font_size_px), .y = self.y.resolveEm(font_size_px, root_font_size_px) };
+    pub fn resolveEm(self: BorderRadius, basis: FontBasis) BorderRadius {
+        return .{ .x = self.x.resolveEm(basis), .y = self.y.resolveEm(basis) };
     }
 };
 pub const BorderStyle = enum {
@@ -1538,10 +1560,10 @@ pub const StrokeLength = union(enum) {
     rem: f32,
     percentage: Percentage,
 
-    pub fn resolveEm(self: StrokeLength, font_size_px: f32, root_font_size_px: f32) StrokeLength {
+    pub fn resolveEm(self: StrokeLength, basis: FontBasis) StrokeLength {
         return switch (self) {
-            .em => |v| .{ .px = v * font_size_px },
-            .rem => |v| .{ .px = v * root_font_size_px },
+            .em => |v| .{ .px = v * basis.font_size },
+            .rem => |v| .{ .px = v * basis.root_font_size },
             else => self,
         };
     }
@@ -1615,6 +1637,8 @@ pub const Transform = union(enum) {
         list: *const TransformList,
         font_size: f32 = 0,
         root_font_size: f32 = 0,
+        /// The font metrics record of `ex`, `ch`, … in the list (`FontBasis`).
+        metrics: @import("calc.zig").MetricsRef = .none,
     },
 };
 

@@ -13,7 +13,10 @@
 //!
 //! Absolute and viewport units fold to px at parse time, like other zss
 //! lengths; `em` and `rem` stay terms of their own until computed-value time
-//! (CSS Values 4 §6.1: the element's and the root element's font size).
+//! (CSS Values 4 §6.1: the element's and the root element's font size), and so
+//! do the other font-relative units (§6.1.1: `ex`, `cap`, `ch`, `ic`, `lh` and
+//! their root variants): a value with one of them computes with a `Metrics`
+//! record of the element's (and the root's) font, kept in the `Table`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -40,9 +43,102 @@ pub fn absoluteLengthPx(unit: zss.syntax.Token.Unit, number: f32, viewport_width
         .vh => number * viewport_height_px / 100.0,
         .vmin => number * @min(viewport_width_px, viewport_height_px) / 100.0,
         .vmax => number * @max(viewport_width_px, viewport_height_px) / 100.0,
-        .em, .rem => null,
+        .em, .rem, .ex, .rex, .cap, .rcap, .ch, .rch, .ic, .ric, .lh, .rlh => null,
     };
 }
+
+/// The font-relative units other than `em` / `rem` (CSS Values 4 §6.1.1): each
+/// a metric of the first available font (`ex`, `cap`), of the font that renders
+/// a character (`ch`: "0", `ic`: U+6C34), or the line height (`lh`); the `r`
+/// variants are the root element's.
+pub const Metric = enum(u4) {
+    ex,
+    rex,
+    cap,
+    rcap,
+    ch,
+    rch,
+    ic,
+    ric,
+    lh,
+    rlh,
+
+    pub const count = @typeInfo(Metric).@"enum".fields.len;
+
+    pub fn ofUnit(unit: zss.syntax.Token.Unit) ?Metric {
+        return switch (unit) {
+            inline .ex, .rex, .cap, .rcap, .ch, .rch, .ic, .ric, .lh, .rlh => |u| @field(Metric, @tagName(u)),
+            else => null,
+        };
+    }
+};
+
+/// The px values of the `Metric` units for an element.
+pub const Metrics = struct {
+    px: [Metric.count]f32,
+};
+
+/// A computed value's `Metrics`: none (it has no such unit), pending (parsed,
+/// not computed yet), or a record of the `Table`.
+pub const MetricsRef = enum(u32) {
+    none = std.math.maxInt(u32),
+    pending = std.math.maxInt(u32) - 1,
+    _,
+};
+
+/// What a value's font-relative terms resolve against.
+pub const Basis = struct {
+    font_size: f32,
+    root_font_size: f32,
+    metrics: ?Metrics = null,
+};
+
+/// The interned `Metrics` records of an environment's computed values. The
+/// table points to it, so a layout (which holds the environment read-only)
+/// adds the records of the elements it computes; made by the parser when it
+/// first reads a `Metric` unit (`Table.ensureMetricsStore`).
+pub const MetricsStore = struct {
+    allocator: Allocator,
+    records: std.ArrayListUnmanaged(Metrics) = .empty,
+    index: std.AutoHashMapUnmanaged([Metric.count]u32, MetricsRef) = .empty,
+    /// The style computer's cache of one layout (emptied when a layout starts):
+    /// the `ex`, `cap`, `ch`, `ic`, `lh` px of a font (`FontKey`), and of the root.
+    font_units: std.AutoHashMapUnmanaged(FontKey, FontUnits) = .empty,
+    root_units: ?FontUnits = null,
+
+    pub const FontKey = [6]u32;
+    pub const FontUnits = [5]f32;
+
+    pub fn startLayout(store: *MetricsStore) void {
+        store.font_units.clearRetainingCapacity();
+        store.root_units = null;
+    }
+
+    pub fn cachedUnits(store: *MetricsStore, key: FontKey) ?FontUnits {
+        return store.font_units.get(key);
+    }
+
+    pub fn cacheUnits(store: *MetricsStore, key: FontKey, units: FontUnits) void {
+        store.font_units.put(store.allocator, key, units) catch {};
+    }
+
+    /// The record of an element's units and its root's.
+    pub fn record(store: *MetricsStore, own: FontUnits, root: FontUnits) MetricsRef {
+        return store.intern(.{ .px = .{ own[0], root[0], own[1], root[1], own[2], root[2], own[3], root[3], own[4], root[4] } }) catch .none;
+    }
+
+    fn intern(store: *MetricsStore, m: Metrics) !MetricsRef {
+        var key: [Metric.count]u32 = undefined;
+        for (&key, m.px) |*k, v| k.* = @bitCast(v);
+        const gop = try store.index.getOrPut(store.allocator, key);
+        if (!gop.found_existing) {
+            errdefer _ = store.index.remove(key);
+            try store.records.append(store.allocator, m);
+            gop.value_ptr.* = @enumFromInt(store.records.items.len - 1);
+        }
+        return gop.value_ptr.*;
+    }
+};
 
 /// CSS Values 4 §10.9: a NaN result becomes 0, and infinities clamp to the
 /// largest supported length — Chrome's (LayoutUnit), which zss shares so
@@ -60,9 +156,19 @@ pub const Linear = struct {
     em: f32 = 0,
     rem: f32 = 0,
     percentage: f32 = 0,
+    /// Multiples of the `Metric` units.
+    metric: [Metric.count]f32 = @splat(0),
 
     fn add(a: Linear, b: Linear) Linear {
-        return .{ .px = a.px + b.px, .em = a.em + b.em, .rem = a.rem + b.rem, .percentage = a.percentage + b.percentage };
+        var m: [Metric.count]f32 = undefined;
+        for (&m, a.metric, b.metric) |*r, x, y| r.* = x + y;
+        return .{ .px = a.px + b.px, .em = a.em + b.em, .rem = a.rem + b.rem, .percentage = a.percentage + b.percentage, .metric = m };
+    }
+
+    /// Whether a `Metric` term is present.
+    pub fn hasMetrics(a: Linear) bool {
+        for (a.metric) |v| if (v != 0) return true;
+        return false;
     }
 
     fn scale(a: Linear, factor: f32) Linear {
@@ -72,42 +178,71 @@ pub const Linear = struct {
                 return if (v == 0) 0 else v * k;
             }
         }.mul;
-        return .{ .px = f(a.px, factor), .em = f(a.em, factor), .rem = f(a.rem, factor), .percentage = f(a.percentage, factor) };
+        var m: [Metric.count]f32 = undefined;
+        for (&m, a.metric) |*r, x| r.* = f(x, factor);
+        return .{ .px = f(a.px, factor), .em = f(a.em, factor), .rem = f(a.rem, factor), .percentage = f(a.percentage, factor), .metric = m };
     }
 
     /// The single unit this value is expressed in, if it has exactly one
-    /// (zero counts as px).
-    const SoleUnit = enum { px, em, rem, percentage };
+    /// (zero counts as px): px, em, rem, percentage, or a `Metric` (its index
+    /// after those four).
+    const SoleUnit = u8;
+    const sole_px: SoleUnit = 0;
+    const sole_em: SoleUnit = 1;
+    const sole_rem: SoleUnit = 2;
+    const sole_percentage: SoleUnit = 3;
+
+    fn terms(a: Linear) [4 + Metric.count]f32 {
+        return .{ a.px, a.em, a.rem, a.percentage } ++ a.metric;
+    }
 
     fn soleUnit(a: Linear) ?SoleUnit {
-        const n = @as(u3, @intFromBool(a.px != 0)) + @intFromBool(a.em != 0) + @intFromBool(a.rem != 0) + @intFromBool(a.percentage != 0);
-        if (n == 0) return .px;
-        if (n > 1) return null;
-        return if (a.px != 0) .px else if (a.em != 0) .em else if (a.rem != 0) .rem else .percentage;
+        var found: ?SoleUnit = null;
+        for (a.terms(), 0..) |v, i| {
+            if (v == 0) continue;
+            if (found != null) return null;
+            found = @intCast(i);
+        }
+        return found orelse sole_px;
     }
 
     fn component(a: Linear, unit: SoleUnit) f32 {
-        return switch (unit) {
-            .px => a.px,
-            .em => a.em,
-            .rem => a.rem,
-            .percentage => a.percentage,
-        };
+        return a.terms()[unit];
+    }
+
+    fn ofComponent(unit: SoleUnit, v: f32) Linear {
+        var l: Linear = .{};
+        switch (unit) {
+            sole_px => l.px = v,
+            sole_em => l.em = v,
+            sole_rem => l.rem = v,
+            sole_percentage => l.percentage = v,
+            else => l.metric[unit - 4] = v,
+        }
+        return l;
     }
 
     pub fn isZero(a: Linear) bool {
-        return a.px == 0 and a.em == 0 and a.rem == 0 and a.percentage == 0;
+        for (a.terms()) |v| if (v != 0) return false;
+        return true;
     }
 
-    /// The px part with the font-relative terms resolved.
-    pub fn lengthPx(a: Linear, font_size: f32, root_font_size: f32) f32 {
-        return a.px + a.em * font_size + a.rem * root_font_size;
+    /// The px part with the font-relative terms resolved. A `Metric` term with
+    /// no `Metrics` counts as zero (a value computed without its record).
+    pub fn lengthPx(a: Linear, basis: Basis) f32 {
+        var px = a.px + a.em * basis.font_size + a.rem * basis.root_font_size;
+        if (basis.metrics) |m| {
+            for (a.metric, m.px) |k, v| {
+                if (k != 0) px += k * v;
+            }
+        }
+        return px;
     }
 
-    pub fn eval(a: Linear, font_size: f32, root_font_size: f32, base: ?f32) ?f32 {
+    pub fn eval(a: Linear, basis: Basis, base: ?f32) ?f32 {
         if (a.percentage != 0 and base == null) return null;
         // Blink (`CalculationValue::Evaluate`, pixels and percent): percent / 100 × base.
-        return a.lengthPx(font_size, root_font_size) + a.percentage / 100 * (base orelse 0);
+        return a.lengthPx(basis) + a.percentage / 100 * (base orelse 0);
     }
 };
 
@@ -126,10 +261,60 @@ pub const Range = struct { start: u32, len: u32 };
 pub const Table = struct {
     nodes: std.ArrayListUnmanaged(Node) = .empty,
     children: std.ArrayListUnmanaged(Id) = .empty,
+    /// The `Metrics` records of computed values (null until a value has a
+    /// `Metric` term).
+    metrics_store: ?*MetricsStore = null,
 
     pub fn deinit(table: *Table, allocator: Allocator) void {
         table.nodes.deinit(allocator);
         table.children.deinit(allocator);
+        if (table.metrics_store) |store| {
+            store.records.deinit(store.allocator);
+            store.index.deinit(store.allocator);
+            store.font_units.deinit(store.allocator);
+            store.allocator.destroy(store);
+            table.metrics_store = null;
+        }
+    }
+
+    pub fn ensureMetricsStore(table: *Table, allocator: Allocator) !void {
+        if (table.metrics_store != null) return;
+        const store = try allocator.create(MetricsStore);
+        store.* = .{ .allocator = allocator };
+        table.metrics_store = store;
+    }
+
+    /// The record of `m`, made once; `.none` when the table has no store (no
+    /// value of it has a `Metric` term) or memory ran out.
+    pub fn internMetrics(table: *const Table, m: Metrics) MetricsRef {
+        const store = table.metrics_store orelse return .none;
+        return store.intern(m) catch .none;
+    }
+
+    pub fn metricsOf(table: *const Table, ref: MetricsRef) ?Metrics {
+        const store = table.metrics_store orelse return null;
+        return switch (ref) {
+            .none, .pending => null,
+            _ => store.records.items[@intFromEnum(ref)],
+        };
+    }
+
+    /// The basis of a computed `types.Calc`.
+    pub fn basisOf(table: *const Table, c: anytype) Basis {
+        return .{ .font_size = c.font_size, .root_font_size = c.root_font_size, .metrics = table.metricsOf(c.metrics) };
+    }
+
+    /// Whether the value has a `Metric` term.
+    pub fn hasMetrics(table: *const Table, id: Id) bool {
+        switch (table.nodes.items[@intFromEnum(id)]) {
+            .linear => |l| return l.hasMetrics(),
+            .scale => |s| return table.hasMetrics(s.child),
+            .sum, .min, .max => |r| {
+                for (table.range(r)) |child| if (table.hasMetrics(child)) return true;
+                return false;
+            },
+            .clamp => |c| return table.hasMetrics(c[0]) or table.hasMetrics(c[1]) or table.hasMetrics(c[2]),
+        }
     }
 
     fn add(table: *Table, allocator: Allocator, node: Node) !Id {
@@ -147,34 +332,39 @@ pub const Table = struct {
         return .{ .start = start, .len = @intCast(ids.len) };
     }
 
-    /// The value in px for an element with font size `font_size`, with
-    /// percentages of `base` (px). Null if the value has a percentage and
-    /// `base` is null (an indefinite percentage base).
-    pub fn eval(table: *const Table, id: Id, font_size: f32, root_font_size: f32, base: ?f32) ?f32 {
+    /// The value in px for an element whose font-relative units resolve against
+    /// `basis`, with percentages of `base` (px). Null if the value has a percentage
+    /// and `base` is null (an indefinite percentage base).
+    pub fn eval(table: *const Table, id: Id, basis: Basis, base: ?f32) ?f32 {
         switch (table.nodes.items[@intFromEnum(id)]) {
-            .linear => |l| return l.eval(font_size, root_font_size, base),
+            .linear => |l| return l.eval(basis, base),
             .sum => |r| {
                 var total: f32 = 0;
-                for (table.range(r)) |child| total += table.eval(child, font_size, root_font_size, base) orelse return null;
+                for (table.range(r)) |child| total += table.eval(child, basis, base) orelse return null;
                 return total;
             },
-            .scale => |s| return (table.eval(s.child, font_size, root_font_size, base) orelse return null) * s.factor,
+            .scale => |s| return (table.eval(s.child, basis, base) orelse return null) * s.factor,
             inline .min, .max => |r, tag| {
                 var result: ?f32 = null;
                 for (table.range(r)) |child| {
-                    const v = table.eval(child, font_size, root_font_size, base) orelse return null;
+                    const v = table.eval(child, basis, base) orelse return null;
                     result = if (result) |acc| (if (tag == .min) @min(acc, v) else @max(acc, v)) else v;
                 }
                 return result.?;
             },
             .clamp => |c| {
-                const lo = table.eval(c[0], font_size, root_font_size, base) orelse return null;
-                const val = table.eval(c[1], font_size, root_font_size, base) orelse return null;
-                const hi = table.eval(c[2], font_size, root_font_size, base) orelse return null;
+                const lo = table.eval(c[0], basis, base) orelse return null;
+                const val = table.eval(c[1], basis, base) orelse return null;
+                const hi = table.eval(c[2], basis, base) orelse return null;
                 // §10.4: max(MIN, min(VAL, MAX)) — MIN wins over MAX.
                 return @max(lo, @min(val, hi));
             },
         }
+    }
+
+    /// A computed `types.Calc` in px, percentages of `base`.
+    pub fn evalCalc(table: *const Table, c: anytype, base: ?f32) ?f32 {
+        return table.eval(c.id, table.basisOf(c), base);
     }
 
     /// The value as a sum of a length and a percentage, if it is one.
@@ -203,14 +393,13 @@ pub const Table = struct {
     }
 };
 
-/// CSSOM serialization of a computed math-function value (`em` terms
-/// and `rem` terms resolved against `font_size` / `root_font_size`), as Chrome writes it: `calc(50% - 10px)`,
+/// CSSOM serialization of a computed math-function value (font-relative terms
+/// resolved against `basis`), as Chrome writes it: `calc(50% - 10px)`,
 /// `min(50%, 300px)`; percentages before lengths.
 pub const Formatter = struct {
     table: *const Table,
     id: Id,
-    font_size: f32,
-    root_font_size: f32,
+    basis: Basis,
 
     pub fn format(f: Formatter, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         try f.root(writer, f.id);
@@ -244,7 +433,7 @@ pub const Formatter = struct {
             .scale => |s| {
                 try w.writeAll("(");
                 try f.inner(w, s.child);
-                try w.print(") * {d}", .{rounded(s.factor)});
+                try w.print(") * {f}", .{rounded(s.factor)});
             },
             inline .min, .max => |r, tag| {
                 try w.writeAll(@tagName(tag) ++ "(");
@@ -266,22 +455,86 @@ pub const Formatter = struct {
     }
 
     fn termCount(f: Formatter, l: Linear) usize {
-        const px = l.lengthPx(f.font_size, f.root_font_size);
+        const px = l.lengthPx(f.basis);
         return @as(usize, @intFromBool(l.percentage != 0)) + @intFromBool(px != 0);
     }
 
     fn linear(f: Formatter, w: *std.Io.Writer, l: Linear) std.Io.Writer.Error!void {
-        const px = l.lengthPx(f.font_size, f.root_font_size);
+        const px = l.lengthPx(f.basis);
         if (l.percentage != 0) {
-            try w.print("{d}%", .{rounded(l.percentage)});
-            if (px != 0) try w.print(" {s} {d}px", .{ if (px < 0) "-" else "+", rounded(@abs(px)) });
-        } else try w.print("{d}px", .{rounded(px)});
+            try w.print("{f}%", .{rounded(l.percentage)});
+            if (px != 0) try w.print(" {s} {f}px", .{ if (px < 0) "-" else "+", rounded(@abs(px)) });
+        } else try w.print("{f}px", .{rounded(px)});
     }
 
-    fn rounded(v: f32) f64 {
-        return @round(@as(f64, v) * 10000.0) / 10000.0;
+    fn rounded(v: f32) G6 {
+        return .{ .v = v };
     }
 };
+
+/// A number as C's `%.6g` writes it below 1e6 — what Chromium prints in CSSOM values:
+/// six significant digits, trailing zeros trimmed, an exact tie rounded to even
+/// (8.453125 is `8.45312`). No exponent form (a value from 1e6 on, or below 1e-4, is
+/// written with up to twelve decimals; callers that need the exponent form handle it).
+pub const G6 = struct {
+    v: f64,
+
+    pub fn format(self: G6, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const v = if (self.v == 0) 0.0 else self.v; // fold -0
+        if (!std.math.isFinite(v)) return w.writeAll("0");
+        if (@round(v) == v and @abs(v) < 1e15) return w.print("{d}", .{@as(i64, @intFromFloat(v))});
+        const exponent: i32 = @intFromFloat(@floor(@log10(@abs(v))));
+        const decimals: u5 = @intCast(std.math.clamp(5 - exponent, 0, 12));
+        // Exact when v is a multiple of 2^-60 below 2^20 (every f32 length is): v = n / 2^60,
+        // and the digits are n·10^d / 2^60 rounded with ties to even.
+        const scaled = @abs(v) * 0x1p60;
+        if (@abs(v) < 0x1p20 and @floor(scaled) == scaled) {
+            const n: u128 = @intFromFloat(scaled);
+            const pow10 = std.math.pow(u128, 10, decimals);
+            const product = n * pow10;
+            var q = product >> 60;
+            const r = product & ((@as(u128, 1) << 60) - 1);
+            const half = @as(u128, 1) << 59;
+            if (r > half or (r == half and q & 1 == 1)) q += 1;
+            if (v < 0) try w.writeByte('-');
+            const int_part = q / pow10;
+            var frac = q % pow10;
+            try w.print("{d}", .{int_part});
+            if (frac == 0) return;
+            var digits = decimals;
+            while (frac % 10 == 0) {
+                frac /= 10;
+                digits -= 1;
+            }
+            var buf: [16]u8 = undefined;
+            const text = std.fmt.bufPrint(&buf, "{d}", .{frac}) catch unreachable;
+            try w.writeByte('.');
+            for (0..digits - text.len) |_| try w.writeByte('0');
+            return w.writeAll(text);
+        }
+        var tmp: [400]u8 = undefined;
+        const s = std.fmt.float.render(&tmp, v, .{ .mode = .decimal, .precision = decimals }) catch return error.WriteFailed;
+        if (decimals == 0) return w.writeAll(s);
+        var end = s.len;
+        while (end > 0 and s[end - 1] == '0') end -= 1;
+        if (end > 0 and s[end - 1] == '.') end -= 1;
+        try w.writeAll(s[0..end]);
+    }
+};
+
+test G6 {
+    var buf: [64]u8 = undefined;
+    const cases = [_]struct { f64, []const u8 }{
+        .{ 8.453125, "8.45312" }, .{ 8.890625, "8.89062" }, .{ 106.78125, "106.781" }, .{ 26.6953125, "26.6953" },
+        .{ 166.65625, "166.656" }, .{ 0.333333333, "0.333333" }, .{ -2.5, "-2.5" }, .{ 3, "3" }, .{ 16.90625, "16.9062" },
+        .{ 0.0625, "0.0625" }, .{ 13.3333, "13.3333" }, .{ 99.99999, "100" },
+    };
+    for (cases) |c| {
+        var w = std.Io.Writer.fixed(&buf);
+        try w.print("{f}", .{G6{ .v = c[0] }});
+        try std.testing.expectEqualStrings(c[1], w.buffered());
+    }
+}
 
 /// The result of parsing a math function: a folded linear value, or a tree.
 pub const Value = union(enum) {
@@ -426,7 +679,11 @@ const Parser = struct {
                 const linear: Linear = switch (unit) {
                     .em => .{ .em = number },
                     .rem => .{ .rem = number },
-                    else => .{ .px = absoluteLengthPx(unit, number, p.options.viewport_width_px, p.options.viewport_height_px).? },
+                    else => if (Metric.ofUnit(unit)) |m| blk: {
+                        var l: Linear = .{};
+                        l.metric[@intFromEnum(m)] = number;
+                        break :blk l;
+                    } else .{ .px = absoluteLengthPx(unit, number, p.options.viewport_width_px, p.options.viewport_height_px).? },
                 };
                 return .{ .length = .{ .linear = linear } };
             },
@@ -526,20 +783,13 @@ const Parser = struct {
                 if (zero) continue;
                 if (unit == null) unit = u else if (unit.? != u) break :fold;
             }
-            const u = unit orelse .px;
+            const u = unit orelse Linear.sole_px;
             var result = args[0].length.linear.component(u);
             for (args[1..]) |arg| {
                 const v = arg.length.linear.component(u);
                 result = if (op == .min) @min(result, v) else @max(result, v);
             }
-            var folded: Linear = .{};
-            switch (u) {
-                .px => folded.px = result,
-                .em => folded.em = result,
-                .rem => folded.rem = result,
-                .percentage => folded.percentage = result,
-            }
-            return .{ .length = .{ .linear = folded } };
+            return .{ .length = .{ .linear = Linear.ofComponent(u, result) } };
         }
         var ids: std.ArrayListUnmanaged(Id) = .empty;
         defer ids.deinit(p.allocator);

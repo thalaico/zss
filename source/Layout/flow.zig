@@ -185,6 +185,7 @@ pub fn setupContainer(box_gen: *BoxGen, inner_block: BoxStyle.InnerBlock, box_st
     if (inner_block == .flex) {
         const info = &box_gen.stacks.block_info.top.?;
         info.is_flex_container = true;
+        const basis = computer.fontBasis(.box_gen);
         info.flex = .{
             .direction = box_style_specified.flex_direction,
             .wrap = box_style_specified.flex_wrap,
@@ -193,8 +194,9 @@ pub fn setupContainer(box_gen: *BoxGen, inner_block: BoxStyle.InnerBlock, box_st
             .align_content = box_style_specified.align_content,
             .row_gap = box_style_specified.row_gap,
             .column_gap = box_style_specified.column_gap,
-            .font_size_px = computer.resolvedFontSizePx(.box_gen),
-            .root_font_size_px = computer.resolvedRootFontSizePx(.box_gen),
+            .font_size_px = basis.font_size,
+            .root_font_size_px = basis.root_font_size,
+            .metrics = basis.metrics,
             .env = computer.env,
         };
     }
@@ -202,8 +204,7 @@ pub fn setupContainer(box_gen: *BoxGen, inner_block: BoxStyle.InnerBlock, box_st
         const info = &box_gen.stacks.block_info.top.?;
         info.is_grid_container = true;
         const template = computer.getSpecifiedValue(.box_gen, .grid_template);
-        const font_size_px = computer.resolvedFontSizePx(.box_gen);
-        const root_font_size_px = computer.resolvedRootFontSizePx(.box_gen);
+        const basis = computer.fontBasis(.box_gen);
         info.grid = .{
             .column_gap = box_style_specified.column_gap,
             .row_gap = box_style_specified.row_gap,
@@ -215,8 +216,9 @@ pub fn setupContainer(box_gen: *BoxGen, inner_block: BoxStyle.InnerBlock, box_st
             .auto_rows = template.auto_rows,
             .justify_content = box_style_specified.justify_content,
             .align_content = box_style_specified.align_content,
-            .font_size_px = font_size_px,
-            .root_font_size_px = root_font_size_px,
+            .font_size_px = basis.font_size,
+            .root_font_size_px = basis.root_font_size,
+            .metrics = basis.metrics,
             .align_items = box_style_specified.align_items,
             .justify_items = box_style_specified.justify_items,
         };
@@ -296,41 +298,41 @@ pub const ContainingBlockWidth = union(SizeMode) {
 
 /// Resolve all em values in block sizes to px using the element's computed font-size.
 /// Called before passing sizes to solve functions which expect only px/percentage/auto.
-pub fn resolveBlockEm(sizes: BlockComputedSizes, fs: f32, rfs: f32) BlockComputedSizes {
+pub fn resolveBlockEm(sizes: BlockComputedSizes, basis: zss.values.types.FontBasis) BlockComputedSizes {
     return .{
         .content_width = .{
-            .width = sizes.content_width.width.resolveEm(fs, rfs),
-            .min_width = sizes.content_width.min_width.resolveEm(fs, rfs),
-            .max_width = sizes.content_width.max_width.resolveEm(fs, rfs),
+            .width = sizes.content_width.width.resolveEm(basis),
+            .min_width = sizes.content_width.min_width.resolveEm(basis),
+            .max_width = sizes.content_width.max_width.resolveEm(basis),
             .box_sizing = sizes.content_width.box_sizing,
             .aspect_ratio = sizes.content_width.aspect_ratio,
         },
         .horizontal_edges = .{
-            .margin_left = sizes.horizontal_edges.margin_left.resolveEm(fs, rfs),
-            .margin_right = sizes.horizontal_edges.margin_right.resolveEm(fs, rfs),
-            .padding_left = sizes.horizontal_edges.padding_left.resolveEm(fs, rfs),
-            .padding_right = sizes.horizontal_edges.padding_right.resolveEm(fs, rfs),
-            .border_left = sizes.horizontal_edges.border_left.resolveEm(fs, rfs),
-            .border_right = sizes.horizontal_edges.border_right.resolveEm(fs, rfs),
+            .margin_left = sizes.horizontal_edges.margin_left.resolveEm(basis),
+            .margin_right = sizes.horizontal_edges.margin_right.resolveEm(basis),
+            .padding_left = sizes.horizontal_edges.padding_left.resolveEm(basis),
+            .padding_right = sizes.horizontal_edges.padding_right.resolveEm(basis),
+            .border_left = sizes.horizontal_edges.border_left.resolveEm(basis),
+            .border_right = sizes.horizontal_edges.border_right.resolveEm(basis),
         },
         .content_height = .{
-            .height = sizes.content_height.height.resolveEm(fs, rfs),
-            .min_height = sizes.content_height.min_height.resolveEm(fs, rfs),
-            .max_height = sizes.content_height.max_height.resolveEm(fs, rfs),
+            .height = sizes.content_height.height.resolveEm(basis),
+            .min_height = sizes.content_height.min_height.resolveEm(basis),
+            .max_height = sizes.content_height.max_height.resolveEm(basis),
         },
         .vertical_edges = .{
-            .margin_top = sizes.vertical_edges.margin_top.resolveEm(fs, rfs),
-            .margin_bottom = sizes.vertical_edges.margin_bottom.resolveEm(fs, rfs),
-            .padding_top = sizes.vertical_edges.padding_top.resolveEm(fs, rfs),
-            .padding_bottom = sizes.vertical_edges.padding_bottom.resolveEm(fs, rfs),
-            .border_top = sizes.vertical_edges.border_top.resolveEm(fs, rfs),
-            .border_bottom = sizes.vertical_edges.border_bottom.resolveEm(fs, rfs),
+            .margin_top = sizes.vertical_edges.margin_top.resolveEm(basis),
+            .margin_bottom = sizes.vertical_edges.margin_bottom.resolveEm(basis),
+            .padding_top = sizes.vertical_edges.padding_top.resolveEm(basis),
+            .padding_bottom = sizes.vertical_edges.padding_bottom.resolveEm(basis),
+            .border_top = sizes.vertical_edges.border_top.resolveEm(basis),
+            .border_bottom = sizes.vertical_edges.border_bottom.resolveEm(basis),
         },
         .insets = .{
-            .top = sizes.insets.top.resolveEm(fs, rfs),
-            .right = sizes.insets.right.resolveEm(fs, rfs),
-            .bottom = sizes.insets.bottom.resolveEm(fs, rfs),
-            .left = sizes.insets.left.resolveEm(fs, rfs),
+            .top = sizes.insets.top.resolveEm(basis),
+            .right = sizes.insets.right.resolveEm(basis),
+            .bottom = sizes.insets.bottom.resolveEm(basis),
+            .left = sizes.insets.left.resolveEm(basis),
         },
     };
 }
@@ -540,17 +542,14 @@ pub fn solveAllSizesIn(
     stretch_margins: StretchMargins,
 ) BlockUsedSizes {
     const border_styles = computer.getSpecifiedValue(.box_gen, .border_styles);
-    // Get element's computed font-size for em resolution.
-    const font_size_px = computer.resolvedFontSizePx(.box_gen);
-
-    // Resolve em values in specified sizes using element's computed font-size.
+    // Font-relative lengths against the element's font (CSS Values 4 §6.1).
     var specified_sizes = resolveBlockEm(BlockComputedSizes{
         .content_width = computer.getSpecifiedValue(.box_gen, .content_width),
         .horizontal_edges = computer.getSpecifiedValue(.box_gen, .horizontal_edges),
         .content_height = computer.getSpecifiedValue(.box_gen, .content_height),
         .vertical_edges = computer.getSpecifiedValue(.box_gen, .vertical_edges),
         .insets = computer.getSpecifiedValue(.box_gen, .insets),
-    }, font_size_px, computer.resolvedRootFontSizePx(.box_gen));
+    }, computer.fontBasis(.box_gen));
     // HTML §15.5.2 (button layout) and the other form controls' rendering: an `auto`
     // inline size is the fit-content inline size, whatever the `display` (Blink
     // `AutoWidthShouldFitContent`: input, select, textarea, button). A flex or grid
@@ -876,7 +875,7 @@ fn solveHorizontalBorderPadding(
         const multiplier = solve.borderWidthMultiplier(border_styles.left);
         switch (specified.border_left) {
             .px => |value| {
-                const width = value * multiplier;
+                const width = solve.snapBorderWidth(value) * multiplier;
                 computed.border_left = .{ .px = width };
                 sizes.border_inline_start = solve.positiveLength(.px, width);
             },
@@ -893,7 +892,7 @@ fn solveHorizontalBorderPadding(
         const multiplier = solve.borderWidthMultiplier(border_styles.right);
         switch (specified.border_right) {
             .px => |value| {
-                const width = value * multiplier;
+                const width = solve.snapBorderWidth(value) * multiplier;
                 computed.border_right = .{ .px = width };
                 sizes.border_inline_end = solve.positiveLength(.px, width);
             },
@@ -1058,7 +1057,7 @@ fn solveVerticalEdges(
         const multiplier = solve.borderWidthMultiplier(border_styles.top);
         switch (specified.border_top) {
             .px => |value| {
-                const width = value * multiplier;
+                const width = solve.snapBorderWidth(value) * multiplier;
                 computed.border_top = .{ .px = width };
                 sizes.border_block_start = solve.positiveLength(.px, width);
             },
@@ -1075,7 +1074,7 @@ fn solveVerticalEdges(
         const multiplier = solve.borderWidthMultiplier(border_styles.bottom);
         switch (specified.border_bottom) {
             .px => |value| {
-                const width = value * multiplier;
+                const width = solve.snapBorderWidth(value) * multiplier;
                 computed.border_bottom = .{ .px = width };
                 sizes.border_block_end = solve.positiveLength(.px, width);
             },
@@ -1373,12 +1372,11 @@ pub fn explicitSizes(computer: *const StyleComputer, c: zss.values.types.Contain
     var result: [2]Unit = .{ -1, -1 };
     if (c.size == .normal) return result;
     const box_style = computer.getSpecifiedValue(.box_gen, .box_style);
-    const font_px = computer.resolvedFontSizePx(.box_gen);
-    const root_px = computer.resolvedRootFontSizePx(.box_gen);
+    const basis = computer.fontBasis(.box_gen);
     const upp: f32 = @floatFromInt(zss.math.units_per_pixel);
-    if (solve.containIntrinsicPx(computer.env, box_style.contain_intrinsic_width.length, font_px, root_px)) |px|
+    if (solve.containIntrinsicPx(computer.env, box_style.contain_intrinsic_width.length, basis)) |px|
         result[0] = zss.math.unitsFromFloat(px * upp);
-    if (c.size == .size) if (solve.containIntrinsicPx(computer.env, box_style.contain_intrinsic_height.length, font_px, root_px)) |px| {
+    if (c.size == .size) if (solve.containIntrinsicPx(computer.env, box_style.contain_intrinsic_height.length, basis)) |px| {
         result[1] = zss.math.unitsFromFloat(px * upp);
     };
     // CSS Sizing 4 §5.2 `auto`: an element that has a last remembered size and is

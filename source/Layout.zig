@@ -137,7 +137,11 @@ pub fn init(
 ) Layout {
     return .{
         .box_tree = undefined,
-        .computer = StyleComputer.init(env, allocator),
+        .computer = blk: {
+            var computer = StyleComputer.init(env, allocator);
+            computer.fonts = fonts;
+            break :blk computer;
+        },
         .viewport = undefined,
         .inputs = .{
             .width = width,

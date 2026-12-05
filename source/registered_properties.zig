@@ -398,9 +398,12 @@ const Values = struct {
                     // container-units-computational-independence passes now only
                     // because the units are unknown).
                     .vw, .vh, .vmin, .vmax => if (ctx.independent) return null,
-                    else => {},
+                    // `ex`, `ch`, `cap`, `ic`, `lh` and the root variants need the
+                    // element's font metrics: not computationally independent, and
+                    // not computed in a registered value yet (KNOWN).
+                    else => if (calc.Metric.ofUnit(unit) != null) return null,
                 }
-                return calc.clampPx(calc.absoluteLengthPx(unit, n, ctx.viewport_width_px, ctx.viewport_height_px).?);
+                return calc.clampPx(calc.absoluteLengthPx(unit, n, ctx.viewport_width_px, ctx.viewport_height_px) orelse return null);
             },
             .token_integer => return if ((item.extra(ast).integer orelse return null) == 0) 0 else null,
             .token_number => return if ((item.extra(ast).number orelse return null) == 0) 0 else null,
@@ -414,13 +417,15 @@ const Values = struct {
                 const value = (try calc.parseLength(ast, v.source, &table, ctx.gpa, item, .{ .percentages = false, .viewport_width_px = vw, .viewport_height_px = vh })) orelse return null;
                 const px = switch (value) {
                     .linear => |lin| blk: {
+                        if (lin.hasMetrics()) return null;
                         if (lin.em == 0 and lin.rem == 0) break :blk lin.px;
                         const fonts = (try ctx.fontSizes()) orelse return null;
-                        break :blk lin.lengthPx(fonts[0], fonts[1]);
+                        break :blk lin.lengthPx(.{ .font_size = fonts[0], .root_font_size = fonts[1] });
                     },
                     .node => |id| blk: {
+                        if (table.hasMetrics(id)) return null;
                         const fonts = (try ctx.fontSizes()) orelse return null;
-                        break :blk table.eval(id, fonts[0], fonts[1], null) orelse return null;
+                        break :blk table.eval(id, .{ .font_size = fonts[0], .root_font_size = fonts[1] }, null) orelse return null;
                     },
                 };
                 if (std.math.isNan(px)) return null;
@@ -439,16 +444,17 @@ const Values = struct {
         const vh: f32 = if (ctx.independent) std.math.nan(f32) else ctx.viewport_height_px;
         const value = (try calc.parseLength(v.ast, v.source, &table, ctx.gpa, item, .{ .percentages = true, .viewport_width_px = vw, .viewport_height_px = vh })) orelse return null;
         var lin: calc.Linear = switch (value) {
-            .linear => |l| l,
+            .linear => |l| if (l.hasMetrics()) return null else l,
             .node => |id| blk: {
                 if (table.hasPercentage(id)) return null; // not done: min() / max() / clamp() with a percentage
+                if (table.hasMetrics(id)) return null;
                 const fonts = (try ctx.fontSizes()) orelse return null;
-                break :blk .{ .px = table.eval(id, fonts[0], fonts[1], null) orelse return null };
+                break :blk .{ .px = table.eval(id, .{ .font_size = fonts[0], .root_font_size = fonts[1] }, null) orelse return null };
             },
         };
         if (lin.em != 0 or lin.rem != 0) {
             const fonts = (try ctx.fontSizes()) orelse return null;
-            lin = .{ .px = lin.lengthPx(fonts[0], fonts[1]), .percentage = lin.percentage };
+            lin = .{ .px = lin.lengthPx(.{ .font_size = fonts[0], .root_font_size = fonts[1] }), .percentage = lin.percentage };
         }
         if (std.math.isNan(lin.px)) return null;
         const px = calc.clampPx(lin.px);

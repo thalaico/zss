@@ -192,6 +192,7 @@ extern fn hb_ot_var_find_axis_info(face: ?*hb.hb_face_t, axis_tag: hb.hb_tag_t, 
 // hb-ot-metrics.h: the `MVAR` delta of a metric at the font's variations, in font units.
 extern fn hb_ot_metrics_get_variation(font: ?*hb.hb_font_t, metrics_tag: hb.hb_tag_t) f32;
 const xhgt_tag: hb.hb_tag_t = (@as(u32, 'x') << 24) | (@as(u32, 'h') << 16) | (@as(u32, 'g') << 8) | 't';
+const cpht_tag: hb.hb_tag_t = (@as(u32, 'c') << 24) | (@as(u32, 'p') << 16) | (@as(u32, 'h') << 8) | 't';
 const os2_tag: hb.hb_tag_t = (@as(u32, 'O') << 24) | (@as(u32, 'S') << 16) | (@as(u32, '/') << 8) | '2';
 
 /// `sxHeight` of the font file's OS/2 table (version 2 and later), or 0.
@@ -202,6 +203,16 @@ fn fileXHeight(font: *hb.hb_font_t) i32 {
     const data: [*]const u8 = @ptrCast(hb.hb_blob_get_data(blob, &len) orelse return 0);
     if (len < 88 or std.mem.readInt(u16, data[0..2], .big) < 2) return 0;
     return std.mem.readInt(i16, data[86..88], .big);
+}
+
+/// `sCapHeight` of the font file's OS/2 table (version 2 and later), or 0.
+fn fileCapHeight(font: *hb.hb_font_t) i32 {
+    const blob = hb.hb_face_reference_table(hb.hb_font_get_face(font), os2_tag);
+    defer hb.hb_blob_destroy(blob);
+    var len: c_uint = 0;
+    const data: [*]const u8 = @ptrCast(hb.hb_blob_get_data(blob, &len) orelse return 0);
+    if (len < 90 or std.mem.readInt(u16, data[0..2], .big) < 2) return 0;
+    return std.mem.readInt(i16, data[88..90], .big);
 }
 
 // ftmm.h, declared here (the HarfBuzz imports include only FT_FREETYPE_H).
@@ -1126,6 +1137,9 @@ pub const LineMetrics = struct {
     descent: f32 = 0,
     line_gap: f32 = 0,
     x_height: f32 = 0,
+    /// The cap height (OS/2 `sCapHeight` with the `MVAR` delta, else the top of
+    /// "H"; 0 when neither is known). Not rounded.
+    cap_height: f32 = 0,
 };
 
 ///
@@ -1147,6 +1161,7 @@ pub fn lineMetrics(fonts: *const Fonts, handle: Handle, font_size_px: f32, chain
     const face = entry.ft_face;
     if (face.*.units_per_EM == 0) return .{};
     var x_height_units: i32 = fileXHeight(entry.hb_font);
+    var cap_height_units: i32 = fileCapHeight(entry.hb_font);
     if (face.*.face_flags & hb.FT_FACE_FLAG_MULTIPLE_MASTERS != 0) {
         var fixed: [16]hb.FT_Fixed = undefined;
         var n: usize = 0;
@@ -1158,6 +1173,7 @@ pub fn lineMetrics(fonts: *const Fonts, handle: Handle, font_size_px: f32, chain
             // HarfBuzz's normalized coordinates are 2.14, FreeType's 16.16.
             for (0..n) |i| fixed[i] = @as(hb.FT_Fixed, coords[i]) << 2;
             if (x_height_units > 0) x_height_units += @intFromFloat(@floor(hb_ot_metrics_get_variation(choice.hb_font, xhgt_tag) + 0.5));
+            if (cap_height_units > 0) cap_height_units += @intFromFloat(@floor(hb_ot_metrics_get_variation(choice.hb_font, cpht_tag) + 0.5));
         };
         _ = FT_Set_Var_Blend_Coordinates(face, @intCast(n), if (n == 0) null else &fixed);
     }
@@ -1169,12 +1185,108 @@ pub fn lineMetrics(fonts: *const Fonts, handle: Handle, font_size_px: f32, chain
             x_height_units = @intCast(face.*.glyph.*.metrics.horiBearingY);
         }
     }
+    if (cap_height_units <= 0) {
+        const h_index = hb.FT_Get_Char_Index(face, 'H');
+        if (h_index != 0 and hb.FT_Load_Glyph(face, h_index, hb.FT_LOAD_NO_SCALE) == 0) {
+            cap_height_units = @intCast(face.*.glyph.*.metrics.horiBearingY);
+        }
+    }
     return .{
         .ascent = @round(@as(f32, @floatFromInt(face.*.ascender)) * scale),
         .descent = @round(@as(f32, @floatFromInt(-face.*.descender)) * scale),
         .line_gap = @round(@as(f32, @floatFromInt(@max(0, line_gap))) * scale),
         .x_height = @as(f32, @floatFromInt(x_height_units)) * scale,
+        .cap_height = @as(f32, @floatFromInt(@max(0, cap_height_units))) * scale,
     };
+}
+
+/// The font metrics of CSS Values 4 §6.1.1 for text in `chain` at `font_size_px`, in
+/// px: `ex` and `cap` of the first available font (`handle`, as `lineMetrics`), `ch`
+/// the advance measure of "0" in the face that renders it, `ic` that of U+6C34 in the
+/// first available font. The
+/// spec's fallbacks where a measure is not known: 0.5em (`ex`, `ch`), the ascent
+/// (`cap`), 1em (`ic`). Advances are unhinted, at the size truncated to 26.6 (Chromium
+/// measured: 16px Liberation Sans gives 1ch = 1139 / 2048 × 16 px).
+pub const UnitMetrics = struct {
+    ex: f32,
+    cap: f32,
+    ch: f32,
+    ic: f32,
+    /// `line-height: normal`: ascent + descent + line gap, each rounded (`lineMetrics`).
+    normal_line_height: f32,
+};
+
+pub fn unitMetrics(fonts: *const Fonts, handle: Handle, font_size_px: f32, chain: []const types.FontFamily, weight: types.FontWeight, style: types.FontStyle) UnitMetrics {
+    const m = fonts.lineMetrics(handle, font_size_px, chain, weight, style);
+    var x_height = m.x_height;
+    var cap_height = m.cap_height;
+    // A font without OS/2 `sxHeight` / `sCapHeight` (version < 2: DejaVu Sans Mono):
+    // Skia measures the hinted outline of "x" / "H" (`getCBoxForLetter`, the system
+    // font's light hinting), whole pixels — Chromium measured: 16px DejaVu Sans Mono
+    // has 1ex = 9px, 1cap = 12px where the outlines say 8.75 and 11.66.
+    if (fonts.entryFor(handle)) |entry| {
+        if (fileXHeight(entry.hb_font) <= 0) if (hintedLetterTop(entry.ft_face, font_size_px, 'x')) |top| {
+            x_height = top;
+        };
+        if (fileCapHeight(entry.hb_font) <= 0) if (hintedLetterTop(entry.ft_face, font_size_px, 'H')) |top| {
+            cap_height = top;
+        };
+    }
+    return .{
+        .ex = if (x_height > 0) x_height else font_size_px / 2,
+        .cap = if (cap_height > 0) cap_height else m.ascent,
+        .ch = fonts.advanceOf(handle, font_size_px, chain, weight, style, '0') orelse font_size_px / 2,
+        // Blink takes U+6C34 from the primary font only (Chromium measured: Arial has
+        // none and 1ic is 1em though a CJK face here has it).
+        .ic = if (fonts.entryFor(handle)) |entry| (if (hb.FT_Get_Char_Index(entry.ft_face, 0x6C34) != 0) fonts.advanceOf(handle, font_size_px, chain, weight, style, 0x6C34) else null) orelse font_size_px else font_size_px,
+        .normal_line_height = m.ascent + m.descent + m.line_gap,
+    };
+}
+
+/// The top of the outline of `cp` at `size_px` hinted for the light target, in px (a
+/// size object of its own: the face's active size is left as it was); null for a face
+/// without outlines or the glyph.
+fn hintedLetterTop(face: FT_Face, size_px: f32, cp: u21) ?f32 {
+    if (face.*.face_flags & hb.FT_FACE_FLAG_SCALABLE == 0) return null;
+    const index = hb.FT_Get_Char_Index(face, cp);
+    if (index == 0) return null;
+    const previous = face.*.size;
+    var size: hb.FT_Size = undefined;
+    if (FT_New_Size(face, &size) != 0) return null;
+    defer {
+        _ = FT_Activate_Size(previous);
+        _ = FT_Done_Size(size);
+    }
+    if (FT_Activate_Size(size) != 0) return null;
+    const size_26_6: hb.FT_F26Dot6 = @intFromFloat(std.math.clamp(size_px * 64.0, 1, 1 << 24));
+    if (hb.FT_Set_Char_Size(face, 0, size_26_6, 0, 0) != 0) return null;
+    if (hb.FT_Load_Glyph(face, index, Hinting.light.loadFlags()) != 0) return null;
+    return @as(f32, @floatFromInt(face.*.glyph.*.metrics.horiBearingY)) / 64.0;
+}
+
+/// The unhinted advance of `cp` in px in the face of `chain` that renders it, at its
+/// weight's instance; null when no face has it.
+fn advanceOf(fonts: *const Fonts, handle: Handle, font_size_px: f32, chain: []const types.FontFamily, weight: types.FontWeight, style: types.FontStyle, cp: u21) ?f32 {
+    const choice = fonts.faceFor(chain, handle, weight, style, cp, 0) orelse return null;
+    const face = choice.ft_face;
+    if (face.*.units_per_EM == 0) return null;
+    const index = hb.FT_Get_Char_Index(face, cp);
+    if (index == 0) return null;
+    if (face.*.face_flags & hb.FT_FACE_FLAG_MULTIPLE_MASTERS != 0) {
+        setWeightVariation(choice.hb_font, choice.wght);
+        var fixed: [16]hb.FT_Fixed = undefined;
+        var len: c_uint = 0;
+        const coords = hb.hb_font_get_var_coords_normalized(choice.hb_font, &len);
+        const n = @min(len, fixed.len);
+        for (0..n) |i| fixed[i] = @as(hb.FT_Fixed, coords[i]) << 2;
+        _ = FT_Set_Var_Blend_Coordinates(face, @intCast(n), if (n == 0) null else &fixed);
+    }
+    if (hb.FT_Load_Glyph(face, index, hb.FT_LOAD_NO_SCALE) != 0) return null;
+    // At the size truncated to 26.6, as text advances (`linearAdvance`; Chromium
+    // measured: 13.3333px Liberation Sans has 10ch = 74.1094px, the advance at 853/64 px).
+    const size_26_6 = @floor(font_size_px * 64.0) / 64.0;
+    const scale = size_26_6 / @as(f32, @floatFromInt(face.*.units_per_EM));
+    return @as(f32, @floatFromInt(face.*.glyph.*.advance.x)) * scale;
 }
 
 /// The ascent, descent and line gap of `face` at `font_size_px`, each rounded to whole

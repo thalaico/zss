@@ -47,7 +47,7 @@ pub fn positivePercentage(value: types.Percentage, unit: Unit) Unit {
 /// null (indefinite).
 pub fn calc(env: *const zss.Environment, value: types.Calc, base: ?Unit) ?Unit {
     const base_px: ?f32 = if (base) |b| @as(f32, @floatFromInt(b)) / units_per_pixel else null;
-    const px = env.calc.eval(value.id, value.font_size, value.root_font_size, base_px) orelse return null;
+    const px = env.calc.evalCalc(value, base_px) orelse return null;
     // Blink: `LayoutUnit(float)` of the calculated value — truncated.
     return zss.math.unitsFromFloat(zss.values.calc.clampPx(px) * units_per_pixel);
 }
@@ -56,13 +56,13 @@ pub fn calc(env: *const zss.Environment, value: types.Calc, base: ?Unit) ?Unit {
 /// clamped to zero (CSS Values 4 §10.12).
 /// The length of one axis of `contain-intrinsic-size` in px (CSS Sizing 4 §5.2), null for
 /// `none`; font-relative units against the element's (root's) font size.
-pub fn containIntrinsicPx(env: *const zss.Environment, value: types.ContainIntrinsicSize.Value, font_size_px: f32, root_font_size_px: f32) ?f32 {
+pub fn containIntrinsicPx(env: *const zss.Environment, value: types.ContainIntrinsicSize.Value, font: types.FontBasis) ?f32 {
     return switch (value) {
         .none => null,
         .px => |v| @max(0, v),
-        .em => |v| @max(0, v * font_size_px),
-        .rem => |v| @max(0, v * root_font_size_px),
-        .calc => |c| @max(0, env.calc.eval(c.id, font_size_px, root_font_size_px, null) orelse 0),
+        .em => |v| @max(0, v * font.font_size),
+        .rem => |v| @max(0, v * font.root_font_size),
+        .calc => |c| @max(0, env.calc.evalCalc(font.calc(c), null) orelse 0),
     };
 }
 
@@ -77,16 +77,16 @@ pub fn calcHasPercentage(env: *const zss.Environment, value: types.Calc) bool {
 
 /// The used `row-gap` / `column-gap` (CSS Box Alignment 3 §8.1): a percentage is of
 /// the container's content box in that axis, and zero while that is indefinite.
-pub fn gap(env: *const zss.Environment, value: types.Gap, font_size_px: f32, root_font_size_px: f32, base: ?Unit) Unit {
+pub fn gap(env: *const zss.Environment, value: types.Gap, font: types.FontBasis, base: ?Unit) Unit {
     return switch (value) {
         .normal => 0,
         .px => |v| positiveLength(.px, v),
-        .em => |v| positiveLength(.px, v * font_size_px),
-        .rem => |v| positiveLength(.px, v * root_font_size_px),
+        .em => |v| positiveLength(.px, v * font.font_size),
+        .rem => |v| positiveLength(.px, v * font.root_font_size),
         .percentage => |p| if (base) |b| positivePercentage(p, b) else 0,
         .calc => |c| blk: {
             if (base == null and calcHasPercentage(env, c)) break :blk 0;
-            break :blk positiveCalc(env, .{ .id = c.id, .font_size = font_size_px, .root_font_size = root_font_size_px }, base) orelse 0;
+            break :blk positiveCalc(env, font.calc(c), base) orelse 0;
         },
     };
 }
@@ -103,6 +103,17 @@ pub fn borderWidth(comptime thickness: std.meta.Tag(types.BorderWidth)) f32 {
         .thick => 5,
         else => @compileError("invalid value"),
     };
+}
+
+/// A border width "snapped as a border width" (CSS Values 4 §7.5, the computed
+/// value of `border-*-width`, CSS Backgrounds 3 §3.3): a width between 0 and one
+/// device pixel becomes one, a larger one is floored to whole device pixels. The
+/// device pixel is 1px here (devicePixelRatio 1). Chromium measured: 0.5px,
+/// 0.02px and 1.5px are 1px, 2.7px is 2px.
+pub fn snapBorderWidth(px: f32) f32 {
+    if (!(px > 0)) return px;
+    if (px < 1) return 1;
+    return @floor(px);
 }
 
 pub fn borderWidthMultiplier(border_style: types.BorderStyle) f32 {
@@ -364,10 +375,10 @@ fn radiusValue(env: *const zss.Environment, radius: types.LengthPercentage) BoxT
         .calc => |c| blk: {
             if (env.calc.linearOf(c.id)) |l| break :blk .{
                 // Blink `LayoutUnit(float)` of the length part; clamped at use.
-                .units = zss.math.unitsFromFloat(zss.values.calc.clampPx(l.lengthPx(c.font_size, c.root_font_size)) * units_per_pixel),
+                .units = zss.math.unitsFromFloat(zss.values.calc.clampPx(l.lengthPx(env.calc.basisOf(c))) * units_per_pixel),
                 .percentage = l.percentage,
             };
-            const px = env.calc.eval(c.id, c.font_size, c.root_font_size, null) orelse break :blk .{};
+            const px = env.calc.evalCalc(c, null) orelse break :blk .{};
             break :blk .{ .units = positiveLength(.px, px) };
         },
         // Computed values: StyleComputer.computedBorderRadii.

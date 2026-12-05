@@ -385,8 +385,21 @@ fn genericLength(ctx: *const Context, comptime Type: type, index: Ast.Index) ?Ty
         // (for types that support deferred em; others convert eagerly).
         .em => if (@hasField(Type, "em")) .{ .em = number } else .{ .px = number * ctx.font_size_px },
         .rem => if (@hasField(Type, "rem")) .{ .rem = number } else .{ .px = number * 16.0 },
-        else => .{ .px = absLength(ctx, unit, number) },
+        else => if (zss.values.calc.Metric.ofUnit(unit)) |m| return metricLength(ctx, Type, m, number) else .{ .px = absLength(ctx, unit, number) orelse return null },
     };
+}
+
+/// A length in `ex`, `cap`, `ch`, `ic`, `lh` or a root variant (CSS Values 4 §6.1.1): a
+/// math-function value of one term, computed against the element's font metrics. A type
+/// that takes no math function takes none of these units.
+fn metricLength(ctx: *const Context, comptime Type: type, metric: zss.values.calc.Metric, number: f32) ?Type {
+    if (!@hasField(Type, "calc")) return null;
+    const env = ctx.env orelse return null;
+    var linear: zss.values.calc.Linear = .{};
+    linear.metric[@intFromEnum(metric)] = number;
+    env.calc.ensureMetricsStore(env.allocator) catch return null;
+    const id = env.calc.addLinear(env.allocator, linear) catch return null;
+    return .{ .calc = .{ .id = id, .font_size = 0, .root_font_size = 0, .metrics = .pending } };
 }
 
 fn genericPercentage(ctx: *const Context, comptime Type: type, index: Ast.Index) ?Type {
@@ -447,8 +460,9 @@ pub fn integerValue(ctx: *Context) ?i32 {
 // Spec: CSS 2.2
 // <length>
 /// A length in an absolute or viewport unit, in px.
-fn absLength(ctx: *const Context, unit: zss.syntax.Token.Unit, number: f32) f32 {
-    return zss.values.calc.absoluteLengthPx(unit, number, ctx.viewport_width_px, ctx.viewport_height_px).?;
+/// The px of an absolute or viewport length; null for a font-relative unit.
+fn absLength(ctx: *const Context, unit: zss.syntax.Token.Unit, number: f32) ?f32 {
+    return zss.values.calc.absoluteLengthPx(unit, number, ctx.viewport_width_px, ctx.viewport_height_px);
 }
 
 pub fn length(ctx: *Context, comptime Type: type) ?Type {
@@ -509,7 +523,7 @@ fn mathFunction(ctx: *Context, comptime Type: type, index: Ast.Index, percentage
         .viewport_height_px = ctx.viewport_height_px,
     }) catch return null) orelse return null;
     switch (value) {
-        .linear => |l| {
+        .linear => |l| if (!l.hasMetrics()) {
             if (l.em == 0 and l.rem == 0 and l.percentage == 0) return .{ .px = zss.values.calc.clampPx(l.px) };
             if (l.px == 0 and l.rem == 0 and l.percentage == 0) {
                 if (@hasField(Type, "em")) return .{ .em = l.em };
@@ -528,7 +542,9 @@ fn mathFunction(ctx: *Context, comptime Type: type, index: Ast.Index, percentage
         .node => |id| id,
         .linear => |l| env.calc.addLinear(env.allocator, l) catch return null,
     };
-    return .{ .calc = .{ .id = id, .font_size = 0, .root_font_size = 0 } };
+    const metrics: zss.values.calc.MetricsRef = if (env.calc.hasMetrics(id)) .pending else .none;
+    if (metrics == .pending) env.calc.ensureMetricsStore(env.allocator) catch return null;
+    return .{ .calc = .{ .id = id, .font_size = 0, .root_font_size = 0, .metrics = metrics } };
 }
 
 // Spec: CSS 2.2
@@ -1301,7 +1317,8 @@ pub fn flexBasis(ctx: *Context) ?types.FlexBasis {
     }
     // `<'width'>`: the `<box-size>` keywords (CSS Sizing 3 §3.2).
     if (boxSizeKeyword(ctx, types.FlexBasis)) |value| return value;
-    if (mathLengthPercentage(ctx, types.LengthPercentage)) |value| switch (value) {
+    // A math function, or a length in any unit (`ex`, `ch`, … become math functions).
+    if (mathLengthPercentage(ctx, types.LengthPercentage) orelse length(ctx, types.LengthPercentage)) |value| switch (value) {
         .px => |v| return .{ .px = v },
         .em => |v| return .{ .em = v },
         .rem => |v| return .{ .rem = v },
@@ -1560,7 +1577,7 @@ pub fn fontSize(ctx: *Context) ?types.FontSize {
                 .px => .{ .px = number },
                 .em => .{ .em = number },
                 .rem => .{ .rem = number },
-                else => .{ .px = absLength(ctx, unit, number) },
+                else => .{ .px = absLength(ctx, unit, number) orelse break :blk null },
             };
         },
         .token_integer => blk: {
@@ -2158,7 +2175,7 @@ fn parseLength(ctx: *Context) ?types.Length {
             return switch (unit) {
                 .em => .{ .em = number },
                 .rem => .{ .rem = number },
-                else => .{ .px = absLength(ctx, unit, number) },
+                else => .{ .px = absLength(ctx, unit, number) orelse return null },
             };
         },
         .token_integer => {
@@ -2464,8 +2481,9 @@ test "value parsers" {
     try ns.expectValue(zIndex, "42", .{ .integer = 42 });
     try ns.expectValue(zIndex, "-42", .{ .integer = -42 });
     try ns.expectValue(zIndex, "auto", .auto);
-    try ns.expectValue(zIndex, "9999999999999999", null);
-    try ns.expectValue(zIndex, "-9999999999999999", null);
+    // An <integer> past i32 is clamped (CSS Syntax 3 §4.3.12, Chromium).
+    try ns.expectValue(zIndex, "9999999999999999", .{ .integer = std.math.maxInt(i32) });
+    try ns.expectValue(zIndex, "-9999999999999999", .{ .integer = std.math.minInt(i32) });
 
     try ns.expectValue(ns.lengthPercentage, "5px", .{ .px = 5 });
     try ns.expectValue(ns.lengthPercentage, "5%", .{ .percentage = 0.05 });

@@ -864,9 +864,12 @@ fn mathLength(allocator: Allocator, text: []const u8, basis: LengthBasis) ?f32 {
         .viewport_width_px = basis.viewport_width_px,
         .viewport_height_px = basis.viewport_height_px,
     }) catch return null) orelse return null;
+    // `ex`, `ch`, `cap`, `ic`, `lh` would take the initial font's metrics
+    // (Media Queries 4 §1.3): not done, the value is unknown.
+    const font: calc.Basis = .{ .font_size = basis.em_px, .root_font_size = basis.rem_px };
     return switch (value) {
-        .linear => |linear| linear.eval(basis.em_px, basis.rem_px, null),
-        .node => |id| table.eval(id, basis.em_px, basis.rem_px, null),
+        .linear => |linear| if (linear.hasMetrics()) null else linear.eval(font, null),
+        .node => |id| if (table.hasMetrics(id)) null else table.eval(id, font, null),
     };
 }
 
