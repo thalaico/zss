@@ -1354,7 +1354,7 @@ pub fn textWrapMode(ctx: *Context) ?types.TextWrapMode {
 }
 
 pub fn textWrapStyle(ctx: *Context) ?types.TextWrapStyle {
-    return keyword(ctx, types.TextWrapStyle, &.{ .{ "auto", .auto }, .{ "stable", .stable } });
+    return keyword(ctx, types.TextWrapStyle, &.{ .{ "auto", .auto }, .{ "balance", .balance }, .{ "stable", .stable }, .{ "pretty", .pretty } });
 }
 
 /// CSS Text 4 §3 `white-space`: `normal | pre | pre-wrap | pre-line | nowrap` or

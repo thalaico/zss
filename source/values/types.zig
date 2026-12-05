@@ -555,8 +555,10 @@ pub const WhiteSpaceCollapse = enum { collapse, preserve, preserve_breaks };
 pub const TextWrapMode = enum { wrap, nowrap };
 
 /// CSS Text 4 §6.2 `text-wrap-style`. `stable` wraps as `auto` (greedy, each line
-/// on its own — what the spec asks of it). NOT DONE: `balance`, `pretty` (rejected).
-pub const TextWrapStyle = enum { auto, stable };
+/// on its own — what the spec asks of it); `balance` and `pretty` choose their breaks
+/// as Blink does (`Layout/inline.zig planBreaks`: its score line breaker and, for
+/// `balance`, its bisection of the available width).
+pub const TextWrapStyle = enum { auto, balance, stable, pretty };
 
 /// The two white-space longhands of an element (CSS Text 4 §3: `white-space` is
 /// their shorthand), with what layout asks of them.

@@ -799,6 +799,9 @@ pub const InlineFormattingContext = struct {
     font_runs: ArrayListUnmanaged(FontRun) = .{},
     text_decoration: values.types.TextDecoration = .none,
     text_align: values.types.TextAlign = .start,
+    /// The block container's `text-wrap-style` (CSS Text 4 §6.2: it applies to block
+    /// containers, and line breaking reads it from there, as Blink does).
+    text_wrap_style: values.types.TextWrapStyle = .auto,
     line_height: values.types.LineHeight = .normal,
     ascender: math.Unit = undefined,
     /// This is a positive value.

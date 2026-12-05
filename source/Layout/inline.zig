@@ -97,6 +97,7 @@ pub fn beginMode(box_gen: *BoxGen, size_mode: SizeMode, containing_block_size: C
                 ifc.overflow_wrap = font_specified.overflow_wrap;
                 ifc.text_decoration = font_specified.text_decoration;
                 ifc.text_align = font_specified.text_align;
+                ifc.text_wrap_style = font_specified.text_wrap_style;
                 ifc.line_height = font_specified.line_height;
             }
             if (bgc.color) |color_specified| {
@@ -2471,6 +2472,10 @@ const IFCLineSplitState = struct {
     line_start_boxes: std.ArrayListUnmanaged(Ifc.Size) = .{},
     /// No content yet on the current line (collapsible spaces here are removed).
     at_line_start: bool = true,
+    /// A dry run (`planBreaks`) records every line it ends here.
+    record: ?*std.ArrayListUnmanaged(LineRecord) = null,
+    /// The line being ended ends at a forced break.
+    ending_forced: bool = false,
 
     const InlineBlockInfo = struct {
         offset: *zss.math.Vector,
@@ -2597,6 +2602,14 @@ const IFCLineSplitState = struct {
             else => 0,
         };
         self.line_box.align_shift = shift;
+        if (!phantom) if (self.record) |r| try r.append(self.allocator, .{
+            .start = self.line_box.elements[0],
+            .end = self.line_box.elements[1],
+            .width = self.cursor -| self.line_box.x_offset,
+            .available = right -| self.line_box.x_offset,
+            .forced = self.ending_forced,
+        });
+        self.ending_forced = false;
 
         for (blocks) |info| {
             if (info.at >= self.line_box.elements[1]) continue;
@@ -2650,6 +2663,353 @@ const IFCLineSplitState = struct {
         }
     }
 };
+
+/// A line a dry run of the line splitter ended (`planBreaks`).
+const LineRecord = struct {
+    /// Its glyphs [start, end): a line that ends softly ends after glyph `end - 1`.
+    start: usize,
+    end: usize,
+    /// Its content's width, hanging spaces left out (CSS Text 3 §4.1.2).
+    width: Unit,
+    /// The width it had to fit in.
+    available: Unit,
+    /// It ends at a forced break.
+    forced: bool,
+};
+
+/// Breaks chosen before line breaking: a line that starts inside a glyph range
+/// [from, to) of `ranges` ends after a glyph of `ends` (sorted) or at a forced
+/// break, never because its content overflows it.
+const BreakPlan = struct {
+    ranges: []const [2]usize = &.{},
+    ends: []const usize = &.{},
+
+    fn decides(p: BreakPlan, i: usize) bool {
+        for (p.ranges) |r| if (i >= r[0] and i < r[1]) return true;
+        return false;
+    }
+
+    fn endsAfter(p: BreakPlan, i: usize) bool {
+        if (p.ends.len == 0) return false;
+        const order = struct {
+            fn f(key: usize, item: usize) std.math.Order {
+                return std.math.order(key, item);
+            }
+        }.f;
+        return std.sort.binarySearch(usize, p.ends, i, order) != null;
+    }
+};
+
+const Plan = struct {
+    ranges: std.ArrayListUnmanaged([2]usize) = .{},
+    ends: std.ArrayListUnmanaged(usize) = .{},
+
+    fn deinit(p: *Plan, allocator: Allocator) void {
+        p.ranges.deinit(allocator);
+        p.ends.deinit(allocator);
+    }
+
+    fn view(p: *const Plan) BreakPlan {
+        return .{ .ranges = p.ranges.items, .ends = p.ends.items };
+    }
+};
+
+/// Lines `text-wrap-style: balance` balances: Blink's `kMaxLinesForBalance`; `pretty`
+/// optimizes the last `kMaxLinesForOptimal` lines of a paragraph.
+const max_lines_balance = 6;
+const max_lines_pretty = 4;
+
+/// CSS Text 4 §6.2 leaves the choice of breaks under `balance` and `pretty` to the
+/// UA; these are Blink's, ported (third_party/blink/renderer/core/layout/inline:
+/// `score_line_breaker.cc`, `paragraph_line_breaker.cc`, `inline_layout_algorithm.cc`
+/// `LineBreakStrategy`). Fills `plan` and returns true when some lines take other
+/// breaks than the greedy ones.
+///
+/// `balance`: the first paragraph (up to the first forced break), when it has 2 to 6
+/// greedy lines and none overflows, takes the breaks of the score line breaker (a
+/// least-squares fit of the lines' slack, with a penalty per line and against a
+/// last line of one word — `scoreBreaks`) when they give as many lines as the
+/// greedy breaks; otherwise the whole IFC, when it has 2 to 6 lines and none
+/// overflows, is broken greedily at the narrowest width (to 1 px) that keeps its
+/// line count (`bisectWidth`). `text-align` still aligns in the full width.
+/// `pretty`: in each paragraph whose last line is shorter than a third of the line
+/// and holds no break opportunity, the last 4 lines (or fewer) take the score line
+/// breaker's breaks — the last line scored by its penalty only.
+///
+/// NOT DONE (as in Blink these leave the lines greedy): IFCs beside floats; tabs.
+/// NOT FOLLOWED: Blink's `EstimateNumLines` pre-check before bisection (it only
+/// declines paragraphs whose text is long for 12 lines of spaces).
+fn planBreaks(layout: *Layout, subtree: Subtree.View, ifc: *Ifc, max: Unit, plan: *Plan) !bool {
+    const allocator = layout.allocator;
+    if (max <= 0) return false;
+    const g = ifc.glyphs.slice();
+    var paras: std.ArrayListUnmanaged([2]usize) = .{};
+    defer paras.deinit(allocator);
+    {
+        var start: usize = 2;
+        var i: usize = 2;
+        while (i < g.len) : (i += 1) {
+            if (g.items(.index)[i] != 0) continue;
+            switch (Ifc.Special.decode(g.items(.index)[i + 1]).kind) {
+                // A tab's advance depends on where its line starts.
+                .Tab => return false,
+                .LineBreak => {
+                    try paras.append(allocator, .{ start, i });
+                    start = i + 2;
+                },
+                else => {},
+            }
+            i += 1;
+        }
+        try paras.append(allocator, .{ start, g.len });
+    }
+
+    var lines: std.ArrayListUnmanaged(LineRecord) = .{};
+    defer lines.deinit(allocator);
+    try dryRun(layout, subtree, ifc, max, &lines);
+    var cands: std.ArrayListUnmanaged(Candidate) = .{};
+    defer cands.deinit(allocator);
+    const justified = ifc.text_align == .justify;
+
+    if (ifc.text_wrap_style == .balance) {
+        const n0 = linesOfParagraph(lines.items, paras.items, 0);
+        const first = lines.items[n0[0]..n0[1]];
+        if (first.len >= 2 and first.len <= max_lines_balance and !anyOverflow(first)) {
+            try collectCandidates(allocator, ifc, paras.items[0][0], paras.items[0][1], &cands);
+            if (try scoreBreaks(allocator, cands.items, first.len, max, ifc.font_size, justified, true, &plan.ends)) {
+                try plan.ranges.append(allocator, paras.items[0]);
+                return true;
+            }
+        }
+        return bisectWidth(layout, subtree, ifc, max, lines.items, plan);
+    }
+
+    for (paras.items, 0..) |para, k| {
+        const range = linesOfParagraph(lines.items, paras.items, k);
+        const para_lines = lines.items[range[0]..range[1]];
+        if (para_lines.len <= 1 or anyOverflow(para_lines)) continue;
+        // Blink `ShouldOptimize`: a short last line that cannot be broken.
+        const last = para_lines[para_lines.len - 1];
+        if (!(last.width < @divTrunc(last.available, 3) and !canBreakInside(ifc, last))) continue;
+        const window = para_lines[para_lines.len - @min(para_lines.len, max_lines_pretty) ..];
+        try collectCandidates(allocator, ifc, window[0].start, para[1], &cands);
+        const mark = plan.ends.items.len;
+        if (try scoreBreaks(allocator, cands.items, window.len, max, ifc.font_size, justified, false, &plan.ends)) {
+            try plan.ranges.append(allocator, .{ window[0].start, para[1] });
+        } else plan.ends.shrinkRetainingCapacity(mark);
+    }
+    return plan.ranges.items.len > 0;
+}
+
+/// Splits the IFC's lines at `width` without keeping them.
+fn dryRun(layout: *Layout, subtree: Subtree.View, ifc: *Ifc, width: Unit, lines: *std.ArrayListUnmanaged(LineRecord)) !void {
+    lines.clearRetainingCapacity();
+    const base = ifc.line_boxes.items.len;
+    defer ifc.line_boxes.shrinkRetainingCapacity(base);
+    _ = try splitLines(layout, subtree, ifc, width, null, .{}, lines);
+}
+
+/// The lines [first, end) of paragraph `k` (the paragraph a line starts in).
+fn linesOfParagraph(lines: []const LineRecord, paras: []const [2]usize, k: usize) [2]usize {
+    var first: usize = lines.len;
+    var end: usize = lines.len;
+    for (lines, 0..) |line, i| {
+        var p: usize = 0;
+        while (p + 1 < paras.len and paras[p + 1][0] <= line.start) p += 1;
+        if (p == k and first == lines.len) first = i;
+        if (p > k) {
+            end = i;
+            break;
+        }
+    }
+    if (first > end) first = end;
+    return .{ first, end };
+}
+
+fn anyOverflow(lines: []const LineRecord) bool {
+    for (lines) |line| if (line.width > line.available) return true;
+    return false;
+}
+
+/// Blink `LineBreaker::CanBreakInside(line)`: a soft wrap opportunity before the
+/// line's last content.
+fn canBreakInside(ifc: *const Ifc, line: LineRecord) bool {
+    const g = ifc.glyphs.slice();
+    var last: ?usize = null;
+    var i = line.start;
+    while (i < line.end) : (i += 1) {
+        if (g.items(.index)[i] == 0) {
+            i += 1;
+            if (!transparentSpecial(Ifc.Special.decode(g.items(.index)[i]).kind)) last = i;
+        } else if (spaceAt(ifc, i) == null) last = i;
+    }
+    const l = last orelse return false;
+    i = line.start;
+    while (i < l) : (i += 1) if (isBreakAfter(ifc, i)) return true;
+    return false;
+}
+
+fn transparentSpecial(kind: Ifc.Special.Kind) bool {
+    return switch (kind) {
+        .BoxStart, .BoxEnd, .OutOfFlowInline, .OutOfFlowBlock, .LineBreak => true,
+        else => false,
+    };
+}
+
+/// Blink `LineBreakCandidate`: a place a line may end. Positions are px from the
+/// start of the text the candidates cover.
+const Candidate = struct {
+    /// The line ends after this glyph.
+    glyph: usize,
+    /// Where the next line starts if it ends here (after the spaces that hang).
+    no_break: f32,
+    /// Where the line's content ends if it ends here (spaces left out).
+    if_break: f32,
+    penalty: f32 = 0,
+};
+
+/// The break candidates of the glyphs [from, to): a sentinel at the start, every
+/// soft wrap opportunity before the last content, and the end.
+fn collectCandidates(allocator: Allocator, ifc: *const Ifc, from: usize, to: usize, out: *std.ArrayListUnmanaged(Candidate)) !void {
+    out.clearRetainingCapacity();
+    try out.append(allocator, .{ .glyph = from, .no_break = 0, .if_break = 0 });
+    const g = ifc.glyphs.slice();
+    const px = struct {
+        fn f(u: Unit) f32 {
+            return @as(f32, @floatFromInt(u)) / units_per_pixel_f;
+        }
+    }.f;
+    var pos: Unit = 0;
+    var trail: Unit = 0;
+    var last_content: usize = from;
+    var started = false;
+    var i = from;
+    while (i < to) : (i += 1) {
+        const advance = g.items(.metrics)[i].advance;
+        var transparent = false;
+        var space = false;
+        if (g.items(.index)[i] == 0) {
+            i += 1;
+            transparent = transparentSpecial(Ifc.Special.decode(g.items(.index)[i]).kind);
+        } else space = spaceAt(ifc, i) != null;
+        // Collapsible spaces at the start of the first line are removed (CSS Text 3
+        // §4.1.2).
+        if (space and !started) {
+            if (spaceAt(ifc, i)) |sp| if (sp.collapsible) continue;
+        }
+        pos +|= advance;
+        if (space) {
+            trail +|= advance;
+        } else if (!transparent) {
+            trail = 0;
+            last_content = i;
+            started = true;
+        }
+        if (isBreakAfter(ifc, i)) try out.append(allocator, .{ .glyph = i, .no_break = px(pos), .if_break = px(pos -| trail) });
+    }
+    // An opportunity after the last content is the end.
+    var n = out.items.len;
+    while (n > 1 and out.items[n - 1].glyph >= last_content) n -= 1;
+    out.shrinkRetainingCapacity(n);
+    try out.append(allocator, .{ .glyph = to -| 1, .no_break = px(pos), .if_break = px(pos -| trail) });
+}
+
+const units_per_pixel_f: f32 = @floatFromInt(zss.math.units_per_pixel);
+
+/// Blink `ScoreLineBreaker::Optimize` (`ComputeScores`, `ComputeBreakPoints`, the
+/// penalties of `SetupParameters` — Minikin's): appends to `ends` the glyphs the
+/// chosen lines end after (the last line's end left out) when they are `n_lines`
+/// lines, as the greedy ones. Zoom is 1.
+fn scoreBreaks(allocator: Allocator, cands: []Candidate, n_lines: usize, available: Unit, font_size: f32, justified: bool, balanced: bool, ends: *std.ArrayListUnmanaged(usize)) !bool {
+    // Sentinels at both ends: fewer than three opportunities is nothing to choose.
+    const min_candidates = 3;
+    if (cands.len < min_candidates + 2) return false;
+    // Against typographic orphans: the last opportunity costs more.
+    const orphans_penalty: f32 = 10000;
+    cands[cands.len - 2].penalty += orphans_penalty;
+
+    const width_px = @as(f32, @floatFromInt(@max(available, 0))) / units_per_pixel_f;
+    const width_times_font_size = width_px * font_size;
+    const hyphen_penalty = if (justified) width_times_font_size / 2 else width_times_font_size * 2;
+    const line_penalty: f32 = if (justified) 0 else hyphen_penalty * 2;
+    // `AvailableWidthToFit`: the width plus a layout unit (as `LineBreaker`).
+    const fit = @as(f32, @floatFromInt(available +| 1)) / units_per_pixel_f;
+    const score_infinity = std.math.floatMax(f32);
+    const score_overfull: f32 = 1e12;
+    const last_line_penalty_multiplier: f32 = 4;
+
+    const Score = struct { score: f32, prev: usize, line: usize };
+    const scores = try allocator.alloc(Score, cands.len);
+    defer allocator.free(scores);
+    scores[0] = .{ .score = 0, .prev = 0, .line = 0 };
+    var active: usize = 0;
+    for (1..cands.len) |end| {
+        const end_cand = cands[end];
+        const is_last = end == cands.len - 1;
+        var best = score_infinity;
+        var best_prev: usize = 0;
+        const start_edge = end_cand.if_break - fit;
+        var best_hope: f32 = 0;
+        var start = active;
+        while (start < end) : (start += 1) {
+            const start_score = scores[start].score;
+            if (start_score + best_hope >= best) continue;
+            const delta = cands[start].no_break - start_edge;
+            var width_score: f32 = 0;
+            var additional: f32 = 0;
+            if ((is_last or !justified) and delta < 0) {
+                width_score = score_overfull;
+            } else if (is_last and !balanced) {
+                additional = last_line_penalty_multiplier * cands[start].penalty;
+            } else if (delta < 0) {
+                width_score = score_overfull;
+            } else {
+                width_score = delta * delta;
+            }
+            if (delta < 0) active = start + 1 else best_hope = width_score;
+            const score = start_score + width_score + additional;
+            if (score <= best) {
+                best = score;
+                best_prev = start;
+            }
+        }
+        scores[end] = .{ .score = best + end_cand.penalty + line_penalty, .prev = best_prev, .line = scores[best_prev].line + 1 };
+    }
+    const last = cands.len - 1;
+    if (scores[last].line != n_lines) return false;
+    const mark = ends.items.len;
+    var i = scores[last].prev;
+    while (i > 0) : (i = scores[i].prev) try ends.append(allocator, cands[i].glyph);
+    std.mem.reverse(usize, ends.items[mark..]);
+    return true;
+}
+
+/// Blink `ParagraphLineBreaker::AttemptParagraphBalancing`: the narrowest width,
+/// to 1 px, at which the IFC keeps its greedy line count (2 to 6, none
+/// overflowing); its lines are those of that width.
+fn bisectWidth(layout: *Layout, subtree: Subtree.View, ifc: *Ifc, max: Unit, greedy: []const LineRecord, plan: *Plan) !bool {
+    const allocator = layout.allocator;
+    const n = greedy.len;
+    if (n <= 1 or n > max_lines_balance or anyOverflow(greedy)) return false;
+    var sum: Unit = 0;
+    for (greedy) |line| sum +|= line.width;
+    const average: Unit = @divTrunc(sum, @as(Unit, @intCast(n)));
+    var lower: Unit = @intFromFloat(@round(@as(f32, @floatFromInt(average)) * 0.8));
+    var upper: Unit = max;
+    const epsilon: Unit = zss.math.units_per_pixel;
+    var trial: std.ArrayListUnmanaged(LineRecord) = .{};
+    defer trial.deinit(allocator);
+    while (lower +| epsilon < upper) {
+        const middle = @divTrunc(upper +| lower, 2);
+        try dryRun(layout, subtree, ifc, middle, &trial);
+        if (trial.items.len <= n and !anyOverflow(trial.items)) upper = middle else lower = middle;
+    }
+    if (upper >= max) return false;
+    try dryRun(layout, subtree, ifc, upper, &trial);
+    try plan.ranges.append(allocator, .{ 2, ifc.glyphs.len });
+    for (trial.items[0 .. trial.items.len -| 1]) |line| if (!line.forced) try plan.ends.append(allocator, line.end - 1);
+    return true;
+}
 
 pub const IFCLineSplitResult = struct {
     height: Unit,
@@ -2784,12 +3144,34 @@ fn spaceAt(ifc: *const Ifc, i: usize) ?Ifc.Space {
     return ifc.spaces.items[index];
 }
 
+/// CSS Text 3 §5 / CSS Text 4 §6.2: split an IFC's content into line boxes of
+/// `max_line_box_length`. Lines break greedily (`text-wrap-style: auto | stable`);
+/// under `balance` / `pretty` the breaks of some lines are chosen first
+/// (`planBreaks`).
 pub fn splitIntoLineBoxes(
     layout: *Layout,
     subtree: Subtree.View,
     ifc: *Ifc,
     max_line_box_length: Unit,
     parent_float_ctx: ?flow.FloatContext,
+) !IFCLineSplitResult {
+    if ((ifc.text_wrap_style == .balance or ifc.text_wrap_style == .pretty) and parent_float_ctx == null) {
+        var plan: Plan = .{};
+        defer plan.deinit(layout.allocator);
+        if (try planBreaks(layout, subtree, ifc, max_line_box_length, &plan))
+            return splitLines(layout, subtree, ifc, max_line_box_length, null, plan.view(), null);
+    }
+    return splitLines(layout, subtree, ifc, max_line_box_length, parent_float_ctx, .{}, null);
+}
+
+fn splitLines(
+    layout: *Layout,
+    subtree: Subtree.View,
+    ifc: *Ifc,
+    max_line_box_length: Unit,
+    parent_float_ctx: ?flow.FloatContext,
+    plan: BreakPlan,
+    record: ?*std.ArrayListUnmanaged(LineRecord),
 ) !IFCLineSplitResult {
     assert(max_line_box_length >= 0);
 
@@ -2803,6 +3185,7 @@ pub fn splitIntoLineBoxes(
 
     var s = IFCLineSplitState.init(layout.allocator, top_height, bottom_height);
     defer s.deinit(layout.allocator);
+    s.record = record;
     // Minimum useful inline width: ~one font-em-square. Lines narrower
     // than this trigger the §9.5 line-clear fallback so we don't
     // produce char-per-line columns when a wide float dominates the
@@ -2900,6 +3283,7 @@ pub fn splitIntoLineBoxes(
                         ends += 2;
                     }
                     if (ends != 0) s.line_box.elements[1] += 2 + ends;
+                    s.ending_forced = true;
                     try lines.next(&s, lc, if (ends != 0) 0 else 2, &line_top, &effective_right_mut);
                     overflowing = false;
                     last_break_i = null;
@@ -2941,13 +3325,22 @@ pub fn splitIntoLineBoxes(
         // content that has no advance yet (a zero-width space, an empty atomic
         // inline) is ended as well (Blink, measured).
         const counts = metrics.width > 0 or (metrics.advance > 0 and gi != 0 and spaceAt(ifc, i) == null);
-        if (!overflowing and counts and !(s.cursor > s.line_box.x_offset or line_had_content) and
-            s.cursor +| metrics.advance > effective_right_mut and ifc.overflow_wrap != .break_word)
+        // On a line the plan decides (one that starts in a planned range), content
+        // never ends the line by overflowing it (Blink's `SetBreakAt`: the
+        // available width is "nearly max"). The first line's elements start at the
+        // root inline box's start (glyph 0).
+        const by_width = !plan.decides(@max(s.line_box.elements[0], 2));
+        // Blink `LineBreaker`: content fits in the available width plus one layout
+        // unit (`AvailableWidthToFit`, `LayoutUnit::AddEpsilon`; measured: 9345/64 px
+        // of text stays on a 146px line, 9346/64 does not).
+        const fit_right = effective_right_mut +| 1;
+        if (by_width and !overflowing and counts and !(s.cursor > s.line_box.x_offset or line_had_content) and
+            s.cursor +| metrics.advance > fit_right and ifc.overflow_wrap != .break_word)
         {
             // The line's first content overflows it: the line ends at the next
             // soft wrap opportunity (Blink, measured).
             overflowing = true;
-        } else if (!overflowing and (s.cursor > s.line_box.x_offset or line_had_content) and counts and s.cursor +| metrics.advance > effective_right_mut) {
+        } else if (by_width and !overflowing and (s.cursor > s.line_box.x_offset or line_had_content) and counts and s.cursor +| metrics.advance > fit_right) {
             if (last_break_i != null and last_break_elements_1 > s.line_box.elements[0]) {
                 // End the line at the last soft wrap opportunity and lay
                 // out what follows it again on the next line.
@@ -3008,6 +3401,13 @@ pub fn splitIntoLineBoxes(
         }
 
         s.cursor +|= metrics.advance;
+
+        if (plan.endsAfter(i)) {
+            try lines.next(&s, lc, 0, &line_top, &effective_right_mut);
+            overflowing = false;
+            last_break_i = null;
+            continue;
+        }
 
         if (isBreakAfter(ifc, i)) {
             if (overflowing) {
