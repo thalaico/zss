@@ -1905,6 +1905,7 @@ pub fn verticalAlign(ctx: *Context) ?types.VerticalAlign {
         .{ "top", .top },
         .{ "middle", .middle },
         .{ "bottom", .bottom },
+        .{ "-webkit-baseline-middle", .baseline_middle },
     }) orelse lengthPercentage(ctx, types.VerticalAlign);
 }
 

@@ -1342,6 +1342,10 @@ pub const VerticalAlign = union(enum) {
     middle,
     top,
     bottom,
+    /// `-webkit-baseline-middle` (Blink, WebKit; HTML §15.4.3 maps `align=middle` /
+    /// `center` of replaced elements to it): the box's vertical midpoint at the
+    /// parent's baseline — `middle` without the parent's half x-height.
+    baseline_middle,
     /// <length>: raise by this many px (negative lowers).
     px: f32,
     em: f32,

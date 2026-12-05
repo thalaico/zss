@@ -875,9 +875,10 @@ pub const InlineFormattingContext = struct {
         /// How far its baseline is below the root inline box's
         /// (`vertical-align`, accumulated through its ancestors).
         shift: math.Unit = 0,
-        /// Its font's size and x-height, for its children's alignment.
+        /// Its font's size and half its x-height (rounded from the float, as Blink's
+        /// `LayoutUnit::FromFloatRound(XHeight() / 2)`), for its children's alignment.
         em: math.Unit = 0,
-        x_height: math.Unit = 0,
+        half_x_height: math.Unit = 0,
         vertical_align: values.types.VerticalAlign = .baseline,
     });
     pub const Slice = InlineBoxList.Slice;

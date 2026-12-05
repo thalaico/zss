@@ -752,7 +752,8 @@ fn setInlineBoxMetrics(layout: *Layout, ifc: *Ifc, index: Ifc.Size, font: anytyp
             .text_bottom => slice.items(.descent)[p] -| descent,
             // The layout box's midpoint at the parent's baseline plus half
             // its x-height.
-            .middle => -@divFloor(slice.items(.x_height)[p], 2) -| @divFloor(below -| above, 2),
+            .middle => -slice.items(.half_x_height)[p] -| @divFloor(below -| above, 2),
+            .baseline_middle => 0 -| @divFloor(below -| above, 2),
             .px => |v| (0 -| zss.math.unitsFromFloat(v * upp)),
             .em => |v| (0 -| zss.math.unitsFromFloat(v * size * upp)),
             .rem => |v| (0 -| zss.math.unitsFromFloat(v * layout.computer.resolvedRootFontSizePx(.box_gen) * upp)),
@@ -766,7 +767,7 @@ fn setInlineBoxMetrics(layout: *Layout, ifc: *Ifc, index: Ifc.Size, font: anytyp
     slice.items(.below)[index] = below;
     slice.items(.shift)[index] = shift;
     slice.items(.em)[index] = zss.math.unitsFromFloat(size * upp);
-    slice.items(.x_height)[index] = zss.math.unitsFromFloat(m.x_height * upp);
+    slice.items(.half_x_height)[index] = zss.math.unitsFromFloat(@round(m.x_height * upp / 2));
     slice.items(.vertical_align)[index] = vertical_align;
 }
 
@@ -2432,7 +2433,8 @@ fn inlineBlockPlacement(layout: *Layout, subtree: Subtree.View, ifc: *Ifc, index
         .text_bottom => height -| boxes.items(.descent)[parent],
         // Its vertical midpoint at the parent's baseline plus half the
         // parent's x-height.
-        .middle => @divFloor(height, 2) +| @divFloor(boxes.items(.x_height)[parent], 2),
+        .middle => @divFloor(height, 2) +| boxes.items(.half_x_height)[parent],
+        .baseline_middle => @divFloor(height, 2),
         .px => |v| baseline_ascent +| @as(Unit, zss.math.unitsFromFloat(v * upp)),
         .em => |v| baseline_ascent +| @as(Unit, zss.math.unitsFromFloat(v * p_em)),
         .rem => |v| baseline_ascent +| @as(Unit, zss.math.unitsFromFloat(v * layout.computer.resolvedRootFontSizePx(.box_gen) * upp)),
