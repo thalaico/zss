@@ -479,6 +479,145 @@ fn counterList(ctx: *Context, declaration_index: Ast.Index, env: *zss.Environmen
     return .{ .list = try env.internCounterList(.{ .entries = entries[0..len] }) };
 }
 
+// SVG 2 §13: the painting properties.
+
+/// `<paint>` (SVG 2 §13.2).
+fn svgPaint(ctx: *Context, declaration_index: Ast.Index, urls: zss.values.parse.Urls.Managed) !?types.SvgPaint {
+    ctx.initDecl(declaration_index);
+    const url_save_point = urls.save();
+    const value: types.SvgPaint = blk: {
+        if (values.parse.keyword(ctx, types.SvgPaint, &.{
+            .{ "none", .none },
+            .{ "context-fill", .context_fill },
+            .{ "context-stroke", .context_stroke },
+        })) |v| break :blk v;
+        if (try values.parse.urlManaged(ctx, urls, .svg_paint)) |id| {
+            const fallback: types.SvgPaint.Fallback = if (values.parse.keyword(ctx, bool, &.{.{ "none", true }}) != null)
+                .none
+            else if (values.parse.color(ctx)) |c| .{ .color = c } else .absent;
+            break :blk .{ .url = .{ .url = id, .fallback = fallback } };
+        }
+        if (values.parse.color(ctx)) |c| break :blk .{ .color = c };
+        return null;
+    };
+    if (!ctx.empty()) {
+        urls.reset(url_save_point);
+        return null;
+    }
+    return value;
+}
+
+/// `<length-percentage> | <number>` (a number is in user units: px).
+fn strokeLength(ctx: *Context) ?types.StrokeLength {
+    if (values.parse.lengthPercentage(ctx, types.StrokeLength)) |v| return v;
+    if (values.parse.numberValue(ctx)) |n| return .{ .px = n };
+    return null;
+}
+
+fn strokeLengthNegative(v: types.StrokeLength) bool {
+    return switch (v) {
+        .percentage => |p| p.number < 0,
+        inline else => |n| n < 0,
+    };
+}
+
+fn alphaValue(ctx: *Context, declaration_index: Ast.Index) ?f32 {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.opacity(ctx) orelse return null;
+    if (!ctx.empty()) return null;
+    return value;
+}
+
+pub fn fill(ctx: *Context, declaration_index: Ast.Index, fba: *Fba, urls: zss.values.parse.Urls.Managed) !?ReturnType(.fill) {
+    _ = fba;
+    const value = (try svgPaint(ctx, declaration_index, urls)) orelse return null;
+    return .{ .svg_paint = .{ .fill = .{ .declared = value } } };
+}
+
+pub fn stroke(ctx: *Context, declaration_index: Ast.Index, fba: *Fba, urls: zss.values.parse.Urls.Managed) !?ReturnType(.stroke) {
+    _ = fba;
+    const value = (try svgPaint(ctx, declaration_index, urls)) orelse return null;
+    return .{ .svg_paint = .{ .stroke = .{ .declared = value } } };
+}
+
+pub fn @"fill-rule"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"fill-rule") {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.keyword(ctx, types.FillRule, &.{ .{ "nonzero", .nonzero }, .{ "evenodd", .evenodd } }) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .svg_paint = .{ .fill_rule = .{ .declared = value } } };
+}
+
+pub fn @"fill-opacity"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"fill-opacity") {
+    const value = alphaValue(ctx, declaration_index) orelse return null;
+    return .{ .svg_paint = .{ .fill_opacity = .{ .declared = value } } };
+}
+
+pub fn @"stroke-opacity"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"stroke-opacity") {
+    const value = alphaValue(ctx, declaration_index) orelse return null;
+    return .{ .svg_paint = .{ .stroke_opacity = .{ .declared = value } } };
+}
+
+pub fn @"stroke-width"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"stroke-width") {
+    ctx.initDecl(declaration_index);
+    const value = strokeLength(ctx) orelse return null;
+    if (!ctx.empty() or strokeLengthNegative(value)) return null;
+    return .{ .svg_paint = .{ .stroke_width = .{ .declared = value } } };
+}
+
+pub fn @"stroke-dashoffset"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"stroke-dashoffset") {
+    ctx.initDecl(declaration_index);
+    const value = strokeLength(ctx) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .svg_paint = .{ .stroke_dashoffset = .{ .declared = value } } };
+}
+
+pub fn @"stroke-linecap"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"stroke-linecap") {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.keyword(ctx, types.StrokeLinecap, &.{ .{ "butt", .butt }, .{ "round", .round }, .{ "square", .square } }) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .svg_paint = .{ .stroke_linecap = .{ .declared = value } } };
+}
+
+/// (`miter-clip` and `arcs` are SVG 2 values Chromium does not parse.)
+pub fn @"stroke-linejoin"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"stroke-linejoin") {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.keyword(ctx, types.StrokeLinejoin, &.{ .{ "miter", .miter }, .{ "round", .round }, .{ "bevel", .bevel } }) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .svg_paint = .{ .stroke_linejoin = .{ .declared = value } } };
+}
+
+pub fn @"stroke-miterlimit"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"stroke-miterlimit") {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.numberValue(ctx) orelse return null;
+    if (!ctx.empty() or value < 0) return null;
+    return .{ .svg_paint = .{ .stroke_miterlimit = .{ .declared = value } } };
+}
+
+/// `none | [[<length-percentage> | <number>]+]#` (SVG 2 §13.5.6): commas and
+/// spaces both separate entries; a negative entry makes it invalid.
+pub fn @"stroke-dasharray"(ctx: *Context, declaration_index: Ast.Index, env: *zss.Environment) !?ReturnType(.@"stroke-dasharray") {
+    ctx.initDecl(declaration_index);
+    if (values.parse.keyword(ctx, bool, &.{.{ "none", true }}) != null) {
+        if (!ctx.empty()) return null;
+        return .{ .svg_paint = .{ .stroke_dasharray = .{ .declared = .none } } };
+    }
+    ctx.initDeclList(declaration_index) orelse return null;
+    var list: std.ArrayListUnmanaged(types.StrokeLength) = .empty;
+    defer list.deinit(env.allocator);
+    while (ctx.nextListItem()) |_| {
+        var count: usize = 0;
+        while (strokeLength(ctx)) |v| : (count += 1) {
+            if (strokeLengthNegative(v)) return null;
+            try list.append(env.allocator, v);
+        }
+        if (count == 0) return null;
+        ctx.endListItem() orelse return null;
+    }
+    if (list.items.len == 0) return null;
+    const interned = try env.internDashList(list.items);
+    return .{ .svg_paint = .{ .stroke_dasharray = .{ .declared = .{ .list = .{ .list = interned } } } } };
+}
+
 pub fn @"counter-reset"(ctx: *Context, declaration_index: Ast.Index, env: *zss.Environment) !?ReturnType(.@"counter-reset") {
     const value = (try counterList(ctx, declaration_index, env, true)) orelse return null;
     return .{ .counters = .{ .counter_reset = .{ .declared = value } } };

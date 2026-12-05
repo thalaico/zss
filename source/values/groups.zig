@@ -36,6 +36,7 @@ pub const Tag = enum {
     transform,
     box_shadow,
     counters,
+    svg_paint,
 
     fn Value(comptime tag: Tag) type {
         return switch (tag) {
@@ -61,6 +62,7 @@ pub const Tag = enum {
             .transform => Transform,
             .box_shadow => BoxShadow,
             .counters => Counters,
+            .svg_paint => SvgPaint,
         };
     }
 
@@ -92,6 +94,7 @@ pub const Tag = enum {
 
             .color,
             .font,
+            .svg_paint,
             => .inherited,
         };
     }
@@ -120,6 +123,7 @@ pub const Tag = enum {
             .transform,
             .box_shadow,
             .counters,
+            .svg_paint,
             => .single,
 
             .background_clip,
@@ -720,6 +724,35 @@ pub const BoxShadow = struct {
 
     pub const initial_values = BoxShadow{
         .box_shadow = .none,
+    };
+};
+
+/// The painting properties of SVG content (SVG 2 §13), all inherited.
+pub const SvgPaint = struct {
+    fill: types.SvgPaint,
+    fill_rule: types.FillRule,
+    fill_opacity: f32,
+    stroke: types.SvgPaint,
+    stroke_width: types.StrokeLength,
+    stroke_opacity: f32,
+    stroke_linecap: types.StrokeLinecap,
+    stroke_linejoin: types.StrokeLinejoin,
+    stroke_miterlimit: f32,
+    stroke_dasharray: types.DashArray,
+    stroke_dashoffset: types.StrokeLength,
+
+    pub const initial_values = SvgPaint{
+        .fill = .{ .color = types.Color.black },
+        .fill_rule = .nonzero,
+        .fill_opacity = 1,
+        .stroke = .none,
+        .stroke_width = .{ .px = 1 },
+        .stroke_opacity = 1,
+        .stroke_linecap = .butt,
+        .stroke_linejoin = .miter,
+        .stroke_miterlimit = 4,
+        .stroke_dasharray = .none,
+        .stroke_dashoffset = .{ .px = 0 },
     };
 };
 

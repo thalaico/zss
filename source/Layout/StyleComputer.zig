@@ -79,6 +79,8 @@ const BoxGenComputedValues = struct {
     box_shadow: ?ComputedValues(.box_shadow) = null,
     /// CSS Lists 3 §4 (read by `counters.zig` and getComputedStyle).
     counters: ?ComputedValues(.counters) = null,
+    /// SVG 2 §13 (read by the SVG painter and getComputedStyle).
+    svg_paint: ?ComputedValues(.svg_paint) = null,
     // Cosmetic groups (merged from CosmeticComputedValues to avoid second pass)
     border_colors: ?ComputedValues(.border_colors) = null,
     border_radii: ?ComputedValues(.border_radii) = null,
@@ -237,6 +239,7 @@ pub fn refreshPaintValues(sc: *StyleComputer, comptime stage: Stage, node: NodeI
     const font_px: f32 = if (entry.font) |f| f.font_size.px_val() else 16;
     entry.box_shadow = computeBoxShadow(sc.getSpecifiedValueForElement(stage, .box_shadow, node, cascaded), font_px, rootFontSizePx(stage, sc, node));
     entry.transform = computeTransform(sc.getSpecifiedValueForElement(stage, .transform, node, cascaded), font_px, rootFontSizePx(stage, sc, node));
+    entry.svg_paint = computeSvgPaint(sc.getSpecifiedValueForElement(stage, .svg_paint, node, cascaded), font_px, rootFontSizePx(stage, sc, node));
 }
 
 /// Whether this layout visited `node` (generated its boxes, or computed its
@@ -290,6 +293,7 @@ pub fn stageCosmeticValues(sc: *StyleComputer, comptime stage: Stage) void {
     if (cur.background == null) cur.background = sc.getSpecifiedValue(stage, .background);
     if (cur.opacity == null) cur.opacity = sc.getSpecifiedValue(stage, .opacity);
     if (cur.counters == null) cur.counters = sc.getSpecifiedValue(stage, .counters);
+    if (cur.svg_paint == null) cur.svg_paint = computeSvgPaint(sc.getSpecifiedValue(stage, .svg_paint), cur.font.?.font_size.px_val(), rootFontSizePx(stage, sc, sc.current.node));
     if (cur.box_shadow == null) {
         const specified = sc.getSpecifiedValue(stage, .box_shadow);
         cur.box_shadow = if (specified.box_shadow == .none)
@@ -367,6 +371,25 @@ fn completeComputedValues(sc: *StyleComputer, comptime stage: Stage) void {
     if (cur.transform == null) cur.transform = computeTransform(sc.getSpecifiedValue(stage, .transform), font_px, root_px);
     if (cur.counters == null) cur.counters = sc.getSpecifiedValue(stage, .counters);
     if (cur.box_shadow == null) cur.box_shadow = computeBoxShadow(sc.getSpecifiedValue(stage, .box_shadow), font_px, root_px);
+    if (cur.svg_paint == null) cur.svg_paint = computeSvgPaint(sc.getSpecifiedValue(stage, .svg_paint), font_px, root_px);
+}
+
+/// SVG 2 §13: lengths made absolute (`em` / `rem`; a dash list records the font
+/// sizes, as `computeBoxShadow`); percentages stay; paints are as specified.
+pub fn computeSvgPaint(specified: SpecifiedValues(.svg_paint), font_px: f32, root_px: f32) ComputedValues(.svg_paint) {
+    var v = specified;
+    v.stroke_width = v.stroke_width.resolveEm(font_px, root_px);
+    v.stroke_dashoffset = v.stroke_dashoffset.resolveEm(font_px, root_px);
+    switch (v.stroke_dasharray) {
+        .none => {},
+        // An inherited list keeps the font sizes of the element that declared it
+        // (its computed value); only a list declared here has none yet.
+        .list => |*l| if (l.font_size == 0) {
+            l.font_size = font_px;
+            l.root_font_size = root_px;
+        },
+    }
+    return v;
 }
 
 /// CSS Backgrounds 3 §6.1: lengths made absolute. The list is shared by the elements
@@ -842,6 +865,7 @@ fn specifiedToComputed(comptime stage: Stage, comptime group: groups.Tag, specif
         },
         .transform => return computeTransform(specified, sc.resolvedFontSizePxForNode(stage, node), rootFontSizePx(stage, sc, node)),
         .box_shadow => return computeBoxShadow(specified, sc.resolvedFontSizePxForNode(stage, node), rootFontSizePx(stage, sc, node)),
+        .svg_paint => return computeSvgPaint(specified, sc.resolvedFontSizePxForNode(stage, node), rootFontSizePx(stage, sc, node)),
         .border_radii => {
             var v = specified;
             const font_px = sc.resolvedFontSizePxForNode(stage, node);

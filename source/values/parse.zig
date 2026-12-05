@@ -259,6 +259,8 @@ pub const Urls = struct {
 
     pub const Type = enum {
         background_image,
+        /// `fill` / `stroke` (SVG 2 §13.2): a paint server reference.
+        svg_paint,
     };
 
     pub const SourceLocation = union(enum) {

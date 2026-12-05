@@ -1498,6 +1498,64 @@ pub const BoxShadow = union(enum) {
     },
 };
 
+/// `<paint>` (SVG 2 §13.2: `fill`, `stroke`): `none | <color> | <url> [none |
+/// <color>]? | context-fill | context-stroke`. A color stays as given
+/// (`currentcolor` is resolved where it is used, against the element's `color`).
+pub const SvgPaint = union(enum) {
+    none,
+    color: Color,
+    url: struct {
+        url: zss.Environment.UrlId,
+        fallback: Fallback = .absent,
+    },
+    context_fill,
+    context_stroke,
+
+    pub const Fallback = union(enum) {
+        absent,
+        none,
+        color: Color,
+    };
+};
+
+pub const FillRule = enum { nonzero, evenodd };
+pub const StrokeLinecap = enum { butt, round, square };
+pub const StrokeLinejoin = enum { miter, round, bevel };
+
+/// A stroke length (SVG 2 §13.5: `stroke-width`, `stroke-dashoffset`, the entries
+/// of `stroke-dasharray`): a `<length-percentage>` or a `<number>` (user units, px).
+/// Lengths are px, `em` / `rem` until computed; a percentage is of the normalized
+/// diagonal of the viewport (resolved by the SVG renderer).
+pub const StrokeLength = union(enum) {
+    px: f32,
+    em: f32,
+    rem: f32,
+    percentage: Percentage,
+
+    pub fn resolveEm(self: StrokeLength, font_size_px: f32, root_font_size_px: f32) StrokeLength {
+        return switch (self) {
+            .em => |v| .{ .px = v * font_size_px },
+            .rem => |v| .{ .px = v * root_font_size_px },
+            else => self,
+        };
+    }
+};
+
+/// `stroke-dasharray` (SVG 2 §13.5.6): `none` or a list interned by the environment
+/// with the font sizes its `em` / `rem` entries resolve against (as `BoxShadow`).
+pub const DashArray = union(enum) {
+    none,
+    list: struct {
+        list: *const DashList,
+        font_size: f32 = 0,
+        root_font_size: f32 = 0,
+    },
+};
+
+pub const DashList = struct {
+    values: []const StrokeLength,
+};
+
 /// A <transform-list> (Transforms 1 §3), interned by the environment.
 pub const TransformList = struct {
     functions: []const TransformFunction,

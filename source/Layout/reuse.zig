@@ -81,6 +81,9 @@ pub const Repaint = struct {
     /// matrix is computed again; its boxes hold only while it stays transformed or
     /// untransformed (`Layout.repaintInPlace` checks it).
     transform: bool = false,
+    /// The SVG painting properties changed: they inherit, so the descendants'
+    /// values are computed again too (nothing of a box changes).
+    svg_paint: bool = false,
 };
 
 /// A paint-only change that still needs layout: a table's collapsing border
@@ -132,7 +135,7 @@ pub fn repaint(layout: *Layout) !void {
 pub fn repaintList(layout: *Layout, changes: []const Repaint) !void {
     const env = layout.inputs.env;
     for (changes) |r| {
-        if (!r.color) {
+        if (!r.color and !r.svg_paint) {
             try repaintNode(layout, r.node);
             continue;
         }

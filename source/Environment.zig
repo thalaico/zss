@@ -85,6 +85,8 @@ float_colors: std.StringHashMapUnmanaged(*const zss.values.types.FloatColor) = .
 color_mixes: std.StringHashMapUnmanaged(*const zss.values.types.ColorMix) = .empty,
 /// Interned `box-shadow` lists (`internShadowList`).
 shadow_lists: std.StringHashMapUnmanaged(*const zss.values.types.ShadowList) = .empty,
+/// `stroke-dasharray` lists (`internDashList`).
+dash_lists: std.StringHashMapUnmanaged(*const zss.values.types.DashList) = .empty,
 /// Names of counters and counter styles (<custom-ident>s, case-sensitive) that
 /// declarations used: id = index + 1 (`internIdent`; id 0 is `list-item`).
 idents: std.ArrayListUnmanaged([]const u8) = .empty,
@@ -335,6 +337,15 @@ pub fn deinit(env: *Environment) void {
             env.allocator.free(entry.key_ptr.*);
         }
         env.shadow_lists.deinit(env.allocator);
+    }
+    {
+        var it = env.dash_lists.iterator();
+        while (it.next()) |entry| {
+            env.allocator.free(entry.value_ptr.*.values);
+            env.allocator.destroy(entry.value_ptr.*);
+            env.allocator.free(entry.key_ptr.*);
+        }
+        env.dash_lists.deinit(env.allocator);
     }
     {
         for (env.idents.items) |name| env.allocator.free(name);
@@ -975,6 +986,29 @@ pub fn internShadowList(env: *Environment, list: zss.values.types.ShadowList) !*
     errdefer env.allocator.free(shadows);
     const copy = try env.allocator.create(zss.values.types.ShadowList);
     copy.* = .{ .shadows = shadows };
+    entry.key_ptr.* = owned_key;
+    entry.value_ptr.* = copy;
+    return copy;
+}
+
+/// The environment's copy of the `stroke-dasharray` entries `values` (as `internShadowList`).
+pub fn internDashList(env: *Environment, values: []const zss.values.types.StrokeLength) !*const zss.values.types.DashList {
+    var key: std.ArrayListUnmanaged(u8) = .empty;
+    defer key.deinit(env.allocator);
+    const w = key.writer(env.allocator);
+    for (values) |v| switch (v) {
+        .percentage => |p| try w.print("%{x} ", .{@as(u32, @bitCast(p.number))}),
+        inline else => |n, tag| try w.print("{s}{x} ", .{ @tagName(tag), @as(u32, @bitCast(n)) }),
+    };
+    const entry = try env.dash_lists.getOrPut(env.allocator, key.items);
+    if (entry.found_existing) return entry.value_ptr.*;
+    errdefer env.dash_lists.removeByPtr(entry.key_ptr);
+    const owned_key = try env.allocator.dupe(u8, key.items);
+    errdefer env.allocator.free(owned_key);
+    const copy_values = try env.allocator.dupe(zss.values.types.StrokeLength, values);
+    errdefer env.allocator.free(copy_values);
+    const copy = try env.allocator.create(zss.values.types.DashList);
+    copy.* = .{ .values = copy_values };
     entry.key_ptr.* = owned_key;
     entry.value_ptr.* = copy;
     return copy;
