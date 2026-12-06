@@ -2071,6 +2071,36 @@ pub fn @"text-decoration"(ctx: *Context, declaration_index: Ast.Index) ?ReturnTy
     } };
 }
 
+/// CSS UI 4 §5.1: `<'outline-color'> || <'outline-style'> || <'outline-width'>`; every
+/// longhand but `outline-offset` is reset.
+pub fn outline(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.outline) {
+    ctx.initDecl(declaration_index);
+    var style: ?types.OutlineStyle = null;
+    var line_width: ?types.BorderWidth = null;
+    var color_value: ?types.Color = null;
+    while (!ctx.empty()) {
+        if (style == null) if (values.parse.outlineStyle(ctx)) |v| {
+            style = v;
+            continue;
+        };
+        if (line_width == null) if (values.parse.outlineWidth(ctx)) |v| {
+            line_width = v;
+            continue;
+        };
+        if (color_value == null) if (values.parse.color(ctx)) |v| {
+            color_value = v;
+            continue;
+        };
+        return null;
+    }
+    if (style == null and line_width == null and color_value == null) return null;
+    return .{ .outline = .{
+        .color = .{ .declared = color_value orelse .current_color },
+        .style = .{ .declared = style orelse .none },
+        .width = .{ .declared = line_width orelse .medium },
+    } };
+}
+
 pub fn @"text-transform"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"text-transform") {
     ctx.initDecl(declaration_index);
     const value = values.parse.textTransform(ctx) orelse return null;
@@ -2457,6 +2487,19 @@ pub fn @"text-decoration-color"(ctx: *Context, declaration_index: Ast.Index) ?Re
 }
 pub fn @"text-decoration-thickness"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"text-decoration-thickness") {
     return .{ .text_decoration = .{ .thickness = single(ctx, declaration_index, types.TextDecorationThickness, values.parse.textDecorationThickness) orelse return null } };
+}
+/// CSS UI 4 §5.2–§5.4: the outline longhands.
+pub fn @"outline-color"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"outline-color") {
+    return .{ .outline = .{ .color = single(ctx, declaration_index, types.Color, values.parse.color) orelse return null } };
+}
+pub fn @"outline-style"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"outline-style") {
+    return .{ .outline = .{ .style = single(ctx, declaration_index, types.OutlineStyle, values.parse.outlineStyle) orelse return null } };
+}
+pub fn @"outline-width"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"outline-width") {
+    return .{ .outline = .{ .width = single(ctx, declaration_index, types.BorderWidth, values.parse.outlineWidth) orelse return null } };
+}
+pub fn @"outline-offset"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"outline-offset") {
+    return .{ .outline = .{ .offset = single(ctx, declaration_index, types.OutlineOffset, values.parse.outlineOffset) orelse return null } };
 }
 pub fn @"text-underline-offset"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"text-underline-offset") {
     return .{ .font = .{ .text_underline_offset = single(ctx, declaration_index, types.TextUnderlineOffset, values.parse.textUnderlineOffset) orelse return null } };

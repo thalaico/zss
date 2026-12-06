@@ -39,6 +39,7 @@ pub const Tag = enum {
     counters,
     svg_paint,
     text_decoration,
+    outline,
 
     fn Value(comptime tag: Tag) type {
         return switch (tag) {
@@ -67,6 +68,7 @@ pub const Tag = enum {
             .counters => Counters,
             .svg_paint => SvgPaint,
             .text_decoration => TextDecoration,
+            .outline => Outline,
         };
     }
 
@@ -96,6 +98,7 @@ pub const Tag = enum {
             .box_shadow,
             .counters,
             .text_decoration,
+            .outline,
             => .not_inherited,
 
             .color,
@@ -130,6 +133,7 @@ pub const Tag = enum {
             .box_shadow,
             .counters,
             .text_decoration,
+            .outline,
             .svg_paint,
             => .single,
 
@@ -833,6 +837,21 @@ pub const TextDecoration = struct {
         .style = .solid,
         .color = .current_color,
         .thickness = .auto,
+    };
+};
+
+/// CSS UI 4 §5: `outline-color`, `-style`, `-width`, `-offset`.
+pub const Outline = struct {
+    color: types.Color,
+    style: types.OutlineStyle,
+    width: types.BorderWidth,
+    offset: types.OutlineOffset,
+
+    pub const initial_values = Outline{
+        .color = .current_color,
+        .style = .none,
+        .width = .medium,
+        .offset = .{ .px = 0 },
     };
 };
 

@@ -86,6 +86,8 @@ const BoxGenComputedValues = struct {
     svg_paint: ?ComputedValues(.svg_paint) = null,
     /// CSS Text Decoration 3 §2 (read by the painter and getComputedStyle).
     text_decoration: ?ComputedValues(.text_decoration) = null,
+    /// CSS UI 4 §5 (read by the painter and getComputedStyle).
+    outline: ?ComputedValues(.outline) = null,
     // Cosmetic groups (merged from CosmeticComputedValues to avoid second pass)
     border_colors: ?ComputedValues(.border_colors) = null,
     border_radii: ?ComputedValues(.border_radii) = null,
@@ -253,6 +255,7 @@ pub fn refreshPaintValues(sc: *StyleComputer, comptime stage: Stage, node: NodeI
     entry.transform = computeTransform(sc.getSpecifiedValueForElement(stage, .transform, node, cascaded), if (entry.font) |f| sc.fontBasisOf(stage, node, f) else .of(16, rootFontSizePx(stage, sc, node)));
     entry.svg_paint = computeSvgPaint(sc.getSpecifiedValueForElement(stage, .svg_paint, node, cascaded), font_px, rootFontSizePx(stage, sc, node));
     entry.text_decoration = computeTextDecoration(sc.getSpecifiedValueForElement(stage, .text_decoration, node, cascaded), .of(font_px, rootFontSizePx(stage, sc, node)));
+    entry.outline = computeOutline(sc.getSpecifiedValueForElement(stage, .outline, node, cascaded), .of(font_px, rootFontSizePx(stage, sc, node)));
 }
 
 /// Whether this layout visited `node` (generated its boxes, or computed its
@@ -308,6 +311,7 @@ pub fn stageCosmeticValues(sc: *StyleComputer, comptime stage: Stage) void {
     if (cur.counters == null) cur.counters = sc.getSpecifiedValue(stage, .counters);
     if (cur.svg_paint == null) cur.svg_paint = computeSvgPaint(sc.getSpecifiedValue(stage, .svg_paint), cur.font.?.font_size.px_val(), rootFontSizePx(stage, sc, sc.current.node));
     if (cur.text_decoration == null) cur.text_decoration = computeTextDecoration(sc.getSpecifiedValue(stage, .text_decoration), .of(cur.font.?.font_size.px_val(), rootFontSizePx(stage, sc, sc.current.node)));
+    if (cur.outline == null) cur.outline = computeOutline(sc.getSpecifiedValue(stage, .outline), .of(cur.font.?.font_size.px_val(), rootFontSizePx(stage, sc, sc.current.node)));
     if (cur.box_shadow == null) {
         const specified = sc.getSpecifiedValue(stage, .box_shadow);
         cur.box_shadow = if (specified.box_shadow == .none)
@@ -391,6 +395,23 @@ fn completeComputedValues(sc: *StyleComputer, comptime stage: Stage) void {
     if (cur.box_shadow == null) cur.box_shadow = computeBoxShadow(sc.getSpecifiedValue(stage, .box_shadow), font_px, root_px);
     if (cur.svg_paint == null) cur.svg_paint = computeSvgPaint(sc.getSpecifiedValue(stage, .svg_paint), font_px, root_px);
     if (cur.text_decoration == null) cur.text_decoration = computeTextDecoration(sc.getSpecifiedValue(stage, .text_decoration), .of(font_px, root_px));
+    if (cur.outline == null) cur.outline = computeOutline(sc.getSpecifiedValue(stage, .outline), .of(font_px, root_px));
+}
+
+/// CSS UI 4 §5.2 / §5.4: the width an absolute length snapped as a border width (Chromium
+/// measured: 2.7px is 2px), zero when the style is `none`; the offset in px.
+pub fn computeOutline(specified: SpecifiedValues(.outline), basis: zss.values.types.FontBasis) ComputedValues(.outline) {
+    var v = specified;
+    const px: f32 = switch (v.width.resolveEm(basis)) {
+        .px => |p| solve.snapBorderWidth(p),
+        .thin => 1,
+        .medium => 3,
+        .thick => 5,
+        .em, .rem => unreachable,
+    };
+    v.width = .{ .px = if (v.style == .none) 0 else px };
+    v.offset = v.offset.resolveEm(basis);
+    return v;
 }
 
 /// CSS Text Decoration 4 §2.5: a thickness length computes to px; the color stays
@@ -1034,6 +1055,7 @@ fn specifiedToComputed(comptime stage: Stage, comptime group: groups.Tag, specif
         .box_shadow => return computeBoxShadow(specified, sc.resolvedFontSizePxForNode(stage, node), rootFontSizePx(stage, sc, node)),
         .svg_paint => return computeSvgPaint(specified, sc.resolvedFontSizePxForNode(stage, node), rootFontSizePx(stage, sc, node)),
         .text_decoration => return computeTextDecoration(specified, .of(sc.resolvedFontSizePxForNode(stage, node), rootFontSizePx(stage, sc, node))),
+        .outline => return computeOutline(specified, .of(sc.resolvedFontSizePxForNode(stage, node), rootFontSizePx(stage, sc, node))),
         .border_radii => {
             var v = specified;
             const basis = sc.fontBasisForNode(stage, node);

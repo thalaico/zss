@@ -1937,6 +1937,48 @@ pub fn textDecorationLine(ctx: *Context) ?types.TextDecorationLine {
     return line;
 }
 
+/// CSS UI 4 §5.3: `auto | <outline-line-style>` (`hidden` is not one: Chromium measured).
+pub fn outlineStyle(ctx: *Context) ?types.OutlineStyle {
+    return keyword(ctx, types.OutlineStyle, &.{
+        .{ "none", .none },     .{ "auto", .auto },     .{ "dotted", .dotted }, .{ "dashed", .dashed }, .{ "solid", .solid },
+        .{ "double", .double }, .{ "groove", .groove }, .{ "ridge", .ridge },   .{ "inset", .inset },   .{ "outset", .outset },
+    });
+}
+
+/// CSS UI 4 §5.2: `<line-width>` (non-negative).
+pub fn outlineWidth(ctx: *Context) ?types.BorderWidth {
+    const start = ctx.savePoint();
+    const value = borderWidth(ctx) orelse return null;
+    switch (value) {
+        .px, .em, .rem => |v| if (v < 0) {
+            ctx.resetPoint(start);
+            return null;
+        },
+        else => {},
+    }
+    return value;
+}
+
+/// CSS UI 4 §5.4: `<length>`.
+pub fn outlineOffset(ctx: *Context) ?types.OutlineOffset {
+    const save = ctx.savePoint();
+    const item = ctx.next() orelse return null;
+    if (item.tag == .function and zss.values.calc.isMathFunction(ctx.source_code, ctx.ast, item.index)) {
+        const env = ctx.env orelse return null;
+        const value = (zss.values.calc.parseLength(ctx.ast, ctx.source_code, &env.calc, env.allocator, item.index, .{
+            .percentages = false,
+            .viewport_width_px = ctx.viewport_width_px,
+            .viewport_height_px = ctx.viewport_height_px,
+        }) catch return null) orelse return null;
+        return switch (value) {
+            .linear => |l| if (l.hasMetrics()) null else .{ .linear = .{ .px = l.px, .em = l.em, .rem = l.rem } },
+            .node => null,
+        };
+    }
+    ctx.resetPoint(save);
+    return length(ctx, types.OutlineOffset);
+}
+
 /// CSS Text Decoration 3 §2.2.
 pub fn textDecorationStyle(ctx: *Context) ?types.TextDecorationStyle {
     return keyword(ctx, types.TextDecorationStyle, &.{

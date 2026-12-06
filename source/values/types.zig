@@ -1058,6 +1058,40 @@ pub const BorderRadius = struct {
         return .{ .x = self.x.resolveEm(basis), .y = self.y.resolveEm(basis) };
     }
 };
+/// CSS UI 4 §5.3 `outline-style`: `auto | <outline-line-style>` (a border style but
+/// `hidden`).
+pub const OutlineStyle = enum {
+    none,
+    auto,
+    dotted,
+    dashed,
+    solid,
+    double,
+    groove,
+    ridge,
+    inset,
+    outset,
+};
+
+/// CSS UI 4 §5.4 `outline-offset`: `<length>` (a math function of px, em and rem;
+/// other units in one are rejected). Computes to px; used truncated (Chromium).
+pub const OutlineOffset = union(enum) {
+    px: f32,
+    em: f32,
+    rem: f32,
+    /// A math function of px, em and rem (`calc(1px + 1em)`; Chromium takes it).
+    linear: struct { px: f32 = 0, em: f32 = 0, rem: f32 = 0 },
+
+    pub fn resolveEm(self: OutlineOffset, basis: FontBasis) OutlineOffset {
+        return switch (self) {
+            .px => self,
+            .em => |v| .{ .px = v * basis.font_size },
+            .rem => |v| .{ .px = v * basis.root_font_size },
+            .linear => |l| .{ .px = l.px + l.em * basis.font_size + l.rem * basis.root_font_size },
+        };
+    }
+};
+
 pub const BorderStyle = enum {
     none,
     hidden,
