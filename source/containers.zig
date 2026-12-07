@@ -115,6 +115,18 @@ fn holdsOne(env: *const Environment, condition: *const Condition, node: NodeId, 
     return false;
 }
 
+/// `a` and `b` are the same as query containers (neither is one, or both are with
+/// equal type, names, box, size and font size): what `ownSignature` hashes.
+pub fn sameOwn(env: *const Environment, a: NodeId, b: NodeId) bool {
+    const ea = env.containers.entries.get(a);
+    const eb = env.containers.entries.get(b);
+    if (ea == null or eb == null) return ea == null and eb == null;
+    const x = ea.?;
+    const y = eb.?;
+    return x.type == y.type and x.names == y.names and x.has_box == y.has_box and
+        x.width == y.width and x.height == y.height and x.font_size_px == y.font_size_px;
+}
+
 /// A hash of what `node` is as a query container (0: it is none): the part of an
 /// element that its pseudo-elements' container queries can read.
 pub fn ownSignature(env: *const Environment, node: NodeId) u64 {

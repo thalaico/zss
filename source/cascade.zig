@@ -661,7 +661,7 @@ fn rightmostCompoundIsPositional(data: []const selectors.Data, complex_selector_
 /// True if the rightmost compound's verdict depends on host-owned element
 /// state (`:checked`, `:enabled`, `:disabled`), which two elements with equal
 /// type, classes and attributes may still differ in — the L1 sibling key must
-/// then carry the state (`elementStateSignature`).
+/// then carry the state (`elementStateBits`).
 /// Whether the rightmost compound of the complex selector holds `:host`.
 fn rightmostCompoundHasHost(data: []const selectors.Data, complex_selector_index: selectors.Data.ListIndex) bool {
     const last_trailing_idx = data[complex_selector_index].next_complex_selector - 1;
@@ -743,7 +743,7 @@ fn rightmostCompoundHasElementState(data: []const selectors.Data, complex_select
 /// True if the rightmost compound uses a constraint-validation pseudo-class
 /// (`:valid`, `:invalid`, `:in-range`, `:out-of-range`). Answering them
 /// costs the host a script call per control, so the sharing key only
-/// carries them for sheets that use them (`elementStateSignature`).
+/// carries them for sheets that use them (`elementStateBits`).
 fn rightmostCompoundHasConstraintState(data: []const selectors.Data, complex_selector_index: selectors.Data.ListIndex) bool {
     const last_trailing_idx = data[complex_selector_index].next_complex_selector - 1;
     const start = data[last_trailing_idx].trailing.compound_selector_start;
@@ -791,7 +791,7 @@ fn rightmostCompoundHasConstraintState(data: []const selectors.Data, complex_sel
 /// controls), so every other element gets a constant without asking the host
 /// — the host's answer for `.disabled` walks the ancestor chain (disabled
 /// fieldsets), which must not be paid per element.
-fn elementStateSignature(env: *const Environment, node: Environment.NodeId, constraint: bool) u64 {
+fn elementStateBits(env: *const Environment, node: Environment.NodeId, constraint: bool) u64 {
     const stateful = inline for (.{ "input", "button", "select", "textarea", "fieldset", "option", "optgroup", "form" }) |tag| {
         if (env.nodeTagEql(node, tag)) break true;
     } else false;
@@ -817,7 +817,7 @@ fn elementStateSignature(env: *const Environment, node: Environment.NodeId, cons
             if (env.nodeState(node, .out_of_range)) bits |= 16384;
         }
     }
-    return (bits +% 1) *% 0xd6e8feb86659fd93;
+    return bits;
 }
 
 /// True if the rightmost compound's verdict is the same for every element of
@@ -898,7 +898,7 @@ fn compoundIsPositional(data: []const selectors.Data, start: selectors.Data.List
 /// What the positional pseudo-classes can observe about an element: its
 /// index among its element siblings and among same-type siblings, from both
 /// ends, and whether it is `:empty`.
-fn positionalSignature(env: *const Environment, node: Environment.NodeId) u64 {
+fn positionalFacts(env: *const Environment, node: Environment.NodeId) [5]u64 {
     const my_type = env.getNodeProperty(.type, node);
     var prev: u64 = 0;
     var prev_same: u64 = 0;
@@ -929,9 +929,55 @@ fn positionalSignature(env: *const Environment, node: Environment.NodeId) u64 {
         }
         if (non_empty == 1) break;
     }
+    return .{ prev, prev_same, next, next_same, non_empty };
+}
+
+/// What the style sharing caches of `runCascade` must find equal in two elements
+/// before one is given the other's matched rules. The caches are keyed by a hash
+/// of these facts; a hash only picks the bucket — two elements whose hashes
+/// collide (an `a.x` and a `div.y` whose type and class ids differ by the same
+/// multiple) must not share, so every hit compares the facts themselves.
+const SharingFacts = struct {
+    /// The element the cached verdict was computed for.
+    node: Environment.NodeId,
+    /// Its sibling position facts (zero when no selector reads them).
+    position: [5]u64,
+    /// Its element state bits (zero when no selector reads them).
+    state: u64,
+};
+
+/// Same element type and the same class list: the L2 (cross-parent) sharing
+/// condition, under which the element-only selectors answer alike.
+fn sameTypeAndClasses(env: *const Environment, a: Environment.NodeId, b: Environment.NodeId) bool {
+    const ta = env.getNodeProperty(.type, a);
+    const tb = env.getNodeProperty(.type, b);
+    if (ta.name != tb.name or ta.namespace != tb.namespace) return false;
+    const ca: []const Environment.ClassName = env.nodes_to_classes.get(a) orelse &.{};
+    const cb: []const Environment.ClassName = env.nodes_to_classes.get(b) orelse &.{};
+    return std.mem.eql(Environment.ClassName, ca, cb);
+}
+
+/// The attributes `relevant` says a selector can read, in document order, are
+/// the same names, namespaces and values in `a` and `b`.
+fn sameReadAttributes(env: *const Environment, a: Environment.NodeId, b: Environment.NodeId, ctx: anytype, rule_index: anytype) bool {
+    const aa: []const Environment.NodeAttribute = env.nodes_to_attributes.get(a) orelse &.{};
+    const ab: []const Environment.NodeAttribute = env.nodes_to_attributes.get(b) orelse &.{};
+    var i: usize = 0;
+    var j: usize = 0;
+    while (true) {
+        while (i < aa.len and !(rule_index.tested_attributes.contains(aa[i].name) or ctx.readByPseudoClasses(aa[i].name))) i += 1;
+        while (j < ab.len and !(rule_index.tested_attributes.contains(ab[j].name) or ctx.readByPseudoClasses(ab[j].name))) j += 1;
+        if (i == aa.len or j == ab.len) return i == aa.len and j == ab.len;
+        if (aa[i].name != ab[j].name or aa[i].value != ab[j].value or aa[i].namespace != ab[j].namespace) return false;
+        i += 1;
+        j += 1;
+    }
+}
+
+fn hashFacts(position: [5]u64, state: u64) u64 {
     var h: u64 = 0x9e3779b97f4a7c15;
-    inline for (.{ prev, prev_same, next, next_same, non_empty }) |v| h = (h ^ v) *% 0x100000001b3;
-    return h;
+    inline for (0..5) |k| h = (h ^ position[k]) *% 0x100000001b3;
+    return h ^ ((state +% 1) *% 0xd6e8feb86659fd93);
 }
 
 fn compoundCanMatchStatic(data: []const selectors.Data, start: selectors.Data.ListIndex, end: selectors.Data.ListIndex) bool {
@@ -2415,7 +2461,10 @@ fn applySourceImpl(ctx: *RunContext, source: *const Source, env: *const Environm
     // L1 (full_cache): keyed by (tag, classes, parent) — full sharing for siblings
     // L2 (cross_cache): keyed by (tag, classes) — fast_match blocks shared cross-parent,
     //                    dependent candidates re-evaluated per element
+    // The keys are hashes: a hit is taken only once `facts`/`node` compare equal
+    // (`SharingFacts`).
     const FullCacheResult = struct {
+        facts: SharingFacts,
         element_blocks: []const RunContext.BlockImportance,
         pseudo_before_blocks: []const RunContext.BlockImportance,
         pseudo_after_blocks: []const RunContext.BlockImportance,
@@ -2428,6 +2477,7 @@ fn applySourceImpl(ctx: *RunContext, source: *const Source, env: *const Environm
     // than appending fast blocks first — the entries, not just their blocks,
     // are cached for that.
     const CrossCacheData = struct {
+        node: Environment.NodeId,
         fast_entries: []const SelectorEntry,
         dependent_candidates: []const SelectorEntry,
     };
@@ -2512,15 +2562,25 @@ fn applySourceImpl(ctx: *RunContext, source: *const Source, env: *const Environm
                 if (attr.namespace != .none) full_key = full_key *% 0x100000001b3 +% @intFromEnum(attr.namespace);
             }
         }
-        if (positional_selectors) full_key ^= positionalSignature(env, node);
-        if (state_selectors) full_key ^= elementStateSignature(env, node, constraint_selectors);
+        const facts: SharingFacts = .{
+            .node = node,
+            .position = if (positional_selectors) positionalFacts(env, node) else @splat(0),
+            .state = if (state_selectors) elementStateBits(env, node, constraint_selectors) else 0,
+        };
+        full_key ^= hashFacts(facts.position, facts.state);
         // Siblings have one set of ancestors, so one query container — but for
         // their pseudo-elements, whose container may be the element itself.
         if (rule_index.container_conditions) full_key ^= zss.containers.ownSignature(env, node) *% 0x9e3779b97f4a7c15;
 
         if (!has_id) {
             // L1: same-parent full sharing (siblings skip all matching)
-            if (full_cache.get(full_key)) |cached| {
+            const l1: ?FullCacheResult = if (full_cache.get(full_key)) |c| (if (std.meta.eql(c.facts.position, facts.position) and
+                c.facts.state == facts.state and
+                std.meta.eql(c.facts.node.parent(env), node.parent(env)) and
+                sameTypeAndClasses(env, c.facts.node, node) and
+                sameReadAttributes(env, c.facts.node, node, ctx, &rule_index) and
+                (!rule_index.container_conditions or zss.containers.sameOwn(env, c.facts.node, node))) c else null) else null;
+            if (l1) |cached| {
                 for (cached.element_blocks) |bi| {
                     try ctx.appendDeclBlock(node, bi.block, bi.importance);
                 }
@@ -2541,7 +2601,8 @@ fn applySourceImpl(ctx: *RunContext, source: *const Source, env: *const Environm
             }
 
             // L2: cross-parent sharing (fast entries shared, dependents re-evaluated)
-            if (cross_cache.get(cross_key)) |cached| {
+            const l2: ?CrossCacheData = if (cross_cache.get(cross_key)) |c| (if (sameTypeAndClasses(env, c.node, node)) c else null) else null;
+            if (l2) |cached| {
                 hit_merged.clearRetainingCapacity();
                 try hit_merged.appendSlice(allocator, cached.fast_entries);
                 for (cached.dependent_candidates) |*entry| {
@@ -2614,6 +2675,7 @@ fn applySourceImpl(ctx: *RunContext, source: *const Source, env: *const Environm
                 const duped_marker = try allocator.dupe(RunContext.BlockImportance, pseudo_marker_collect.items);
                 const duped_placeholder = try allocator.dupe(RunContext.BlockImportance, pseudo_placeholder_collect.items);
                 try full_cache.put(allocator, full_key, .{
+                    .facts = facts,
                     .element_blocks = duped_elem,
                     .pseudo_before_blocks = duped_before,
                     .pseudo_after_blocks = duped_after,
@@ -2701,6 +2763,7 @@ fn applySourceImpl(ctx: *RunContext, source: *const Source, env: *const Environm
                 const duped_marker = try allocator.dupe(RunContext.BlockImportance, pseudo_marker_collect.items);
                 const duped_placeholder = try allocator.dupe(RunContext.BlockImportance, pseudo_placeholder_collect.items);
             try full_cache.put(allocator, full_key, .{
+                .facts = facts,
                 .element_blocks = duped_elem,
                 .pseudo_before_blocks = duped_before,
                 .pseudo_after_blocks = duped_after,
@@ -2712,6 +2775,7 @@ fn applySourceImpl(ctx: *RunContext, source: *const Source, env: *const Environm
                 const duped_fast = try allocator.dupe(SelectorEntry, fast_entries_collect.items);
                 const duped_dep = try allocator.dupe(SelectorEntry, dependent_collect.items);
                 try cross_cache.put(allocator, cross_key, .{
+                    .node = node,
                     .fast_entries = duped_fast,
                     .dependent_candidates = duped_dep,
                 });
@@ -2846,6 +2910,63 @@ test "sibling-dependent selectors are not shared between look-alike siblings" {
     // the first one's verdict ([2, 2, 2, 2]), then applied the shared `p {}`
     // block ahead of the re-evaluated dependents ([2, 0, 0, 0]).
     try std.testing.expectEqualSlices(i32, &expected, &actual);
+}
+
+test "elements whose sharing keys collide do not share a verdict" {
+    const allocator = std.testing.allocator;
+
+    // developer.mozilla.org: `a.menu__tab-link` took `div.page-layout__banner`'s
+    // rules. The sharing caches were keyed by `type * 31 + class` alone, so a
+    // div and an a whose type ids differ by d and class ids by 31·d shared.
+    const doc_source = try zss.syntax.SourceCode.init(
+        \\root {
+        \\  div {}
+        \\  a {}
+        \\}
+    );
+    var document = try zss.zml.parseAndCreateDocument(allocator, doc_source);
+    defer document.deinit(allocator);
+    const env = &document.env;
+
+    const div_node = document.rootNode().?.firstChild(&document).?.toZssNode(&document);
+    const a_node = document.rootNode().?.firstChild(&document).?.nextSibling(&document).?.toZssNode(&document);
+    const div_type = env.getNodeProperty(.type, div_node);
+    const a_type = env.getNodeProperty(.type, a_node);
+    const oldKey = struct {
+        fn f(t: Environment.ElementType, class: Environment.ClassName) u64 {
+            const base: u64 = @intFromEnum(t.name) ^ (@as(u64, @intFromEnum(t.namespace)) << 40);
+            return base *% 31 +% @intFromEnum(class);
+        }
+    }.f;
+    var classes: [2048]Environment.ClassName = undefined;
+    for (&classes, 0..) |*c, k| {
+        var buf: [16]u8 = undefined;
+        c.* = try env.addClassNameFromString(try std.fmt.bufPrint(&buf, "k{d}", .{k}));
+    }
+    const pair: [2]Environment.ClassName = found: for (classes) |cd| {
+        for (classes) |ca| if (oldKey(div_type, cd) == oldKey(a_type, ca)) break :found .{ cd, ca };
+    } else return error.NoCollidingClasses;
+    try env.registerClasses(div_node, try env.allocator.dupe(Environment.ClassName, pair[0..1]));
+    try env.registerClasses(a_node, try env.allocator.dupe(Environment.ClassName, pair[1..2]));
+
+    const css = try zss.syntax.SourceCode.init(
+        \\div { z-index: 1; }
+        \\a { z-index: 2; }
+    );
+    var stylesheet = try zss.Stylesheet.parseAndCreate(allocator, css, env);
+    defer stylesheet.deinit(allocator);
+    const cascade_list: List = .{ .author = &.{&.{ .leaf = &stylesheet.cascade_source }} };
+    try run(&cascade_list, env, allocator);
+
+    const zOf = struct {
+        fn f(e: *const Environment, node: Environment.NodeId) !i32 {
+            const storage = e.cascade_db.getStorage(node) orelse return error.TestFailure;
+            const z = storage.getPtr(.z_index) orelse return error.TestFailure;
+            return z.z_index.declared.integer;
+        }
+    }.f;
+    try std.testing.expectEqual(@as(i32, 1), try zOf(env, div_node));
+    try std.testing.expectEqual(@as(i32, 2), try zOf(env, a_node));
 }
 
 test "Source.userActionMask names the user-action pseudo-classes a sheet observes" {
