@@ -195,6 +195,8 @@ pub fn boxStyle(specified: SpecifiedValues(.box_style), comptime is_root: zss.La
         .container_type = specified.container_type,
         .container_name = specified.container_name,
         .content_visibility = specified.content_visibility,
+        .scrollbar_gutter = specified.scrollbar_gutter,
+        .scrollbar_width = specified.scrollbar_width,
         .appearance = specified.appearance,
         .contain = specified.contain,
         .contain_intrinsic_width = specified.contain_intrinsic_width,

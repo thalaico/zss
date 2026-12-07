@@ -1486,6 +1486,29 @@ pub fn appearance(ctx: *Context) ?types.Appearance {
     return keyword(ctx, T, &kv);
 }
 
+/// `scrollbar-gutter` (CSS Overflow 3 §5.2): `auto | stable && both-edges?`.
+pub fn scrollbarGutter(ctx: *Context) ?types.ScrollbarGutter {
+    const Word = enum { auto, stable, both_edges };
+    const words: []const struct { []const u8, Word } = &.{ .{ "auto", .auto }, .{ "stable", .stable }, .{ "both-edges", .both_edges } };
+    const first = keyword(ctx, Word, words) orelse return null;
+    if (first == .auto) return .{};
+    const second = keyword(ctx, Word, words);
+    return switch (first) {
+        .auto => unreachable,
+        .stable => if (second) |s| (if (s == .both_edges) .{ .stable = true, .both_edges = true } else null) else .{ .stable = true },
+        .both_edges => if (second) |s| (if (s == .stable) .{ .stable = true, .both_edges = true } else null) else null,
+    };
+}
+
+/// `scrollbar-width` (CSS Scrollbars 1 §3).
+pub fn scrollbarWidth(ctx: *Context) ?types.ScrollbarWidth {
+    return keyword(ctx, types.ScrollbarWidth, &.{
+        .{ "auto", .auto },
+        .{ "thin", .thin },
+        .{ "none", .none },
+    });
+}
+
 pub fn contentVisibility(ctx: *Context) ?types.ContentVisibility {
     return keyword(ctx, types.ContentVisibility, &.{
         .{ "visible", .visible },

@@ -750,6 +750,19 @@ pub fn @"aspect-ratio"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(
     return .{ .content_width = .{ .aspect_ratio = .{ .declared = value } } };
 }
 
+pub fn @"scrollbar-gutter"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"scrollbar-gutter") {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.scrollbarGutter(ctx) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .box_style = .{ .scrollbar_gutter = .{ .declared = value } } };
+}
+pub fn @"scrollbar-width"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"scrollbar-width") {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.scrollbarWidth(ctx) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .box_style = .{ .scrollbar_width = .{ .declared = value } } };
+}
+
 pub fn @"content-visibility"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"content-visibility") {
     ctx.initDecl(declaration_index);
     const value = values.parse.contentVisibility(ctx) orelse return null;

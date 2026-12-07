@@ -591,7 +591,7 @@ pub fn containingBlockSize(box_gen: *BoxGen) ContainingBlockSize {
 /// the ancestor's height is auto (it is known only after its layout; see
 /// `positioned.run`).
 pub fn absoluteContainingBlockSize(box_gen: *BoxGen, position: BoxTree.BoxStyle.Position) ContainingBlockSize {
-    const viewport = box_gen.getLayout().viewport;
+    const viewport = box_gen.getLayout().containingViewport().size;
     const icb: ContainingBlockSize = .{ .width = viewport.w, .height = viewport.h };
     if (position == .fixed) return icb;
     const stack = &box_gen.stacks.block_info;
@@ -603,7 +603,7 @@ pub fn absoluteContainingBlockSize(box_gen: *BoxGen, position: BoxTree.BoxStyle.
         const sizes = info.sizes;
         const width = sizes.get(.inline_size) orelse return box_gen.containingBlockSize();
         return .{
-            .width = width +| sizes.padding_inline_start +| sizes.padding_inline_end,
+            .width = width +| sizes.padding_inline_start +| sizes.padding_inline_end -| sizes.scrollbar_gutters[0] -| sizes.scrollbar_gutters[1],
             .height = if (sizes.get(.block_size)) |h| h +| sizes.padding_block_start +| sizes.padding_block_end else null,
         };
     }
@@ -723,6 +723,13 @@ pub fn pushInitialContainingBlock(box_gen: *BoxGen, size: math.Size) !BlockRef {
     return ref;
 }
 
+/// The initial containing block's size once the root element's style is known
+/// (the viewport's scrollbar gutters, `Layout.viewport_gutter`).
+pub fn narrowInitialContainingBlock(box_gen: *BoxGen, size: math.Size) void {
+    box_gen.stacks.block_info.top.?.sizes = BlockUsedSizes.icb(size);
+    box_gen.stacks.containing_block_size.top = .{ .width = size.w, .height = size.h };
+}
+
 pub fn popInitialContainingBlock(box_gen: *BoxGen) void {
     const block = box_gen.stacks.block.pop();
     box_gen.stacks.subtree.top.?.depth -= 1;
@@ -743,7 +750,8 @@ pub fn popInitialContainingBlock(box_gen: *BoxGen) void {
     subtree.items(.type)[index] = .block;
     subtree.items(.node)[index] = null;
     subtree.items(.box_offsets)[index] = .{
-        .border_pos = .{ .x = 0, .y = 0 },
+        // After the viewport's inline-start scrollbar gutter (`both-edges`).
+        .border_pos = .{ .x = box_gen.getLayout().viewport_gutter[0], .y = 0 },
         .content_pos = .{ .x = 0, .y = 0 },
         .content_size = .{ .w = width, .h = height },
         .border_size = .{ .w = width, .h = height },
@@ -1213,6 +1221,10 @@ pub const BlockUsedSizes = struct {
     /// author-specified width). After `adjustWidthAndMargins`, `flags
     /// .inline_size` is `.value` for both auto AND explicit.
     was_auto_inline_size: bool = false,
+    /// The scrollbar gutters (CSS Overflow 3 §5.2) in `padding_inline_start` and
+    /// `padding_inline_end` (`flow.addScrollbarGutters`): not part of the box's
+    /// scrollport, nor of the containing block it is for absolutely positioned boxes.
+    scrollbar_gutters: [2]math.Unit = .{ 0, 0 },
     /// Specified width / inline margin kinds, copied to the box for
     /// intrinsic contributions. Set by every size solver.
     intrinsic: BoxTree.Subtree.IntrinsicFlags = .{},
@@ -1418,7 +1430,7 @@ fn setDataBlock(
 /// takes — the root, or the body element (the first `body` child of an `html`
 /// root) when the root's computed overflow is visible and no containment is
 /// active on either (CSS Contain 2 §2, `propagatingBody`)?
-fn propagatesOverflowToViewport(layout: *Layout, node: NodeId) bool {
+pub fn propagatesOverflowToViewport(layout: *Layout, node: NodeId) bool {
     const env = layout.inputs.env;
     const parent = node.parent(env) orelse return true;
     if (parent.parent(env) != null) return false;
@@ -1501,7 +1513,7 @@ fn writeBlockCosmetic(
         },
         .fixed => {
             const insets_spec = bgc.insets orelse return;
-            const icb_size = layout.viewport;
+            const icb_size = layout.containingViewport().size;
             solveInsetsAbsolute(layout.inputs.env, insets_spec, icb_size, basis, used_insets);
         },
     }

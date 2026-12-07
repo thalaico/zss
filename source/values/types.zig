@@ -354,6 +354,42 @@ pub const Float = enum {
     none,
 };
 
+/// `scrollbar-gutter` (CSS Overflow 3 §5.2): `auto | stable && both-edges?`.
+pub const ScrollbarGutter = packed struct {
+    stable: bool = false,
+    both_edges: bool = false,
+};
+
+/// `scrollbar-width` (CSS Scrollbars 1 §3): `auto | thin | none`.
+pub const ScrollbarWidth = enum {
+    auto,
+    thin,
+    none,
+
+    /// The width of a classic scrollbar, in px: Chromium's on Linux (15, `thin` 10),
+    /// measured. Playwright's Chromium hides its scrollbars (`--hide-scrollbars`): a
+    /// scrollbar takes no space of its own, only a gutter `stable` reserves does.
+    pub fn thickness(w: ScrollbarWidth) f32 {
+        return switch (w) {
+            .auto => 15,
+            .thin => 10,
+            .none => 0,
+        };
+    }
+};
+
+/// The scrollbar gutters (CSS Overflow 3 §5.2) of a box, in px: inline-start and
+/// inline-end. Present for `stable` on a box whose block-axis `overflow` (computed,
+/// §3.1) is a scrollable value — `hidden`, `scroll` or `auto` —, on the inline-end
+/// edge, and on the inline-start edge too with `both-edges`; as wide as the scrollbar
+/// (`ScrollbarWidth.thickness`). Under `auto` no gutter: the hidden scrollbars of the
+/// measured Chromium take none.
+pub fn scrollbarGutters(overflow_block: Overflow, gutter: ScrollbarGutter, width: ScrollbarWidth) [2]f32 {
+    if (!gutter.stable or !overflow_block.scrollContainer()) return .{ 0, 0 };
+    const t = width.thickness();
+    return .{ if (gutter.both_edges) t else 0, t };
+}
+
 pub const Overflow = enum {
     visible,
     hidden,

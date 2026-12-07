@@ -33,6 +33,7 @@ const Subtree = BoxTree.Subtree;
 const types = zss.values.types;
 
 const flex = @import("./flex.zig");
+const flow = @import("./flow.zig");
 const solve = @import("./solve.zig");
 const intrinsic = @import("./intrinsic.zig");
 const sizing = @import("./sizing.zig");
@@ -43,12 +44,18 @@ const Cb = struct {
     origin: math.Vector,
     /// Padding-box size.
     size: math.Size,
+    /// Where the containing block starts right of `origin` (which is where the
+    /// renderer places the out-of-flow boxes from): the inline-start scrollbar gutter
+    /// of a scroll container, or the viewport's (CSS Overflow 3 §5.2). `size` leaves
+    /// the gutters out.
+    start: Unit = 0,
 };
 
 pub fn run(layout: *Layout) void {
     const box_tree = layout.box_tree.ptr;
     if (box_tree.subtrees.items.len == 0) return;
-    const viewport: Cb = .{ .origin = .{ .x = 0, .y = 0 }, .size = layout.viewport };
+    const cv = layout.containingViewport();
+    const viewport: Cb = .{ .origin = .{ .x = 0, .y = 0 }, .size = cv.size, .start = cv.x };
     const root_id: Subtree.Id = @enumFromInt(0);
     const view = box_tree.getSubtree(root_id).view();
     if (view.len == 0) return;
@@ -95,12 +102,14 @@ fn visit(
     const positioned = block_type == .block and (out_of_flow or view.items(.creates_absolute_cb)[index] or transformed);
     const child_cb: Cb = if (positioned) blk: {
         const borders = view.items(.borders)[index];
+        const gutters = flow.boxScrollbarGutters(layout, view, index);
         break :blk .{
             .origin = .{ .x = border_origin.x +| borders.left, .y = border_origin.y +| borders.top },
             .size = .{
-                .w = bo.border_size.w -| borders.left -| borders.right,
+                .w = bo.border_size.w -| borders.left -| borders.right -| gutters[0] -| gutters[1],
                 .h = bo.border_size.h -| borders.top -| borders.bottom,
             },
+            .start = gutters[0],
         };
     } else cb;
     const child_fixed_cb = if (transformed) child_cb else viewport;
@@ -161,7 +170,7 @@ fn place(
     // block's origin: the content box of a flex container parent (Flexbox §4.1),
     // else the point where the margin box was laid out in flow, start-aligned.
     const flow_offset = view.items(.offset)[index];
-    var static_x: StaticRange = .{ .lo = parent_content.x +| flow_offset.x -| cb.origin.x };
+    var static_x: StaticRange = .{ .lo = parent_content.x +| flow_offset.x -| cb.origin.x -| cb.start };
     var static_y: StaticRange = .{ .lo = parent_content.y +| flow_offset.y -| cb.origin.y };
     static_x.hi = static_x.lo;
     static_y.hi = static_y.lo;
@@ -310,9 +319,9 @@ fn place(
     };
 
     const x: Unit = if (left) |l|
-        cb.origin.x +| l
+        cb.origin.x +| cb.start +| l
     else if (right) |r|
-        cb.origin.x +| cb.size.w -| r -| (ml +| bo.border_size.w +| mr)
+        cb.origin.x +| cb.start +| cb.size.w -| r -| (ml +| bo.border_size.w +| mr)
     else
         static_pos_x;
     const y: Unit = if (top) |t|

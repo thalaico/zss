@@ -21,7 +21,15 @@ pub const Incremental = reuse.Incremental;
 
 box_tree: BoxTreeManaged,
 computer: StyleComputer,
+
+
 viewport: math.Size,
+/// The viewport's scrollbar gutters (CSS Overflow 3 §5.2: the root element's
+/// `scrollbar-gutter` applies to the viewport), inline-start and inline-end: the
+/// initial containing block and the fixed positioning containing block are the
+/// viewport without them (Chromium, measured; `vw` units are not). Set when the root
+/// element's box is generated (`initial.blockElement`).
+viewport_gutter: [2]math.Unit = .{ 0, 0 },
 inputs: Inputs,
 allocator: Allocator,
 node_stack: zss.Stack(?NodeId),
@@ -43,6 +51,14 @@ reuse_state: reuse.State = .{},
 ascii_cover: std.AutoHashMapUnmanaged(*const anyopaque, bool) = .empty,
 
 /// Whether `font` has a glyph for each of U+0020..U+007E (cached for the layout).
+
+/// The viewport less its scrollbar gutters: the size of the initial containing
+/// block and of the fixed positioning containing block, and its x offset.
+pub fn containingViewport(layout: *const @This()) struct { x: math.Unit, size: math.Size } {
+    const g = layout.viewport_gutter;
+    return .{ .x = g[0], .size = .{ .w = @max(0, layout.viewport.w - g[0] - g[1]), .h = layout.viewport.h } };
+}
+
 pub fn coversAscii(layout: *Layout, font: *zss.Fonts.HbFont) bool {
     const key: *const anyopaque = @ptrCast(font);
     if (layout.ascii_cover.get(key)) |known| return known;

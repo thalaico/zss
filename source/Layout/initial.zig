@@ -6,6 +6,7 @@ const StyleComputer = zss.Layout.StyleComputer;
 const BoxGen = zss.Layout.BoxGen;
 
 const flow = @import("./flow.zig");
+const solve = @import("./solve.zig");
 
 pub fn beginMode(box_gen: *BoxGen) !void {
     const layout = box_gen.getLayout();
@@ -22,7 +23,17 @@ fn endMode(box_gen: *BoxGen) void {
 pub fn blockElement(box_gen: *BoxGen, node: NodeId, inner_block: BoxTree.BoxStyle.InnerBlock, position: BoxTree.BoxStyle.Position) !void {
     const layout = box_gen.getLayout();
     const box_style_specified = layout.computer.getSpecifiedValue(.box_gen, .box_style);
-    const sizes = flow.solveAllSizes(&layout.computer, position, .{ .normal = layout.viewport.w }, layout.viewport.h, false);
+    // CSS Overflow 3 §5.2: the root element's `scrollbar-gutter` (and CSS Scrollbars 1
+    // §3 its `scrollbar-width`) apply to the viewport, a scroll container in either
+    // axis; not the body's. The initial containing block is the viewport without the
+    // gutters (Chromium, measured: as with a classic scrollbar).
+    {
+        const g = zss.values.types.scrollbarGutters(.auto, box_style_specified.scrollbar_gutter, box_style_specified.scrollbar_width);
+        layout.viewport_gutter = .{ solve.positiveLength(.px, g[0]), solve.positiveLength(.px, g[1]) };
+        box_gen.narrowInitialContainingBlock(layout.containingViewport().size);
+    }
+    const cv = layout.containingViewport();
+    const sizes = flow.solveAllSizes(&layout.computer, position, .{ .normal = cv.size.w }, cv.size.h, false);
     flow.commitZIndex(&layout.computer);
     layout.computer.commitNode(.box_gen);
 

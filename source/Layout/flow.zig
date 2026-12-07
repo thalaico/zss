@@ -22,6 +22,7 @@ const relayout = @import("./relayout.zig");
 const intrinsic = @import("./intrinsic.zig");
 
 const groups = zss.values.groups;
+const types = zss.values.types;
 const SpecifiedValues = groups.Tag.SpecifiedValues;
 const ComputedValues = groups.Tag.ComputedValues;
 
@@ -574,6 +575,7 @@ pub fn solveAllSizesIn(
     var computed_sizes: BlockComputedSizes = undefined;
     var sizes: BlockUsedSizes = undefined;
     sizes.was_auto_inline_size = false;
+    sizes.scrollbar_gutters = .{ 0, 0 };
     sizes.intrinsic = intrinsicFlags(computer.env, specified_sizes);
     setContainment(computer, &sizes.intrinsic);
     setContentAlignment(computer, &sizes.intrinsic);
@@ -582,6 +584,7 @@ pub fn solveAllSizesIn(
     const env = computer.env;
     solveWidthAndHorizontalMargins(env, specified_sizes, containing_block_width, &computed_sizes, &sizes);
     solveHorizontalBorderPadding(env, specified_sizes.horizontal_edges, percentage_base_unit, border_styles, &computed_sizes.horizontal_edges, &sizes);
+    addScrollbarGutters(computer, specified_sizes.content_width.box_sizing, &sizes);
     solveHeight(env, specified_sizes.content_height, containing_block_height, &computed_sizes.content_height, &sizes);
     solveVerticalEdges(env, specified_sizes.vertical_edges, percentage_base_unit, border_styles, &computed_sizes.vertical_edges, &sizes);
     // box-sizing: border-box — specified width/height includes padding and border.
@@ -867,6 +870,64 @@ fn solveWidthAndHorizontalMargins(
         },
         .em => unreachable,
         .rem => unreachable,
+    }
+}
+
+/// CSS Overflow 3 §5.1–§5.2: a scroll container's scrollbar gutters lie between its
+/// border and its padding area — taken from the content area (and added to its
+/// contents' size when it is sized intrinsically), painted as padding: they are used
+/// padding here (the computed padding stays as specified). The root element's used
+/// value is `auto`: its gutters are the viewport's (`initial.blockElement`).
+///
+/// A specified `width` (and `min-width`, `max-width`) holds the gutters as it holds a
+/// scrollbar (Chromium: a content-box size plus border and padding is the border box,
+/// the content box is that less the scrollbar too): with `box-sizing: content-box` they
+/// come out of it here, with `border-box` with the rest of the padding (`solveAllSizesIn`).
+/// An `auto` width that fills its containing block leaves them out of the content box as
+/// padding; one sized by its content (intrinsic sizes) adds them, as padding.
+/// The scrollbar gutters of a laid-out block box, inline-start and inline-end
+/// (`addScrollbarGutters`; their used widths, `BlockUsedSizes.scrollbar_gutters`, are
+/// not kept in the box tree), by its used `overflow`. Clamped to its border box less
+/// its borders, as a narrow box clamps them.
+pub fn boxScrollbarGutters(layout: *zss.Layout, view: Subtree.View, index: Subtree.Size) [2]Unit {
+    if (view.items(.type)[index] != .block) return .{ 0, 0 };
+    const node = view.items(.node)[index] orelse return .{ 0, 0 };
+    const bs = layout.computer.committedValue(.box_gen, .box_style, node) orelse return .{ 0, 0 };
+    if (!bs.scrollbar_gutter.stable) return .{ 0, 0 };
+    const g = types.scrollbarGutters(view.items(.overflow)[index].y, bs.scrollbar_gutter, bs.scrollbar_width);
+    const bo = view.items(.box_offsets)[index];
+    const borders = view.items(.borders)[index];
+    const inner = bo.border_size.w -| borders.left -| borders.right;
+    const end = @min(solve.positiveLength(.px, g[1]), inner);
+    return .{ @min(solve.positiveLength(.px, g[0]), inner -| end), end };
+}
+
+pub fn addScrollbarGutters(computer: *StyleComputer, box_sizing: anytype, sizes: *BlockUsedSizes) void {
+    sizes.scrollbar_gutters = .{ 0, 0 };
+    const bs = computer.getSpecifiedValue(.box_gen, .box_style);
+    if (!bs.scrollbar_gutter.stable) return;
+    // The element whose `overflow` the viewport takes (the root, or the body) has a
+    // used `overflow` of visible: no scroll container, no gutters.
+    const layout: *zss.Layout = @fieldParentPtr("computer", computer);
+    if (BoxGen.propagatesOverflowToViewport(layout, computer.current.node)) return;
+    const overflow = types.OverflowAxes.compute(bs.overflow_x, bs.overflow_y);
+    const g = types.scrollbarGutters(overflow.y, bs.scrollbar_gutter, bs.scrollbar_width);
+    var start = solve.positiveLength(.px, g[0]);
+    var end = solve.positiveLength(.px, g[1]);
+    // Narrower than its gutters, a box keeps no content box and gutters only as
+    // wide as its specified width (Chromium, measured: as a scrollbar).
+    if (box_sizing == .content_box) if (sizes.get(.inline_size)) |w| {
+        end = @min(end, w);
+        start = @min(start, w -| end);
+    };
+    sizes.padding_inline_start +|= start;
+    sizes.padding_inline_end +|= end;
+    sizes.scrollbar_gutters = .{ start, end };
+    if (box_sizing == .content_box) {
+        const both = start +| end;
+        sizes.min_inline_size = @max(0, sizes.min_inline_size -| both);
+        if (sizes.max_inline_size != std.math.maxInt(Unit)) sizes.max_inline_size = @max(0, sizes.max_inline_size -| both);
+        if (sizes.get(.inline_size)) |w| sizes.setValue(.inline_size, @max(0, w -| both));
     }
 }
 

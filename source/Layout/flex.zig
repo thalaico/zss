@@ -40,6 +40,7 @@ const Unit = zss.math.Unit;
 const types = zss.values.types;
 
 const Subtree = BoxTree.Subtree;
+const flow = @import("./flow.zig");
 const BoxGen = @import("./BoxGen.zig");
 const FlexContainerInfo = BoxGen.FlexContainerInfo;
 const intrinsic = @import("./intrinsic.zig");
@@ -552,9 +553,15 @@ fn flexBaseSize(f: *Flex, item: *Item) Unit {
     };
     // A: a definite used flex basis. The floor of the content box at zero that
     // `box-sizing` brings is not applied here.
+    // A content-box size holds the scrollbar gutters in the main axis (CSS Overflow 3
+    // §5.2; Chromium, measured: they are in `edges` but not added to it).
+    const gutters: Unit = if (f.column) 0 else blk: {
+        const g = flow.boxScrollbarGutters(layout, subtree, box);
+        break :blk g[0] +| g[1];
+    };
     if (specified) |value| {
         item.basis_definite = true;
-        return if (flags.border_box) value else value +| item.edges;
+        return if (flags.border_box) value else value +| item.edges -| @min(gutters, value);
     }
     if (basis == .auto) {
         // §7.2.3: `auto` is the main size property.
@@ -569,7 +576,7 @@ fn flexBaseSize(f: *Flex, item: *Item) Unit {
             .auto => {},
             .fixed => if (flags.specified_inline_size >= 0) {
                 item.basis_definite = true;
-                return flags.specified_inline_size +| item.edges;
+                return flags.specified_inline_size +| item.edges -| @min(gutters, flags.specified_inline_size);
             },
             .percentage => {
                 item.basis_definite = true;

@@ -1903,6 +1903,7 @@ fn inlineBlockSolveSizes(
     var computed: BlockComputedSizes = undefined;
     var used: BlockUsedSizes = undefined;
     used.was_auto_inline_size = false;
+    used.scrollbar_gutters = .{ 0, 0 };
     used.intrinsic = flow.intrinsicFlags(env, specified);
     flow.setContainment(computer, &used.intrinsic);
     flow.setContentAlignment(computer, &used.intrinsic);
@@ -2093,6 +2094,7 @@ fn inlineBlockSolveSizes(
         .em => unreachable,
         .rem => unreachable,
     }
+    flow.addScrollbarGutters(computer, specified.content_width.box_sizing, &used);
 
     {
         const multiplier = solve.borderWidthMultiplier(border_styles.top);
