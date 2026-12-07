@@ -1897,6 +1897,9 @@ pub const DashList = struct {
 /// `font-optical-sizing` (CSS Fonts 4 §6.11).
 pub const FontOpticalSizing = enum { auto, none };
 
+/// `font-kerning` (CSS Fonts 4 §6.4).
+pub const FontKerning = enum { auto, normal, none };
+
 /// `font-variation-settings` (CSS Fonts 4 §6.13): `normal` or axis values, interned by
 /// the environment; one entry per tag (the last given wins), sorted by tag (Chromium's
 /// computed value).

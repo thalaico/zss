@@ -765,6 +765,13 @@ pub const InlineFormattingContext = struct {
     /// Box generation: the content so far ends in a collapsible space, so
     /// another one collapses into it (CSS Text 3 §4.1.1).
     ends_in_collapsible_space: bool = false,
+    /// Box generation: the end of the text shaped last, which the text after it is
+    /// shaped with (CSS Text 3 §7.3: shaping is not broken across inline box
+    /// boundaries that change nothing about the glyphs); null once something between
+    /// them breaks shaping — any special glyph but the start or end of an inline box
+    /// with no margin, border or padding on that side and `vertical-align: baseline`
+    /// (`inline.zig` `ifcAddBoxStart` / `ifcAddBoxEnd`).
+    shape_tail: ?ShapeTail = null,
 
     line_boxes: ArrayListUnmanaged(LineBox) = .{},
 
@@ -908,6 +915,26 @@ pub const InlineFormattingContext = struct {
     const hb = @import("harfbuzz").c;
 
     pub const GlyphIndex = hb.hb_codepoint_t;
+
+    pub const ShapeTail = struct {
+        pub const max_glyphs = 8;
+        /// What shaped it (`inline.zig` `joinKey`): text is shaped together only with
+        /// text of an equal key.
+        key: [7]i64,
+        /// Its last typographic character units (at most two), as shaped.
+        text: [32]u8,
+        text_len: u8,
+        /// Their glyphs, the last entries of `glyphs` when recorded: glyph ids and
+        /// HarfBuzz advances (`Fonts.hb_units_per_px`), spacing not included.
+        ids: [max_glyphs]GlyphIndex,
+        advances: [max_glyphs]i32,
+        count: u8,
+        /// Index in `glyphs` of the first of them.
+        first: u32,
+        /// The text item's advance state after them (`inline.zig` `ItemAdvance`).
+        item_total: i64,
+        item_placed: math.Unit,
+    };
 
     pub const BoxProperties = struct {
         border: math.Unit = 0,

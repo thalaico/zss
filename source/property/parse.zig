@@ -1998,6 +1998,7 @@ pub fn font(ctx: *Context, declaration_index: Ast.Index, env: *Environment) !?Re
         .font_feature_settings = .{ .declared = .normal },
         .font_optical_sizing = .{ .declared = .auto },
         .font_variation_settings = .{ .declared = .normal },
+        .font_kerning = .{ .declared = .auto },
     } };
 }
 
@@ -2583,6 +2584,14 @@ pub fn @"font-optical-sizing"(ctx: *Context, declaration_index: Ast.Index) ?Retu
     const value = values.parse.keyword(ctx, types.FontOpticalSizing, &.{ .{ "auto", .auto }, .{ "none", .none } }) orelse return null;
     if (!ctx.empty()) return null;
     return .{ .font = .{ .font_optical_sizing = .{ .declared = value } } };
+}
+
+/// `auto | normal | none` (CSS Fonts 4 §6.4).
+pub fn @"font-kerning"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"font-kerning") {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.keyword(ctx, types.FontKerning, &.{ .{ "auto", .auto }, .{ "normal", .normal }, .{ "none", .none } }) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .font = .{ .font_kerning = .{ .declared = value } } };
 }
 
 /// `normal | [ <opentype-tag> <number> ]#` (CSS Fonts 4 §6.13). The computed list keeps

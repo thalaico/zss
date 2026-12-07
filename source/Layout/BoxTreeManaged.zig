@@ -67,6 +67,7 @@ pub fn appendInlineBox(box_tree: BoxTreeManaged, ifc: *Ifc) !Ifc.Size {
 }
 
 pub fn appendGlyph(box_tree: BoxTreeManaged, ifc: *Ifc, glyph: Ifc.GlyphIndex) !void {
+    ifc.shape_tail = null;
     try ifc.glyphs.append(box_tree.ptr.allocator, .{ .index = glyph, .metrics = undefined });
 }
 
@@ -106,6 +107,9 @@ pub fn appendSpecialGlyph(
             .LineBreak, .BoxStart, .BoxEnd, .InlineBlock, .Tab, .OutOfFlowInline, .OutOfFlowBlock, .Symbol, .Float => data,
         },
     };
+    // Anything but the start or end of an inline box breaks shaping (CSS Text 3 §7.3;
+    // the box's own edges are judged by the caller, `inline.zig`).
+    if (tag != .BoxStart and tag != .BoxEnd) ifc.shape_tail = null;
     try ifc.glyphs.append(box_tree.ptr.allocator, .{ .index = 0, .metrics = undefined });
     try ifc.glyphs.append(box_tree.ptr.allocator, .{ .index = @bitCast(special), .metrics = undefined });
 }

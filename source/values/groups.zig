@@ -320,6 +320,7 @@ pub const Font = struct {
     font_feature_settings: types.FontFeatureSettings,
     /// CSS Fonts 4 §6.11.
     font_optical_sizing: types.FontOpticalSizing,
+    font_kerning: types.FontKerning,
     /// CSS Fonts 4 §6.13.
     font_variation_settings: types.FontVariationSettings,
     /// CSS Text Decoration 4 §2.6, §2.7, §2.9 (inherited; the lines are the
@@ -360,6 +361,7 @@ pub const Font = struct {
         .pointer_events = .auto,
         .font_feature_settings = .normal,
         .font_optical_sizing = .auto,
+        .font_kerning = .auto,
         .font_variation_settings = .normal,
         .text_underline_offset = .auto,
         .text_underline_position = .{},

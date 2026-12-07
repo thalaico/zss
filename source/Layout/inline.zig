@@ -390,6 +390,15 @@ pub fn inlineElement(box_gen: *BoxGen, node: NodeId, inner_inline: BoxStyle.Inne
                 layout.advanceNode();
                 return;
             }
+            // HTML §4.5.29 / §15.3.10: `wbr` is a line break opportunity. As in Blink
+            // (a U+200B ZERO WIDTH SPACE control item): a soft wrap opportunity after
+            // the content before it (UAX #14 LB8), no glyph, and shaping broken there.
+            if (layout.computer.env.nodeTagEql(node, "wbr")) {
+                const wraps = zss.values.types.WhiteSpace.of(layout.computer.computedFont(.box_gen)).wraps();
+                try ifcAddBreakOpportunity(layout.allocator, ifc.ptr, wraps);
+                layout.advanceNode();
+                return;
+            }
 
             {
                 const data = .{
@@ -831,10 +840,24 @@ fn popInlineBox(box_gen: *BoxGen) !Ifc.Size {
 
 fn ifcAddBoxStart(box_tree: BoxTreeManaged, ifc: *Ifc, inline_box_index: Ifc.Size) !void {
     try box_tree.appendSpecialGlyph(ifc, .BoxStart, inline_box_index);
+    const s = ifc.slice();
+    if (breaksShaping(s.items(.margins)[inline_box_index].start, s.items(.inline_start)[inline_box_index], s.items(.vertical_align)[inline_box_index]))
+        ifc.shape_tail = null;
 }
 
 fn ifcAddBoxEnd(box_tree: BoxTreeManaged, ifc: *Ifc, inline_box_index: Ifc.Size) !void {
     try box_tree.appendSpecialGlyph(ifc, .BoxEnd, inline_box_index);
+    const s = ifc.slice();
+    if (breaksShaping(s.items(.margins)[inline_box_index].end, s.items(.inline_end)[inline_box_index], s.items(.vertical_align)[inline_box_index]))
+        ifc.shape_tail = null;
+}
+
+/// CSS Text 3 §7.3: shaping is broken at an inline box boundary where a margin,
+/// border or padding separating the characters in the inline axis is non-zero, or
+/// the box's `vertical-align` is not its initial value. (A bidi isolation boundary
+/// also breaks it: no text here is reordered, #35.)
+fn breaksShaping(margin: Unit, edge: Ifc.BoxProperties, vertical_align: zss.values.types.VerticalAlign) bool {
+    return margin != 0 or edge.border != 0 or edge.padding != 0 or vertical_align != .baseline;
 }
 
 /// The glyph a soft wrap opportunity at the end of the glyphs so far comes after:
@@ -890,6 +913,16 @@ fn addSymbol(box_gen: *BoxGen, ifc: *Ifc, shape: zss.values.types.MarkerShape, f
     try ifc.break_text.appendSlice(allocator, line_breaks.object_replacement);
     try layout.box_tree.appendSpecialGlyph(ifc, .Symbol, @intCast(index));
     ifc.ends_in_collapsible_space = false;
+}
+
+/// A soft wrap opportunity of its own (`wbr`): U+200B in the break text, a unit that
+/// ends at the glyph before it (`line_breaks.zig`).
+fn ifcAddBreakOpportunity(allocator: Allocator, ifc: *Ifc, wraps: bool) !void {
+    ifc.shape_tail = null;
+    // Nothing before it to end a line after.
+    if (ifc.break_units.items.len == 0) return;
+    try ifc.break_text.appendSlice(allocator, "\u{200B}");
+    try ifc.break_units.append(allocator, .{ .end = @intCast(ifc.break_text.items.len), .glyph = breakGlyph(ifc), .wrap = wraps, .node = @intCast(ifc.text_nodes.items.len) });
 }
 
 /// A forced line break; `br` is the element it is, if any (its geometry, CSSOM
@@ -1023,7 +1056,7 @@ fn addFaceText(layout: *Layout, ifc: *Ifc, box: Ifc.Size, primary_face: ?Fonts.F
     const variation: Fonts.Variation = .of(choice, size, .of(font));
     Fonts.setVariations(choice.hb_font, variation);
     const glyph_start: u32 = @intCast(ifc.glyphs.len);
-    try ifcAddText(layout.box_tree, ifc, text, begin, stop, choice.hb_font, .of(font), .of(font), font.font_feature_settings, item);
+    try ifcAddText(layout.box_tree, ifc, text, begin, stop, choice.hb_font, .of(font), .of(font), font.font_feature_settings, font.font_kerning != .none, item);
     const glyph_end: u32 = @intCast(ifc.glyphs.len);
     if (glyph_end == glyph_start) return;
     const pending_family: zss.values.types.FontFamilyPending = if (choice.pending) |p| @enumFromInt(p.family) else .none;
@@ -1064,7 +1097,7 @@ fn addFaceText(layout: *Layout, ifc: *Ifc, box: Ifc.Size, primary_face: ?Fonts.F
 
 /// Shape `text[begin..stop]` (a text node's text, or the part of it one face draws)
 /// with `font` and append its glyphs; source offsets are into `text`.
-fn ifcAddText(box_tree: BoxTreeManaged, ifc: *Ifc, text: []const u8, begin: usize, stop: usize, font: *hb.hb_font_t, white_space: zss.values.types.WhiteSpace, spacing: TextSpacing, features: zss.values.types.FontFeatureSettings, item: *ItemAdvance) !void {
+fn ifcAddText(box_tree: BoxTreeManaged, ifc: *Ifc, text: []const u8, begin: usize, stop: usize, font: *hb.hb_font_t, white_space: zss.values.types.WhiteSpace, spacing: TextSpacing, features: zss.values.types.FontFeatureSettings, kerning: bool, item: *ItemAdvance) !void {
     const buffer = hb.hb_buffer_create() orelse unreachable;
     defer hb.hb_buffer_destroy(buffer);
     // TODO: Need to put a limit on the length of text
@@ -1083,7 +1116,7 @@ fn ifcAddText(box_tree: BoxTreeManaged, ifc: *Ifc, text: []const u8, begin: usiz
     // time (Blink shapes a text item whole: kerning and ligatures see the spaces —
     // Liberation Sans kerns " T" by 18/64 px). A segment ends at a tab or a forced
     // break, which are not shaped.
-    var seg: Segment = .{ .pre_wrap = white_space.preWrap(), .spacing = spacing, .features = features };
+    var seg: Segment = .{ .pre_wrap = white_space.preWrap(), .spacing = spacing, .features = features, .kerning = kerning };
     defer seg.deinit(allocator);
     // The text item the runs belong to (Blink: one item per text node, split at
     // forced breaks); its width is rounded up as a whole (`ItemAdvance`).
@@ -1124,7 +1157,7 @@ fn ifcAddText(box_tree: BoxTreeManaged, ifc: *Ifc, text: []const u8, begin: usiz
         } else if (ch == '\t') {
             if (try seg.addText(allocator, text, run_begin, i)) ifc.ends_in_collapsible_space = false;
             try seg.flush(box_tree, ifc, buffer, font, item, wrap);
-            const space = try shapeRun(buffer, font, " ", true, seg.features);
+            const space = try shapeRun(buffer, font, " ", .{ .kerning = seg.kerning }, seg.features);
             const space_advance: u16 = if (space.len > 0) @intCast(std.math.clamp(unitsCeil(space[0].advance), 0, std.math.maxInt(u16))) else 0;
             try box_tree.appendSpecialGlyph(ifc, .Tab, space_advance);
             setSrc(ifc, 2, i);
@@ -1157,6 +1190,8 @@ const Segment = struct {
     spacing: TextSpacing = .{},
     /// `font-feature-settings` of the text (CSS Fonts 4 §6.12).
     features: zss.values.types.FontFeatureSettings = .normal,
+    /// `font-kerning` is not `none` (CSS Fonts 4 §6.4).
+    kerning: bool = true,
 
     const Piece = struct {
         kind: enum { text, collapsed_space, preserved_spaces },
@@ -1201,7 +1236,19 @@ const Segment = struct {
         }
         if (seg.pieces.items.len == 0) return;
         const allocator = box_tree.ptr.allocator;
-        const shaped = try shapeRun(buffer, font, seg.text.items, seg.spacing.letter == 0, seg.features);
+        const toggles: Toggles = .{ .ligatures = seg.spacing.letter == 0, .kerning = seg.kerning };
+        const key = joinKey(font, toggles, seg.features, seg.spacing);
+        // CSS Text 3 §7.3: shaped with the text before it, across the inline box
+        // boundaries between them that do not break shaping (Blink shapes the items of
+        // a run of one font as one text): its glyphs, and the last advance of the text
+        // before as shaped with it.
+        const joined: ?Joined = if (ifc.shape_tail) |*tail|
+            (if (std.meta.eql(tail.key, key)) try shapeJoined(buffer, font, tail, seg.text.items, toggles, seg.features) else null)
+        else
+            null;
+        const shaped = if (joined) |j| j.glyphs else try shapeRun(buffer, font, seg.text.items, toggles, seg.features);
+        if (joined) |j| patchTail(ifc, &ifc.shape_tail.?, j.tail_advance);
+        ifc.shape_tail = null;
         const t_glyphs = Layout.now();
         defer Layout.profile.glyph_ns +|= Layout.now() -| t_glyphs;
 
@@ -1237,6 +1284,7 @@ const Segment = struct {
             }
         }
         try finishPiece(ifc, allocator, pieces[p], piece_first, seg.pre_wrap);
+        ifc.shape_tail = tailOf(ifc, key, seg.text.items, shaped, item.*);
     }
 
     fn finishPiece(ifc: *Ifc, allocator: Allocator, piece: Piece, first: ?u32, pre_wrap: bool) !void {
@@ -1257,6 +1305,96 @@ const Segment = struct {
     }
 };
 
+/// What a text is shaped with: two texts are shaped as one only when it is equal
+/// (Blink breaks shaping where the font differs: its description holds the spacing
+/// and the features too).
+fn joinKey(font: *hb.hb_font_t, toggles: Toggles, features: zss.values.types.FontFeatureSettings, spacing: TextSpacing) [7]i64 {
+    const k = fontKey(font);
+    const features_ptr: usize = switch (features) {
+        .normal => 0,
+        .list => |l| @intFromPtr(l),
+    };
+    return .{
+        @bitCast(@as(u64, k.ptr)),                                       k.x_scale, k.y_scale, @bitCast(k.coords), @as(u2, @bitCast(toggles)),
+        @bitCast(@as(u64, features_ptr)), (@as(i64, spacing.letter) << 32) | @as(i64, @as(u32, @bitCast(spacing.word))),
+    };
+}
+
+const Joined = struct { glyphs: []const ShapedGlyph, tail_advance: i32 };
+
+/// Shape `text` after the tail of the text before it, as one text: the glyphs of
+/// `text` (clusters into it) and the new advance of the tail's last glyph. Null when
+/// shaping them together changes more than that advance — a glyph of the tail, one
+/// formed across the boundary (a ligature), or an advance shaped with less context
+/// than the tail had —: the texts are then shaped apart, as before.
+fn shapeJoined(buffer: *hb.hb_buffer_t, font: *hb.hb_font_t, tail: *const Ifc.ShapeTail, text: []const u8, toggles: Toggles, features: zss.values.types.FontFeatureSettings) !?Joined {
+    const arena = shape_arena.allocator();
+    const tail_text = tail.text[0..tail.text_len];
+    const both = try arena.alloc(u8, tail_text.len + text.len);
+    @memcpy(both[0..tail_text.len], tail_text);
+    @memcpy(both[tail_text.len..], text);
+    const joint = try shapeRun(buffer, font, both, toggles, features);
+    const n = tail.count;
+    if (joint.len <= n) return null;
+    for (joint[0..n], tail.ids[0..n], tail.advances[0..n], 0..) |g, id, advance, j| {
+        if (g.index != id or g.cluster >= tail_text.len) return null;
+        if (j + 1 < n and g.advance != advance) return null;
+    }
+    if (joint[n].cluster != tail_text.len) return null;
+    const rest = try arena.alloc(ShapedGlyph, joint.len - n);
+    for (rest, joint[n..]) |*r, g| r.* = .{ .index = g.index, .advance = g.advance, .cluster = g.cluster - @as(u32, @intCast(tail_text.len)) };
+    return .{ .glyphs = rest, .tail_advance = joint[n - 1].advance };
+}
+
+/// Give the tail's last glyph its advance as shaped with the text after it: its text
+/// item's width rounded up anew (`ItemAdvance`).
+fn patchTail(ifc: *Ifc, tail: *const Ifc.ShapeTail, advance: i32) void {
+    const last = tail.count - 1;
+    const delta = @as(i64, advance) - tail.advances[last];
+    if (delta == 0) return;
+    const metrics = &ifc.glyphs.items(.metrics)[tail.first + last];
+    const placed_before = tail.item_placed -| metrics.advance;
+    metrics.advance = unitsCeil(tail.item_total + delta) -| placed_before;
+}
+
+/// The tail of the segment just shaped (its last two typographic character units),
+/// for the text after it; null when it is too long or has a glyph the font lacks.
+fn tailOf(ifc: *const Ifc, key: [7]i64, text: []const u8, shaped: []const ShapedGlyph, item: ItemAdvance) ?Ifc.ShapeTail {
+    if (shaped.len == 0) return null;
+    // The first glyph of the next-to-last cluster.
+    var start = shaped.len - 1;
+    var clusters: usize = 1;
+    while (start > 0) {
+        if (shaped[start - 1].cluster != shaped[start].cluster) {
+            if (clusters == 2) break;
+            clusters += 1;
+        }
+        start -= 1;
+    }
+    const glyphs = shaped[start..];
+    const begin = glyphs[0].cluster;
+    if (glyphs.len > Ifc.ShapeTail.max_glyphs or text.len - begin > 32) return null;
+    var tail: Ifc.ShapeTail = .{
+        .key = key,
+        .text = undefined,
+        .text_len = @intCast(text.len - begin),
+        .ids = undefined,
+        .advances = undefined,
+        .count = @intCast(glyphs.len),
+        .first = @intCast(ifc.glyphs.len - glyphs.len),
+        .item_total = item.total,
+        .item_placed = item.placed,
+    };
+    @memcpy(tail.text[0..tail.text_len], text[begin..]);
+    for (glyphs, 0..) |g, j| {
+        // A glyph the font lacks is two entries (`appendShapedGlyph`).
+        if (g.index == 0) return null;
+        tail.ids[j] = g.index;
+        tail.advances[j] = g.advance;
+    }
+    return tail;
+}
+
 /// The last `count` glyph entries (a special glyph is two) came from byte
 /// `src` of the text node being added.
 fn setSrc(ifc: *Ifc, count: usize, src: usize) void {
@@ -1271,6 +1409,7 @@ fn dropTrailingCollapsibleSpace(ifc: *Ifc) void {
     if (spaces.len == 0 or !spaces[spaces.len - 1].collapsible or spaces[spaces.len - 1].glyph != ifc.glyphs.len - 1) return;
     _ = ifc.spaces.pop();
     ifc.glyphs.len -= 1;
+    ifc.shape_tail = null;
     // And its unit and byte of the break text.
     if (ifc.break_units.items.len > 0 and ifc.break_units.items[ifc.break_units.items.len - 1].glyph == ifc.glyphs.len) {
         _ = ifc.break_units.pop();
@@ -1372,14 +1511,14 @@ fn fontKey(font: *hb.hb_font_t) FontKey {
 }
 /// `features` is the interned feature list's address (0 for `normal`): equal lists are
 /// one pointer (`Environment.internFeatureList`).
-const ShapeKey = struct { font: FontKey, ligatures: bool, features: usize, text: []const u8 };
+const ShapeKey = struct { font: FontKey, toggles: Toggles, features: usize, text: []const u8 };
 const ShapeKeyContext = struct {
     pub fn hash(_: ShapeKeyContext, key: ShapeKey) u64 {
-        const seed = std.hash.Wyhash.hash(@intFromBool(key.ligatures) ^ key.features, std.mem.asBytes(&key.font));
+        const seed = std.hash.Wyhash.hash(@as(u2, @bitCast(key.toggles)) ^ key.features, std.mem.asBytes(&key.font));
         return std.hash.Wyhash.hash(seed, key.text);
     }
     pub fn eql(_: ShapeKeyContext, a: ShapeKey, b: ShapeKey) bool {
-        return std.meta.eql(a.font, b.font) and a.ligatures == b.ligatures and a.features == b.features and std.mem.eql(u8, a.text, b.text);
+        return std.meta.eql(a.font, b.font) and a.toggles == b.toggles and a.features == b.features and std.mem.eql(u8, a.text, b.text);
     }
 };
 threadlocal var shape_arena: std.heap.ArenaAllocator = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -1396,18 +1535,22 @@ pub fn resetShapeCache() void {
     _ = shape_arena.reset(.retain_capacity);
 }
 
+/// Features the text's style turns off: the optional ligatures, kerning.
+const Toggles = packed struct(u2) { ligatures: bool = true, kerning: bool = true };
+
 /// Shape `text` with `font`. Without `ligatures` the optional (common) ligatures
 /// are off: CSS Text 3 §7.2, "When the effective spacing between two characters
 /// is not zero ... user agents should not apply optional ligatures" (Blink turns
 /// off `liga` and `clig` for a non-zero letter-spacing). `features` are
 /// `font-feature-settings`, applied after that (CSS Fonts 4 §7.2: the property has the
-/// last word).
-fn shapeRun(buffer: *hb.hb_buffer_t, font: *hb.hb_font_t, text: []const u8, ligatures: bool, features: zss.values.types.FontFeatureSettings) ![]const ShapedGlyph {
+/// last word). Without `kerning` (`font-kerning: none`, CSS Fonts 4 §6.4) the `kern`
+/// feature is off (Blink).
+fn shapeRun(buffer: *hb.hb_buffer_t, font: *hb.hb_font_t, text: []const u8, toggles: Toggles, features: zss.values.types.FontFeatureSettings) ![]const ShapedGlyph {
     const feature_list: []const zss.values.types.Feature = switch (features) {
         .normal => &.{},
         .list => |l| l.features,
     };
-    const key: ShapeKey = .{ .font = fontKey(font), .ligatures = ligatures, .features = switch (features) {
+    const key: ShapeKey = .{ .font = fontKey(font), .toggles = toggles, .features = switch (features) {
         .normal => 0,
         .list => |l| @intFromPtr(l),
     }, .text = text };
@@ -1423,14 +1566,18 @@ fn shapeRun(buffer: *hb.hb_buffer_t, font: *hb.hb_font_t, text: []const u8, liga
         .{ .tag = hb.hb_tag_from_string("liga", 4), .value = 0, .start = 0, .end = all },
         .{ .tag = hb.hb_tag_from_string("clig", 4), .value = 0, .start = 0, .end = all },
     };
-    if (ligatures and feature_list.len == 0) {
+    if (toggles.ligatures and toggles.kerning and feature_list.len == 0) {
         hb.hb_shape(font, buffer, null, 0);
     } else {
-        var all_features: [66]hb.hb_feature_t = undefined;
+        var all_features: [67]hb.hb_feature_t = undefined;
         var n: usize = 0;
-        if (!ligatures) {
+        if (!toggles.ligatures) {
             all_features[0..2].* = no_ligatures;
             n = 2;
+        }
+        if (!toggles.kerning) {
+            all_features[n] = .{ .tag = hb.hb_tag_from_string("kern", 4), .value = 0, .start = 0, .end = all };
+            n += 1;
         }
         for (feature_list[0..@min(feature_list.len, all_features.len - n)]) |f| {
             all_features[n] = .{ .tag = hb.hb_tag_from_string(&f.tag, 4), .value = f.value, .start = 0, .end = all };
@@ -1460,7 +1607,7 @@ fn shapeRun(buffer: *hb.hb_buffer_t, font: *hb.hb_font_t, text: []const u8, liga
         }
         g.* = .{ .index = glyph_infos[i].codepoint, .advance = advance, .cluster = glyph_infos[i].cluster };
     }
-    try shape_cache.put(arena, .{ .font = key.font, .ligatures = ligatures, .features = key.features, .text = try arena.dupe(u8, text) }, glyphs);
+    try shape_cache.put(arena, .{ .font = key.font, .toggles = toggles, .features = key.features, .text = try arena.dupe(u8, text) }, glyphs);
     return glyphs;
 }
 
