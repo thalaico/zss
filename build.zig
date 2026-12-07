@@ -40,6 +40,7 @@ const deps = struct {
             });
             for (config.system_include_dirs) |dir| m.addSystemIncludePath(.{ .cwd_relative = dir });
             m.linkSystemLibrary("icuuc", .{});
+            m.linkSystemLibrary("icui18n", .{});
             icu_module = m;
             break :blk m;
         };

@@ -2849,16 +2849,153 @@ pub fn content(ctx: *Context, declaration_index: Ast.Index, env: *@import("../zs
         } } } };
     }
     // Try string (content: '' or content: 'text')
-    if (values.parse.string(ctx)) |loc| {
-        if (!ctx.empty()) return null;
-        const text_id = try env.addTextFromStringToken(loc, ctx.source_code);
-        // addTextFromStringToken returns TextId.empty_string (sentinel 0) for ''
-        if (text_id == @import("../zss.zig").Environment.TextId.empty_string) {
-            return .{ .generated_content = .{ .content = .{ .declared = .empty_string } } };
+    {
+        const save = ctx.savePoint();
+        if (values.parse.string(ctx)) |loc| {
+            if (ctx.empty()) {
+                const text_id = try env.addTextFromStringToken(loc, ctx.source_code);
+                // addTextFromStringToken returns TextId.empty_string (sentinel 0) for ''
+                if (text_id == @import("../zss.zig").Environment.TextId.empty_string) {
+                    return .{ .generated_content = .{ .content = .{ .declared = .empty_string } } };
+                }
+                return .{ .generated_content = .{ .content = .{ .declared = .{ .string = text_id } } } };
+            }
+            ctx.resetPoint(save);
         }
-        return .{ .generated_content = .{ .content = .{ .declared = .{ .string = text_id } } } };
     }
-    return null;
+    // CSS Content 3 §1.1: `<content-list> [ / [ <string> | <counter> | <attr()> ]+ ]?`.
+    // Not done (rejected): <image> items (`url()`, gradients), `leader()`,
+    // `content()`, `string()`, typed `attr()`.
+    var items: [64]types.ContentItem = undefined;
+    var len: usize = 0;
+    var alt_start: ?usize = null;
+    while (!ctx.empty()) {
+        if (len == items.len) return null;
+        if (alt_start == null) {
+            const save = ctx.savePoint();
+            if (ctx.next()) |item| {
+                if (item.tag == .token_delim and ctx.source_code.text[@intFromEnum(item.index.location(ctx.ast))] == '/') {
+                    if (len == 0) return null;
+                    alt_start = len;
+                    continue;
+                }
+            }
+            ctx.resetPoint(save);
+        }
+        const in_alt = alt_start != null;
+        items[len] = (try contentItem(ctx, env, in_alt)) orelse return null;
+        len += 1;
+    }
+    if (len == 0) return null;
+    if (alt_start) |a| if (a == len) return null;
+    const split = alt_start orelse len;
+    const list = try env.internContentList(.{ .items = items[0..split], .alt = items[split..len] });
+    return .{ .generated_content = .{ .content = .{ .declared = .{ .list = list } } } };
+}
+
+/// One <content-list> item; in the alternative text (`alt`) only a string,
+/// `counter()`, `counters()` or `attr()`.
+fn contentItem(ctx: *Context, env: *zss.Environment, alt: bool) !?types.ContentItem {
+    if (values.parse.string(ctx)) |loc| return .{ .string = try env.addTextFromStringToken(loc, ctx.source_code) };
+    if (!alt) if (values.parse.keyword(ctx, types.ContentItem, &.{
+        .{ "open-quote", .open_quote },
+        .{ "close-quote", .close_quote },
+        .{ "no-open-quote", .no_open_quote },
+        .{ "no-close-quote", .no_close_quote },
+    })) |kw| return kw;
+    const item = ctx.next() orelse return null;
+    if (item.tag != .function) {
+        ctx.resetPoint(item.index);
+        return null;
+    }
+    const loc = item.index.location(ctx.ast);
+    const Fn = enum { counter, counters, attr };
+    const which: Fn = if (ctx.source_code.identifierEqlIgnoreCase(loc, "counter"))
+        .counter
+    else if (ctx.source_code.identifierEqlIgnoreCase(loc, "counters"))
+        .counters
+    else if (ctx.source_code.identifierEqlIgnoreCase(loc, "attr"))
+        .attr
+    else {
+        ctx.resetPoint(item.index);
+        return null;
+    };
+    const state = ctx.enterSequence(item.index);
+    defer ctx.resetState(state);
+    switch (which) {
+        // CSS Lists 3 §4.6: counter( <counter-name>, <counter-style>? ),
+        // counters( <counter-name>, <string>, <counter-style>? ).
+        .counter, .counters => {
+            const name = (try counterName(ctx, env)) orelse return null;
+            var separator: @import("../zss.zig").Environment.TextId = .empty_string;
+            if (which == .counters) {
+                if (!commaNext(ctx)) return null;
+                const s = values.parse.string(ctx) orelse return null;
+                separator = try env.addTextFromStringToken(s, ctx.source_code);
+            }
+            var style: ?types.CounterStyleName = types.counter_styles.decimal_index;
+            if (!ctx.empty()) {
+                if (!commaNext(ctx)) return null;
+                if (values.parse.keyword(ctx, enum { none }, &.{.{ "none", .none }})) |_| {
+                    style = null;
+                } else style = (try counterStyleName(ctx, env)) orelse return null;
+            }
+            if (!ctx.empty()) return null;
+            return if (which == .counter)
+                .{ .counter = .{ .name = name, .style = style } }
+            else
+                .{ .counters = .{ .name = name, .separator = separator, .style = style } };
+        },
+        // CSS Values 5 §7.7: attr( <attr-name> , <string>? ) (the string form only).
+        .attr => {
+            const ident = values.parse.identifier(ctx) orelse return null;
+            const raw = try ctx.source_code.copyIdentifier(ident, .{ .allocator = env.allocator });
+            defer env.allocator.free(raw);
+            // An HTML document's attribute names are lowercase.
+            for (raw) |*ch| ch.* = std.ascii.toLower(ch.*);
+            const name = try env.addTextFromString(raw);
+            var fallback: ?@import("../zss.zig").Environment.TextId = null;
+            if (!ctx.empty()) {
+                if (!commaNext(ctx)) return null;
+                if (!ctx.empty()) {
+                    const s = values.parse.string(ctx) orelse return null;
+                    fallback = try env.addTextFromStringToken(s, ctx.source_code);
+                } else fallback = .empty_string;
+            }
+            if (!ctx.empty()) return null;
+            return .{ .attr = .{ .name = name, .fallback = fallback } };
+        },
+    }
+}
+
+/// A comma next (consumed); false with nothing consumed otherwise.
+fn commaNext(ctx: *Context) bool {
+    const save = ctx.savePoint();
+    const item = ctx.next() orelse return false;
+    if (item.tag == .token_comma) return true;
+    ctx.resetPoint(save);
+    return false;
+}
+
+/// CSS Content 3 §2.1: `auto | none | [ <string> <string> ]+` (`match-parent` is
+/// not taken: Chromium 145 rejects it).
+pub fn quotes(ctx: *Context, declaration_index: Ast.Index, env: *zss.Environment) !?ReturnType(.quotes) {
+    ctx.initDecl(declaration_index);
+    if (values.parse.keyword(ctx, types.Quotes, &.{ .{ "auto", .auto }, .{ "none", .none } })) |kw| {
+        if (!ctx.empty()) return null;
+        return .{ .font = .{ .quotes = .{ .declared = kw } } };
+    }
+    var pairs: [32][2]@import("../zss.zig").Environment.TextId = undefined;
+    var len: usize = 0;
+    while (!ctx.empty()) {
+        if (len == pairs.len) return null;
+        const open = values.parse.string(ctx) orelse return null;
+        const close = values.parse.string(ctx) orelse return null;
+        pairs[len] = .{ try env.addTextFromStringToken(open, ctx.source_code), try env.addTextFromStringToken(close, ctx.source_code) };
+        len += 1;
+    }
+    if (len == 0) return null;
+    return .{ .font = .{ .quotes = .{ .declared = .{ .pairs = try env.internQuotes(.{ .pairs = pairs[0..len] }) } } } };
 }
 // ---------------------------------------------------------------------------
 // CSS Animations 1 §4: the animation-* properties. Each longhand is a

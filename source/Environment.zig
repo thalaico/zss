@@ -107,6 +107,11 @@ idents: std.ArrayListUnmanaged([]const u8) = .empty,
 ident_ids: std.StringHashMapUnmanaged(u32) = .empty,
 /// Interned counter-reset / -set / -increment lists (`internCounterList`).
 counter_lists: std.StringHashMapUnmanaged(*const zss.values.types.CounterList) = .empty,
+/// Interned `content` lists and `quotes` pairs (`internContentList`, `internQuotes`).
+content_lists: std.StringHashMapUnmanaged(*const zss.values.types.ContentList) = .empty,
+/// `quotes: auto` marks by content language (`zss.quotes`).
+quotes_cache: zss.quotes.Cache = .empty,
+quote_lists: std.StringHashMapUnmanaged(*const zss.values.types.QuotePairs) = .empty,
 /// Interned transform lists (`internTransformList`).
 transform_lists: std.StringHashMapUnmanaged(*const zss.values.types.TransformList) = .empty,
 /// Grid identifiers (line and area names): `grid_idents.items[id - 1]` is the name of
@@ -392,6 +397,26 @@ pub fn deinit(env: *Environment) void {
             env.allocator.free(entry.key_ptr.*);
         }
         env.counter_lists.deinit(env.allocator);
+    }
+    {
+        var it = env.content_lists.iterator();
+        while (it.next()) |entry| {
+            const l = entry.value_ptr.*;
+            env.allocator.free(l.items.ptr[0 .. l.items.len + l.alt.len]);
+            env.allocator.destroy(l);
+            env.allocator.free(entry.key_ptr.*);
+        }
+        env.content_lists.deinit(env.allocator);
+        var qt = env.quote_lists.iterator();
+        while (qt.next()) |entry| {
+            env.allocator.free(entry.value_ptr.*.pairs);
+            env.allocator.destroy(entry.value_ptr.*);
+            env.allocator.free(entry.key_ptr.*);
+        }
+        env.quote_lists.deinit(env.allocator);
+        var kt = env.quotes_cache.keyIterator();
+        while (kt.next()) |k| env.allocator.free(k.*);
+        env.quotes_cache.deinit(env.allocator);
     }
     {
         var it = env.transform_lists.iterator();
@@ -1010,6 +1035,64 @@ pub fn internCounterList(env: *Environment, list: zss.values.types.CounterList) 
     return copy;
 }
 
+/// The environment's copy of a `content` list (`types.ContentList`): equal lists
+/// are one object.
+pub fn internContentList(env: *Environment, list: zss.values.types.ContentList) !*const zss.values.types.ContentList {
+    var key: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer key.deinit(env.allocator);
+    const w = key.writer(env.allocator);
+    inline for (.{ list.items, list.alt }) |part| {
+        for (part) |item| switch (item) {
+            .string => |t| try w.print("s{d};", .{@intFromEnum(t)}),
+            .counter => |c| try w.print("c{d},{?d};", .{ c.name, c.style }),
+            .counters => |c| try w.print("C{d},{d},{?d};", .{ c.name, @intFromEnum(c.separator), c.style }),
+            .attr => |a| try w.print("a{d},{?d};", .{ @intFromEnum(a.name), if (a.fallback) |f| @intFromEnum(f) else null }),
+            else => |q| try w.print("{s};", .{@tagName(q)}),
+        };
+        try w.writeAll("/");
+    }
+    const entry = try env.content_lists.getOrPut(env.allocator, key.items);
+    if (entry.found_existing) {
+        key.deinit(env.allocator);
+        return entry.value_ptr.*;
+    }
+    errdefer env.content_lists.removeByPtr(entry.key_ptr);
+    const owned_key = try key.toOwnedSlice(env.allocator);
+    errdefer env.allocator.free(owned_key);
+    const all = try env.allocator.alloc(zss.values.types.ContentItem, list.items.len + list.alt.len);
+    errdefer env.allocator.free(all);
+    @memcpy(all[0..list.items.len], list.items);
+    @memcpy(all[list.items.len..], list.alt);
+    const copy = try env.allocator.create(zss.values.types.ContentList);
+    copy.* = .{ .items = all[0..list.items.len], .alt = all[list.items.len..] };
+    entry.key_ptr.* = owned_key;
+    entry.value_ptr.* = copy;
+    return copy;
+}
+
+/// The environment's copy of a `quotes` list of pairs.
+pub fn internQuotes(env: *Environment, value: zss.values.types.QuotePairs) !*const zss.values.types.QuotePairs {
+    var key: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer key.deinit(env.allocator);
+    const w = key.writer(env.allocator);
+    for (value.pairs) |p| try w.print("{d},{d};", .{ @intFromEnum(p[0]), @intFromEnum(p[1]) });
+    const entry = try env.quote_lists.getOrPut(env.allocator, key.items);
+    if (entry.found_existing) {
+        key.deinit(env.allocator);
+        return entry.value_ptr.*;
+    }
+    errdefer env.quote_lists.removeByPtr(entry.key_ptr);
+    const owned_key = try key.toOwnedSlice(env.allocator);
+    errdefer env.allocator.free(owned_key);
+    const pairs = try env.allocator.dupe([2]TextId, value.pairs);
+    errdefer env.allocator.free(pairs);
+    const copy = try env.allocator.create(zss.values.types.QuotePairs);
+    copy.* = .{ .pairs = pairs };
+    entry.key_ptr.* = owned_key;
+    entry.value_ptr.* = copy;
+    return copy;
+}
+
 pub fn internShadowList(env: *Environment, list: zss.values.types.ShadowList) !*const zss.values.types.ShadowList {
     var key: std.ArrayListUnmanaged(u8) = .empty;
     errdefer key.deinit(env.allocator);
@@ -1460,6 +1543,9 @@ pub const PseudoLink = struct {
     parent: NodeId,
     child: ?NodeId,
     kind: Kind,
+    /// A text node: the next text node of its pseudo-element (one per text run of a
+    /// `content` list, `types.ContentList.segmentCount`).
+    next: ?NodeId = null,
 
     pub const Kind = enum { before, after, marker, text, details_content, default_summary, select_label };
 };
@@ -1577,7 +1663,8 @@ pub fn boxNextSibling(env: *const Environment, node: NodeId) ?NodeId {
         .before => env.flatFirstChild(link.parent) orelse env.pseudo_nodes.get(.{ .node = link.parent, .pseudo = .after }),
         .default_summary => if (env.details.get(link.parent.value)) |d| d.content else null,
         .details_content, .select_label => env.pseudo_nodes.get(.{ .node = link.parent, .pseudo = .after }),
-        .after, .text => null,
+        .after => null,
+        .text => link.next,
     };
     if (env.details.count() != 0) if (node.parent(env)) |p| if (env.details.get(p.value)) |d| {
         if (d.summary) |s| if (s.value == node.value and s.group == node.group) return d.content;
@@ -1609,6 +1696,9 @@ pub fn createPseudoNodes(env: *Environment) !void {
     defer keys.deinit(allocator);
     var texts: std.ArrayListUnmanaged(TextId) = .empty;
     defer texts.deinit(allocator);
+    // The number of text nodes each gets (a `content` list: one per text run).
+    var runs: std.ArrayListUnmanaged(usize) = .empty;
+    defer runs.deinit(allocator);
     {
         var it = env.cascade_db.pseudo_map.iterator();
         while (it.next()) |entry| {
@@ -1620,11 +1710,18 @@ pub fn createPseudoNodes(env: *Environment) !void {
                     .normal, .none => continue,
                     .empty_string => .empty_string,
                     .string => |id| id,
+                    // Its text is resolved by `zss.counters` (counters, quotes and
+                    // attributes where the box is).
+                    .list => .empty_string,
                 },
                 else => continue,
             };
             try keys.append(allocator, entry.key_ptr.*);
             try texts.append(allocator, text);
+            try runs.append(allocator, switch (declared.content.declared) {
+                .list => |list| @max(1, list.segmentCount()),
+                else => 1,
+            });
         }
     }
     if (keys.items.len == 0) return;
@@ -1634,9 +1731,19 @@ pub fn createPseudoNodes(env: *Environment) !void {
         break :blk g;
     };
 
+    // A node kept from an earlier run with another number of text runs is made anew.
+    for (keys.items, runs.items) |key, n| {
+        const element = env.pseudo_nodes.get(key) orelse continue;
+        var count: usize = 0;
+        var t = env.pseudo_links.get(element.value).?.child;
+        while (t) |text_node| : (t = env.pseudo_links.get(text_node.value).?.next) count += 1;
+        if (count == n) continue;
+        _ = env.pseudo_nodes.remove(key);
+        env.freePseudoNode(element);
+    }
     var new_count: u32 = 0;
-    for (keys.items) |key| {
-        if (!env.pseudo_nodes.contains(key)) new_count += 2;
+    for (keys.items, runs.items) |key, n| {
+        if (!env.pseudo_nodes.contains(key)) new_count += @intCast(1 + n);
     }
     // At most this many values beyond `node_count` (fewer when discarded
     // ones are reused).
@@ -1652,7 +1759,7 @@ pub fn createPseudoNodes(env: *Environment) !void {
         @memset(env.cascade_db.node_storage[old..], .{});
     }
 
-    for (keys.items, texts.items) |key, text| {
+    for (keys.items, texts.items, runs.items) |key, text, n| {
         const element: NodeId = env.pseudo_nodes.get(key) orelse blk: {
             const element: NodeId = .{ .group = group, .value = env.allocPseudoValue() };
             const text_node: NodeId = .{ .group = group, .value = env.allocPseudoValue() };
@@ -1663,6 +1770,14 @@ pub fn createPseudoNodes(env: *Environment) !void {
                 .kind = if (key.pseudo == .before) .before else .after,
             });
             try env.pseudo_links.put(allocator, text_node.value, .{ .parent = element, .child = null, .kind = .text });
+            var last = text_node;
+            for (1..n) |_| {
+                const next: NodeId = .{ .group = group, .value = env.allocPseudoValue() };
+                try env.pseudo_links.put(allocator, next.value, .{ .parent = element, .child = null, .kind = .text });
+                env.pseudo_links.getPtr(last.value).?.next = next;
+                env.node_properties.nodes[@intCast(next.value)] = .{ .category = .text, .text = .empty_string };
+                last = next;
+            }
             env.node_properties.nodes[@intCast(element.value)] = .{ .category = .element };
             break :blk element;
         };
@@ -1994,11 +2109,58 @@ pub fn createPseudoNode(env: *Environment, parent: NodeId, kind: PseudoLink.Kind
     return node;
 }
 
+/// Give pseudo node `node` one text node per string of `runs` (a `content` list's
+/// text runs, `types.ContentList.segmentCount`), reusing its text nodes. Returns
+/// whether any text changed.
+pub fn setPseudoTextRuns(env: *Environment, node: NodeId, runs: []const []const u8) !bool {
+    const allocator = env.allocator;
+    var old: std.ArrayListUnmanaged(NodeId) = .empty;
+    defer old.deinit(allocator);
+    var t = env.pseudo_links.get(node.value).?.child;
+    while (t) |text_node| : (t = env.pseudo_links.get(text_node.value).?.next) try old.append(allocator, text_node);
+    if (old.items.len == runs.len) {
+        for (old.items, runs) |text_node, run| {
+            if (!std.mem.eql(u8, env.getText(env.getNodeProperty(.text, text_node)), run)) break;
+        } else return false;
+    }
+    if (runs.len > old.items.len) {
+        const total = env.node_count + (runs.len - old.items.len);
+        if (env.node_properties.nodes.len < total) {
+            const len = env.node_properties.nodes.len;
+            env.node_properties.nodes = try allocator.realloc(env.node_properties.nodes, total);
+            @memset(env.node_properties.nodes[len..], .{});
+        }
+        if (env.cascade_db.node_storage.len < total) {
+            const len = env.cascade_db.node_storage.len;
+            env.cascade_db.node_storage = try allocator.realloc(env.cascade_db.node_storage, total);
+            @memset(env.cascade_db.node_storage[len..], .{});
+        }
+    }
+    var prev: ?NodeId = null;
+    for (runs, 0..) |run, i| {
+        const text_node: NodeId = if (i < old.items.len) old.items[i] else blk: {
+            const n: NodeId = .{ .group = node.group, .value = env.allocPseudoValue() };
+            try env.pseudo_links.put(allocator, n.value, .{ .parent = node, .child = null, .kind = .text });
+            break :blk n;
+        };
+        if (prev) |p| env.pseudo_links.getPtr(p.value).?.next = text_node else env.pseudo_links.getPtr(node.value).?.child = text_node;
+        env.node_properties.nodes[@intCast(text_node.value)] = .{ .category = .text, .text = try env.addTextFromString(run) };
+        prev = text_node;
+    }
+    if (prev) |p| env.pseudo_links.getPtr(p.value).?.next = null else env.pseudo_links.getPtr(node.value).?.child = null;
+    if (old.items.len > runs.len) for (old.items[runs.len..]) |extra| {
+        _ = env.pseudo_links.remove(extra.value);
+        try env.free_pseudo_values.append(allocator, extra.value);
+    };
+    return true;
+}
+
 fn freePseudoNode(env: *Environment, element: NodeId) void {
     _ = env.markers.remove(element.value);
     const link = env.pseudo_links.fetchRemove(element.value) orelse return;
-    if (link.value.child) |text| {
-        _ = env.pseudo_links.remove(text.value);
+    var next = link.value.child;
+    while (next) |text| {
+        next = if (env.pseudo_links.fetchRemove(text.value)) |t| t.value.next else null;
         env.free_pseudo_values.append(env.allocator, text.value) catch {};
     }
     env.free_pseudo_values.append(env.allocator, element.value) catch {};

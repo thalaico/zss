@@ -327,6 +327,8 @@ pub const Font = struct {
     text_underline_offset: types.TextUnderlineOffset,
     text_underline_position: types.TextUnderlinePosition,
     text_decoration_skip_ink: types.TextDecorationSkipInk,
+    /// CSS Content 3 §2.1.
+    quotes: types.Quotes,
     pub const initial_values = Font{
         .font = .default,
         .font_family = .serif, // the UA "standard font" (Chrome: Times New Roman)
@@ -352,6 +354,7 @@ pub const Font = struct {
         .list_style_type = .disc,
         .list_style_position = .outside,
         .list_style_image = .none,
+        .quotes = .auto,
         .cursor = .auto,
         .user_select = .auto,
         .pointer_events = .auto,

@@ -15,6 +15,7 @@ pub const custom_properties = @import("custom_properties.zig");
 pub const registered_properties = @import("registered_properties.zig");
 pub const containers = @import("containers.zig");
 pub const counters = @import("counters.zig");
+pub const quotes = @import("quotes.zig");
 pub const details = @import("details.zig");
 pub const select = @import("select.zig");
 

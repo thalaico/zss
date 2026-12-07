@@ -1687,7 +1687,63 @@ pub const Content = union(enum) {
     /// content: 'text' — generates an inline formatting context with shaped text.
     /// TextId indexes into Environment.texts; resolved at layout time via env.getText().
     string: @import("../zss.zig").Environment.TextId,
+    /// CSS Content 3 §1.1: a list of strings, counters, `attr()` and quotes (any
+    /// content but a single string), with its alternative text after `/`
+    /// (interned by `Environment.internContentList`). Its text depends on the
+    /// counters, the quote depth and the attributes where the box is: `zss.counters`
+    /// resolves it.
+    list: *const ContentList,
 };
+
+/// One item of a `content` list (CSS Content 3 §1.1; CSS Lists 3 §4.6 `counter()` /
+/// `counters()`; CSS Values 5 `attr()`, its string form).
+pub const ContentItem = union(enum) {
+    string: @import("../zss.zig").Environment.TextId,
+    /// `style` null: `none` (no text).
+    counter: struct { name: CounterName, style: ?CounterStyleName },
+    counters: struct { name: CounterName, separator: @import("../zss.zig").Environment.TextId, style: ?CounterStyleName },
+    /// The attribute's name (ASCII-lowercased) and the fallback string (an absent
+    /// attribute's text; `""` when none is given).
+    attr: struct { name: @import("../zss.zig").Environment.TextId, fallback: ?@import("../zss.zig").Environment.TextId },
+    open_quote,
+    close_quote,
+    no_open_quote,
+    no_close_quote,
+};
+
+pub const ContentList = struct {
+    items: []const ContentItem,
+    /// The alternative text (`/ <string | counter() | attr()>+`): kept for the
+    /// computed value; it is not rendered.
+    alt: []const ContentItem,
+
+    /// The text runs the list generates, as Chromium 145 makes them: one per item,
+    /// adjacent strings and `attr()` together (its computed value resolves `attr()`
+    /// and merges adjacent strings). Each is a text node of its own
+    /// (`Environment.PseudoLink.next`), shaped and rounded on its own.
+    pub fn segmentCount(list: *const ContentList) usize {
+        var n: usize = 0;
+        for (list.items, 0..) |item, i| {
+            if (isStringLike(item) and i > 0 and isStringLike(list.items[i - 1])) continue;
+            n += 1;
+        }
+        return n;
+    }
+
+    pub fn isStringLike(item: ContentItem) bool {
+        return item == .string or item == .attr;
+    }
+};
+
+/// CSS Content 3 §2.1 `quotes`: `auto` (the content language's, `zss.quotes`),
+/// `none`, or pairs of strings (interned by `Environment.internQuotes`).
+pub const Quotes = union(enum) {
+    auto,
+    none,
+    pairs: *const QuotePairs,
+};
+
+pub const QuotePairs = struct { pairs: []const [2]@import("../zss.zig").Environment.TextId };
 // ── CSS Transforms 1 / 2 ──────────────────────────────────────────────────────
 // Every transform function but perspective() parses (Transforms 2 §12). Painting is
 // flat (`transform-style: flat`, the initial value; the 3D rendering properties

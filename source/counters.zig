@@ -23,9 +23,22 @@
 //! text-transform, cursor) over the UA rules of CSS Lists 3 §3.1 and Blink's
 //! marker margins (`MarkerUa`).
 //!
+//! A `content` list (CSS Content 3 §1.1) of a ::before / ::after or a ::marker gets
+//! its text where the walk reaches the pseudo-element (after the pseudo-element's own
+//! counter properties): `counter()` is the innermost counter of the name in the
+//! counter style (CSS Lists 3 §4.6; a counter not in scope is instantiated on the
+//! pseudo-element at 0, §4.5), `counters()` all of them outermost first, joined by
+//! the separator; `attr()` the originating element's attribute (or the fallback);
+//! quotes by the quote depth (CSS Content 3 §2.2), kept in the walk's order: an
+//! open-quote takes the pair of the current depth (the last pair beyond them) and
+//! increments it, a close-quote decrements it first and produces nothing at depth 0.
+//! The marks are the `quotes` value's, or for `auto` the content language's
+//! (`zss.quotes`).
+//!
 //! Not done: `list-style-image` (the image is not shown: the marker is the counter
-//! style's, as for an image that does not load), `counter()` / `counters()` in
-//! `content`, `@counter-style`, `symbols()`.
+//! style's, as for an image that does not load), `@counter-style`, `symbols()`.
+//! The content language is the `lang` attribute's only (not `xml:lang`, the
+//! `Content-Language` header or meta).
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -66,11 +79,23 @@ const Frame = struct {
     /// and sets reach only counters instantiated in its subtree (from this index
     /// of `active`).
     floor: usize = 0,
+    /// CSS Contain 2 §3.4: under style containment the changes of the quote depth
+    /// stay in the subtree: the depth to restore when the walk leaves the element.
+    quote_restore: ?u32 = null,
     display: types.Display,
     list_style_type: types.ListStyleType,
     list_style_position: types.ListStylePosition,
     list_style_image: types.BackgroundImage,
+    quotes: types.Quotes,
     counters: groups.Counters,
+};
+
+/// The text a ::before / ::after with a `content` list gets (`Walk.contentText`).
+const TextWant = struct {
+    /// The originating element.
+    element: NodeId,
+    text_node: NodeId,
+    text: []const u8,
 };
 
 const Counter = struct {
@@ -96,6 +121,9 @@ const Wanted = struct {
     shape: types.MarkerShape,
     ua: MarkerUa,
     text: []const u8,
+    /// A `content` list's text runs (`types.ContentList.segmentCount`), each a text
+    /// node of its own; null: `text` alone.
+    runs: ?[]const []const u8 = null,
 };
 
 const Walk = struct {
@@ -110,6 +138,10 @@ const Walk = struct {
     reversed_without_value: bool = false,
     /// Final walk: the markers the list items get.
     wanted: ?*std.ArrayListUnmanaged(Wanted),
+    /// The texts of ::before / ::after with a `content` list.
+    texts: ?*std.ArrayListUnmanaged(TextWant) = null,
+    /// CSS Content 3 §2.2: the nesting depth of quotes, in the walk's order.
+    quote_depth: u32 = 0,
     /// First walk: `details` elements get their nodes (`zss.details`) as the walk
     /// reaches them, before it goes down into them.
     details: ?struct {
@@ -193,6 +225,7 @@ const Walk = struct {
             .list_style_type = field(.font, "list_style_type", storage, parent.list_style_type),
             .list_style_position = field(.font, "list_style_position", storage, parent.list_style_position),
             .list_style_image = field(.font, "list_style_image", storage, parent.list_style_image),
+            .quotes = field(.font, "quotes", storage, parent.quotes),
             .counters = .{
                 .counter_reset = field(.counters, "counter_reset", storage, parent.counters.counter_reset),
                 .counter_increment = field(.counters, "counter_increment", storage, parent.counters.counter_increment),
@@ -202,6 +235,21 @@ const Walk = struct {
         const list_item = display == .list_item;
         // §4.5: an element that generates no box changes no counter.
         if (display != .contents) try w.applyCounters(node, &frame.counters, list_item, parent.mark, parent.floor);
+        if (w.texts) |texts| if (env.pseudoLink(node)) |link| if (link.kind == .before or link.kind == .after) {
+            switch (field(.generated_content, "content", storage, @as(types.Content, .normal))) {
+                .list => |list| {
+                    var runs: std.ArrayListUnmanaged([]const u8) = .empty;
+                    try w.contentRuns(list, node, link.parent, frame.quotes, parent.mark, &runs);
+                    var text_node = link.child;
+                    for (runs.items) |run_text| {
+                        const t = text_node orelse break;
+                        try texts.append(w.arena, .{ .element = link.parent, .text_node = t, .text = run_text });
+                        text_node = env.pseudoLink(t).?.next;
+                    }
+                },
+                else => {},
+            }
+        };
         frame.mark = w.active.items.len;
         // CSS Contain 2 §3.3: style containment scopes `counter-increment` and
         // `counter-set` to the subtree (`types.Containment.of`: `contain: style`,
@@ -212,7 +260,10 @@ const Walk = struct {
             field(.box_style, "contain", storage, types.Contain.none),
             field(.box_style, "container_type", storage, types.ContainerType.normal),
             field(.box_style, "content_visibility", storage, types.ContentVisibility.visible),
-        ).style) frame.floor = frame.mark;
+        ).style) {
+            frame.floor = frame.mark;
+            frame.quote_restore = w.quote_depth;
+        }
         if (list_item) if (w.wanted) |wanted| try w.marker(node, &frame, wanted);
         return frame;
     }
@@ -275,6 +326,83 @@ const Walk = struct {
         calc.num +|= negated;
     }
 
+    /// The text of a `content` list at this point of the walk, for pseudo-element (or
+    /// marker) `creator` of `element`; a counter not in scope is instantiated on
+    /// `creator` (`parent_mark`: as for its counter properties).
+    /// The text runs of a `content` list (`types.ContentList.segmentCount`).
+    fn contentRuns(w: *Walk, list: *const types.ContentList, creator: NodeId, element: NodeId, quotes_value: types.Quotes, parent_mark: usize, runs: *std.ArrayListUnmanaged([]const u8)) !void {
+        var out: std.ArrayList(u8) = .empty;
+        for (list.items, 0..) |item, i| {
+            try w.contentItem(&out, item, creator, element, quotes_value, parent_mark);
+            const joins_next = i + 1 < list.items.len and types.ContentList.isStringLike(item) and types.ContentList.isStringLike(list.items[i + 1]);
+            if (joins_next) continue;
+            try runs.append(w.arena, out.items);
+            out = .empty;
+        }
+    }
+
+    fn contentItem(w: *Walk, out: *std.ArrayList(u8), item: types.ContentItem, creator: NodeId, element: NodeId, quotes_value: types.Quotes, parent_mark: usize) !void {
+        const env = w.env;
+        switch (item) {
+            .string => |id| try out.appendSlice(w.arena, env.getText(id)),
+            .counter => |c| {
+                const value = if (w.innermost(c.name)) |counter| counter.value else (try w.instantiate(c.name, creator, false, null, parent_mark)).value;
+                if (c.style) |s| try counter_styles.represent(out, w.arena, env.counterStyle(s), value);
+            },
+            .counters => |c| {
+                if (w.innermost(c.name) == null) _ = try w.instantiate(c.name, creator, false, null, parent_mark);
+                var first = true;
+                for (w.active.items) |counter| {
+                    if (counter.name != c.name) continue;
+                    if (!first) try out.appendSlice(w.arena, env.getText(c.separator));
+                    first = false;
+                    if (c.style) |s| try counter_styles.represent(out, w.arena, env.counterStyle(s), counter.value);
+                }
+            },
+            .attr => |a| {
+                if (env.nodeAttributeValueByName(element, env.getText(a.name))) |value| {
+                    const text = try env.getAttributeValueString(w.arena, value, .sensitive);
+                    try out.appendSlice(w.arena, text);
+                } else if (a.fallback) |f| try out.appendSlice(w.arena, env.getText(f));
+            },
+            .open_quote => {
+                try w.appendQuote(out, quotes_value, element, w.quote_depth, 0);
+                w.quote_depth +|= 1;
+            },
+            .close_quote => if (w.quote_depth > 0) {
+                w.quote_depth -= 1;
+                try w.appendQuote(out, quotes_value, element, w.quote_depth, 1);
+            },
+            .no_open_quote => w.quote_depth +|= 1,
+            .no_close_quote => w.quote_depth -|= 1,
+        }
+    }
+
+    /// The open (`which` 0) or close (1) quote of depth `depth` (Blink's
+    /// `QuotesData`: the last pair for a depth beyond them).
+    fn appendQuote(w: *Walk, out: *std.ArrayList(u8), quotes_value: types.Quotes, element: NodeId, depth: u32, which: usize) !void {
+        const env = w.env;
+        switch (quotes_value) {
+            .none => {},
+            .pairs => |p| {
+                const pair = p.pairs[@min(depth, p.pairs.len - 1)];
+                try out.appendSlice(w.arena, env.getText(pair[which]));
+            },
+            .auto => {
+                // Blink (`HTMLQuoteElement::AdjustPseudoStyleLocale`, csswg-drafts
+                // #5478): the pseudo-elements of a `q` or `blockquote` take the
+                // language of its parent.
+                const from = if (env.nodeTagEql(element, "q") or env.nodeTagEql(element, "blockquote")) element.parent(env) else element;
+                const lang = if (from) |f| try languageOf(env, w.arena, f) else "";
+                const marks = zss.quotes.forLanguage(&env.quotes_cache, env.allocator, lang);
+                const mark = marks[@as(usize, @min(depth, 1)) * 2 + which];
+                var buf: [4]u8 = undefined;
+                const n = std.unicode.utf8Encode(mark, &buf) catch return;
+                try out.appendSlice(w.arena, buf[0..n]);
+            },
+        }
+    }
+
     /// CSS Lists 3 §2.1: the marker of list item `node`.
     fn marker(w: *Walk, node: NodeId, frame: *const Frame, wanted: *std.ArrayListUnmanaged(Wanted)) !void {
         const env = w.env;
@@ -288,6 +416,12 @@ const Walk = struct {
             .none => return,
             .empty_string => return wanted.append(w.arena, .{ .element = node, .shape = .text, .ua = if (outside) .outside else .inside_text, .text = "" }),
             .string => |id| return wanted.append(w.arena, .{ .element = node, .shape = .text, .ua = if (outside) .outside else .inside_text, .text = env.getText(id) }),
+            .list => |list| {
+                const marker_quotes = if (marker_storage) |s| field(.font, "quotes", s, frame.quotes) else frame.quotes;
+                var runs: std.ArrayListUnmanaged([]const u8) = .empty;
+                try w.contentRuns(list, node, node, marker_quotes, frame.mark, &runs);
+                return wanted.append(w.arena, .{ .element = node, .shape = .text, .ua = if (outside) .outside else .inside_text, .text = "", .runs = runs.items });
+            },
             .normal => {},
         }
         switch (frame.list_style_type) {
@@ -329,6 +463,7 @@ const Walk = struct {
             .list_style_type = initial_font.list_style_type,
             .list_style_position = initial_font.list_style_position,
             .list_style_image = initial_font.list_style_image,
+            .quotes = initial_font.quotes,
             .counters = groups.Counters.initial_values,
         };
         var stack: std.ArrayListUnmanaged(Frame) = .empty;
@@ -349,12 +484,25 @@ const Walk = struct {
                 continue;
             }
             const frame = stack.pop() orelse break;
+            if (frame.quote_restore) |depth| w.quote_depth = depth;
             // What the element's children instantiated goes out of scope with it.
             w.active.shrinkRetainingCapacity(@min(frame.mark, w.active.items.len));
             next = if (stack.items.len == 0) null else env.boxNextSibling(frame.node);
         }
     }
 };
+
+/// The content language of `element` (HTML §3.2.6.2): the `lang` attribute of it or
+/// its nearest ancestor that has one; empty when none or `lang=""`.
+fn languageOf(env: *const Environment, arena: Allocator, element: NodeId) ![]const u8 {
+    var e: ?NodeId = element;
+    while (e) |node| : (e = node.parent(env)) {
+        if (env.getNodeProperty(.category, node) != .element) break;
+        const value = env.nodeAttributeValueByName(node, "lang") orelse continue;
+        return try env.getAttributeValueString(arena, value, .sensitive);
+    }
+    return "";
+}
 
 fn entriesOf(value: types.Counters) ?[]const types.CounterEntry {
     return switch (value) {
@@ -416,10 +564,11 @@ pub fn run(env: *Environment, allocator: Allocator, restyled: []const NodeId, ch
     var initial: std.AutoHashMapUnmanaged(CalcKey, i64) = .empty;
     var calcs: std.ArrayListUnmanaged(Calc) = .empty;
     var wanted: std.ArrayListUnmanaged(Wanted) = .empty;
+    var texts: std.ArrayListUnmanaged(TextWant) = .empty;
     var details_seen: std.AutoHashMapUnmanaged(usize, void) = .empty;
     var selects_seen: std.AutoHashMapUnmanaged(usize, void) = .empty;
     {
-        var first: Walk = .{ .env = env, .arena = arena, .calcs = &calcs, .initial = &initial, .wanted = &wanted, .details = .{
+        var first: Walk = .{ .env = env, .arena = arena, .calcs = &calcs, .initial = &initial, .wanted = &wanted, .texts = &texts, .details = .{
             .names = try zss.details.Names.init(env),
             .seen = &details_seen,
             .select_names = try zss.select.Names.init(env),
@@ -433,11 +582,20 @@ pub fn run(env: *Environment, allocator: Allocator, restyled: []const NodeId, ch
         if (first.reversed_without_value) {
             for (calcs.items) |calc| try initial.put(arena, calc.key, calc.num +| calc.last_nonzero);
             wanted.clearRetainingCapacity();
-            var second: Walk = .{ .env = env, .arena = arena, .calcs = null, .initial = &initial, .wanted = &wanted };
+            texts.clearRetainingCapacity();
+            var second: Walk = .{ .env = env, .arena = arena, .calcs = null, .initial = &initial, .wanted = &wanted, .texts = &texts };
             try second.run();
         }
     }
     try reconcile(env, allocator, arena, wanted.items, restyled, changed);
+    // The texts of ::before / ::after `content` lists: an element whose
+    // pseudo-element's text changed is laid out again.
+    for (texts.items) |want| {
+        const old = env.getText(env.getNodeProperty(.text, want.text_node));
+        if (std.mem.eql(u8, old, want.text)) continue;
+        try env.setNodeProperty(.text, want.text_node, try env.addTextFromString(want.text));
+        if (changed) |list| try list.append(allocator, want.element);
+    }
 }
 
 fn reconcile(env: *Environment, allocator: Allocator, arena: Allocator, wanted: []const Wanted, restyled: []const NodeId, changed: ?*std.ArrayListUnmanaged(NodeId)) !void {
@@ -447,20 +605,19 @@ fn reconcile(env: *Environment, allocator: Allocator, arena: Allocator, wanted: 
     for (wanted) |want| {
         try seen.put(arena, want.element.value, {});
         const new_marker: Environment.Marker = .{ .shape = want.shape, .ua = @intFromEnum(want.ua) };
+        const runs: []const []const u8 = want.runs orelse &.{want.text};
         if (env.pseudo_nodes.get(.{ .node = want.element, .pseudo = .marker })) |node| {
             const old = env.markers.get(node.value) orelse new_marker;
-            const text_node = env.pseudoLink(node).?.child.?;
-            const old_text = env.getText(env.getNodeProperty(.text, text_node));
-            const same_text = std.mem.eql(u8, old_text, want.text);
             const known = env.markers.contains(node.value);
             // A restyled element's ::marker values are taken anew; a change in them
             // is reported with the element's own (`cascade.restyle`).
             if (restyled_set.contains(want.element.value) or old.ua != new_marker.ua or !known) try buildStorage(env, want.element, node, want.ua);
-            if (same_text and std.meta.eql(old, new_marker) and known) continue;
-            if (!same_text) try env.setNodeProperty(.text, text_node, try env.addTextFromString(want.text));
+            const text_changed = try env.setPseudoTextRuns(node, runs);
+            if (!text_changed and std.meta.eql(old, new_marker) and known) continue;
             try env.markers.put(env.allocator, node.value, new_marker);
         } else {
-            const node = try env.createMarkerNode(want.element, try env.addTextFromString(want.text));
+            const node = try env.createMarkerNode(want.element, .empty_string);
+            _ = try env.setPseudoTextRuns(node, runs);
             try buildStorage(env, want.element, node, want.ua);
             try env.markers.put(env.allocator, node.value, new_marker);
         }
