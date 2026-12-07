@@ -253,6 +253,29 @@ pub fn parseWeight(allocator: Allocator, text: []const u8) Allocator.Error!?Rang
     return weightRange(parsed);
 }
 
+/// The `size-adjust` descriptor (CSS Fonts 5 §4.4, `<percentage [0,∞]>`) as a
+/// multiplier; null when the text is invalid (the initial 100% applies).
+pub fn parseSizeAdjust(allocator: Allocator, text: []const u8) Allocator.Error!?f32 {
+    var t = (try Tokens.init(allocator, text)) orelse return null;
+    defer t.deinit(allocator);
+    const p = t.acceptPercentage() orelse return null;
+    if (p < 0 or !t.done()) return null;
+    return p / 100;
+}
+
+/// An `ascent-override` / `descent-override` / `line-gap-override` descriptor
+/// (CSS Fonts 5 §4.5) as a fraction of the font size; null for `normal` and for
+/// invalid text (the font's own metric). One value, as `describe` takes it: the
+/// second (vertical) value is not supported.
+pub fn parseMetricOverride(allocator: Allocator, text: []const u8) Allocator.Error!?f32 {
+    var t = (try Tokens.init(allocator, text)) orelse return null;
+    defer t.deinit(allocator);
+    if (t.acceptIdent("normal")) return null;
+    const p = t.acceptPercentage() orelse return null;
+    if (p < 0 or !t.done()) return null;
+    return p / 100;
+}
+
 fn weightRange(parsed: ParsedWeight) Range {
     if (parsed.auto) return .{ .min = 400, .max = 400 };
     const a = weightNumber(parsed.values[0]);

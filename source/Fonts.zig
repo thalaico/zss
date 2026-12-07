@@ -161,6 +161,42 @@ pub fn createHbFont(face: FT_Face) ?*hb.hb_font_t {
     return font;
 }
 
+/// What an `@font-face` rule changes about its face (CSS Fonts 5 §4.4, §4.5), kept
+/// on the FreeType face (`FT_Face.generic.data`; a rule opens a face of its own, so
+/// two rules with one file differ). `size`: the `size-adjust` multiplier — it scales
+/// the glyphs, their advances and every metric of the face, so the face is made at
+/// the computed size times it (`adjustedSize`), while the computed font size and
+/// `em` stay as they are. `ascent` / `descent` / `line_gap`: the override
+/// percentages as fractions (null: `normal`, the font's own), times the effective
+/// (adjusted) font size.
+pub const FaceAdjust = struct {
+    size: f32 = 1,
+    ascent: ?f32 = null,
+    descent: ?f32 = null,
+    line_gap: ?f32 = null,
+
+    pub fn isNone(a: FaceAdjust) bool {
+        return a.size == 1 and a.ascent == null and a.descent == null and a.line_gap == null;
+    }
+};
+
+/// The face's `FaceAdjust` (none for a face no rule adjusts).
+pub fn faceAdjust(face: FT_Face) FaceAdjust {
+    const data = face.*.generic.data orelse return .{};
+    return @as(*const FaceAdjust, @ptrCast(@alignCast(data))).*;
+}
+
+/// Give `face` its rule's adjustments; `adjust` must outlive the face's use.
+pub fn setFaceAdjust(face: FT_Face, adjust: *const FaceAdjust) void {
+    face.*.generic.data = @constCast(@ptrCast(adjust));
+}
+
+/// The size `face` is made at for a computed font size: the size times the face's
+/// `size-adjust`, at the platform size (`platformSize`).
+pub fn adjustedSize(face: FT_Face, computed_size_px: f32) f32 {
+    return platformSize(computed_size_px * faceAdjust(face).size);
+}
+
 /// Size a face for `size_px`: the FreeType size (ascent / descent metrics, glyph
 /// loading) and the HarfBuzz scale in 16.16 (Blink: the size × 65536 as an int,
 /// truncated; `ptem` the size). The advances of a `createHbFont` font follow the
@@ -168,7 +204,7 @@ pub fn createHbFont(face: FT_Face) ?*hb.hb_font_t {
 pub fn setFaceSize(ft_face: FT_Face, hb_font: *hb.hb_font_t, computed_size_px: f32) void {
     // The font is made at the platform size (`platformSize`: Chromium measured, 10
     // digits of Arial at 12.515625px are 11831/64 px wide — the advances of 12.51px).
-    const size_px = platformSize(computed_size_px);
+    const size_px = adjustedSize(ft_face, computed_size_px);
     const size_26_6: i32 = @intFromFloat(size_px * 64.0);
     _ = hb.FT_Set_Char_Size(ft_face, 0, size_26_6, 72, 72);
     const max_scale: f32 = @floatFromInt(std.math.maxInt(c_int) - 128);
@@ -655,12 +691,15 @@ pub const Variation = struct {
 
     pub const max_axes = 34;
 
-    /// The variation of a text of `size_px` px in `choice`'s face under `axes`.
+    /// The variation of a text of computed size `size_px` px in `choice`'s face under
+    /// `axes`.
     pub fn of(choice: Choice, size_px: f32, axes: Axes) Variation {
         return .{
             .wght = choice.wght,
-            // CSS Fonts 4 §6.11: `auto` sets `opsz` to the font size (Chromium: in CSS px).
-            .opsz = if (axes.optical_sizing and hasAxis(choice.hb_font, opsz_tag)) size_px else 0,
+            // CSS Fonts 4 §6.11: `auto` sets `opsz` to the font size (Chromium: in CSS px),
+            // the face's effective size under `size-adjust` (Chromium measured: Inter at
+            // 20px with 110% has the advances of 22px).
+            .opsz = if (axes.optical_sizing and hasAxis(choice.hb_font, opsz_tag)) size_px * faceAdjust(choice.ft_face).size else 0,
             .settings = axes.settings,
         };
     }
@@ -1187,9 +1226,10 @@ pub const LineMetrics = struct {
 /// the file's `sxHeight` plus the `xhgt` delta at the instance, rounded to a font
 /// unit as FreeType rounds it.
 pub fn lineMetrics(fonts: *const Fonts, handle: Handle, computed_size_px: f32, chain: []const types.FontFamily, weight: types.FontWeight, style: types.FontStyle, axes: Axes) LineMetrics {
-    const font_size_px = platformSize(computed_size_px);
     const entry = fonts.entryFor(handle) orelse return .{};
     const face = entry.ft_face;
+    // The face's effective size (`size-adjust`, CSS Fonts 5 §4.4).
+    const font_size_px = adjustedSize(face, computed_size_px);
     if (face.*.units_per_EM == 0) return .{};
     var x_height_units: i32 = fileXHeight(entry.hb_font);
     var cap_height_units: i32 = fileCapHeight(entry.hb_font);
@@ -1199,7 +1239,7 @@ pub fn lineMetrics(fonts: *const Fonts, handle: Handle, computed_size_px: f32, c
         if (fonts.faceFor(chain, handle, weight, style, ' ', 0)) |choice| if (choice.ft_face == face) {
             // The instance its text is drawn with: weight, optical size and settings
             // (Chromium measured: Inter's x-height at 16px is that of `opsz` 16).
-            setVariations(choice.hb_font, Variation.of(choice, font_size_px, axes));
+            setVariations(choice.hb_font, Variation.of(choice, platformSize(computed_size_px), axes));
             var len: c_uint = 0;
             const coords = hb.hb_font_get_var_coords_normalized(choice.hb_font, &len);
             n = @min(len, fixed.len);
@@ -1224,10 +1264,15 @@ pub fn lineMetrics(fonts: *const Fonts, handle: Handle, computed_size_px: f32, c
             cap_height_units = @intCast(face.*.glyph.*.metrics.horiBearingY);
         }
     }
-    return .{
+    const metrics = overriddenMetrics(face, font_size_px, .{
         .ascent = @round(@as(f32, @floatFromInt(face.*.ascender)) * scale),
         .descent = @round(@as(f32, @floatFromInt(-face.*.descender)) * scale),
         .line_gap = @round(@as(f32, @floatFromInt(@max(0, line_gap))) * scale),
+    });
+    return .{
+        .ascent = metrics.ascent,
+        .descent = metrics.descent,
+        .line_gap = metrics.line_gap,
         .x_height = @as(f32, @floatFromInt(x_height_units)) * scale,
         .cap_height = @as(f32, @floatFromInt(@max(0, cap_height_units))) * scale,
     };
@@ -1260,8 +1305,7 @@ pub const UnitMetrics = struct {
 };
 
 pub fn unitMetrics(fonts: *const Fonts, handle: Handle, computed_size_px: f32, chain: []const types.FontFamily, weight: types.FontWeight, style: types.FontStyle, axes: Axes) UnitMetrics {
-    const font_size_px = platformSize(computed_size_px);
-    const m = fonts.lineMetrics(handle, font_size_px, chain, weight, style, axes);
+    const m = fonts.lineMetrics(handle, computed_size_px, chain, weight, style, axes);
     var x_height = m.x_height;
     var cap_height = m.cap_height;
     // A font without OS/2 `sxHeight` / `sCapHeight` (version < 2: DejaVu Sans Mono):
@@ -1269,6 +1313,7 @@ pub fn unitMetrics(fonts: *const Fonts, handle: Handle, computed_size_px: f32, c
     // font's light hinting), whole pixels — Chromium measured: 16px DejaVu Sans Mono
     // has 1ex = 9px, 1cap = 12px where the outlines say 8.75 and 11.66.
     if (fonts.entryFor(handle)) |entry| {
+        const font_size_px = adjustedSize(entry.ft_face, computed_size_px);
         if (fileXHeight(entry.hb_font) <= 0) if (hintedLetterTop(entry.ft_face, font_size_px, 'x')) |top| {
             x_height = top;
         };
@@ -1280,10 +1325,10 @@ pub fn unitMetrics(fonts: *const Fonts, handle: Handle, computed_size_px: f32, c
         // The fallbacks are ems (CSS Values 4 §6.1.1): of the computed size.
         .ex = if (x_height > 0) x_height else computed_size_px / 2,
         .cap = if (cap_height > 0) cap_height else m.ascent,
-        .ch = fonts.advanceOf(handle, font_size_px, chain, weight, style, axes, '0') orelse computed_size_px / 2,
+        .ch = fonts.advanceOf(handle, computed_size_px, chain, weight, style, axes, '0') orelse computed_size_px / 2,
         // Blink takes U+6C34 from the primary font only (Chromium measured: Arial has
         // none and 1ic is 1em though a CJK face here has it).
-        .ic = if (fonts.entryFor(handle)) |entry| (if (hb.FT_Get_Char_Index(entry.ft_face, 0x6C34) != 0) fonts.advanceOf(handle, font_size_px, chain, weight, style, axes, 0x6C34) else null) orelse computed_size_px else computed_size_px,
+        .ic = if (fonts.entryFor(handle)) |entry| (if (hb.FT_Get_Char_Index(entry.ft_face, 0x6C34) != 0) fonts.advanceOf(handle, computed_size_px, chain, weight, style, axes, 0x6C34) else null) orelse computed_size_px else computed_size_px,
         .normal_line_height = m.ascent + m.descent + m.line_gap,
     };
 }
@@ -1313,19 +1358,20 @@ fn hintedLetterTop(face: FT_Face, size_px: f32, cp: u21) ?f32 {
 /// instance — the advance its text gets: a web face's hinted whole-pixel advance
 /// (`createHintedHbFont`, Chromium measured: 10ch of Liberation Serif at 13.3333px is
 /// 70px), any other face's unhinted one; null when no face has it.
-fn advanceOf(fonts: *const Fonts, handle: Handle, font_size_px: f32, chain: []const types.FontFamily, weight: types.FontWeight, style: types.FontStyle, axes: Axes, cp: u21) ?f32 {
+fn advanceOf(fonts: *const Fonts, handle: Handle, computed_size_px: f32, chain: []const types.FontFamily, weight: types.FontWeight, style: types.FontStyle, axes: Axes, cp: u21) ?f32 {
     const choice = fonts.faceFor(chain, handle, weight, style, cp, 0) orelse return null;
     const face = choice.ft_face;
+    const font_size_px = adjustedSize(face, computed_size_px);
     if (face.*.units_per_EM == 0) return null;
     const index = hb.FT_Get_Char_Index(face, cp);
     if (index == 0) return null;
     if (hb.hb_font_get_user_data(choice.hb_font, &whole_px_key) != null) {
-        if (face.*.face_flags & hb.FT_FACE_FLAG_MULTIPLE_MASTERS != 0) setVariations(choice.hb_font, Variation.of(choice, font_size_px, axes));
-        setFaceSize(face, choice.hb_font, font_size_px);
+        if (face.*.face_flags & hb.FT_FACE_FLAG_MULTIPLE_MASTERS != 0) setVariations(choice.hb_font, Variation.of(choice, platformSize(computed_size_px), axes));
+        setFaceSize(face, choice.hb_font, computed_size_px);
         return @as(f32, @floatFromInt(hb.hb_font_get_glyph_h_advance(choice.hb_font, index))) / @as(f32, hb_units_per_px);
     }
     if (face.*.face_flags & hb.FT_FACE_FLAG_MULTIPLE_MASTERS != 0) {
-        setVariations(choice.hb_font, Variation.of(choice, font_size_px, axes));
+        setVariations(choice.hb_font, Variation.of(choice, platformSize(computed_size_px), axes));
         var fixed: [16]hb.FT_Fixed = undefined;
         var len: c_uint = 0;
         const coords = hb.hb_font_get_var_coords_normalized(choice.hb_font, &len);
@@ -1343,7 +1389,8 @@ fn advanceOf(fonts: *const Fonts, handle: Handle, font_size_px: f32, chain: []co
 
 /// The ascent, descent and line gap of `face` at `font_size_px`, each rounded to whole
 /// pixels as `lineMetrics` rounds them (an outline face's default instance).
-pub fn faceLineMetrics(face: FT_Face, font_size_px: f32) LineMetrics {
+pub fn faceLineMetrics(face: FT_Face, computed_size_px: f32) LineMetrics {
+    const font_size_px = computed_size_px * faceAdjust(face).size;
     const size_26_6: i32 = @intFromFloat(std.math.clamp(font_size_px * 64.0, 0, 1 << 24));
     if (bitmapStrike(face, size_26_6)) |strike| {
         // A bitmap face: the strike's metrics scaled to the size (Skia scales a
@@ -1361,11 +1408,23 @@ pub fn faceLineMetrics(face: FT_Face, font_size_px: f32) LineMetrics {
     if (face.*.units_per_EM == 0) return .{};
     const scale = font_size_px / @as(f32, @floatFromInt(face.*.units_per_EM));
     const line_gap: i32 = @as(i32, face.*.height) - @as(i32, face.*.ascender) + @as(i32, face.*.descender);
-    return .{
+    return overriddenMetrics(face, font_size_px, .{
         .ascent = @round(@as(f32, @floatFromInt(face.*.ascender)) * scale),
         .descent = @round(@as(f32, @floatFromInt(-face.*.descender)) * scale),
         .line_gap = @round(@as(f32, @floatFromInt(@max(0, line_gap))) * scale),
-    };
+    });
+}
+
+/// `metrics` with the face's `ascent-override` / `descent-override` /
+/// `line-gap-override` (CSS Fonts 5 §4.5): the percentage times the effective font
+/// size `font_size_px`, rounded to whole pixels as the font's own metrics are.
+fn overriddenMetrics(face: FT_Face, font_size_px: f32, metrics: LineMetrics) LineMetrics {
+    const adjust = faceAdjust(face);
+    var m = metrics;
+    if (adjust.ascent) |a| m.ascent = @round(a * font_size_px);
+    if (adjust.descent) |d| m.descent = @round(d * font_size_px);
+    if (adjust.line_gap) |g| m.line_gap = @round(g * font_size_px);
+    return m;
 }
 
 pub fn getCharWidthMetrics(fonts: *const Fonts, handle: Handle, font_size_px: f32) CharWidthMetrics {
