@@ -1381,6 +1381,14 @@ pub fn setContentAlignment(computer: *const StyleComputer, flags: *BoxTree.Subtr
         // HTML §15.5.3: a button with any other `display` behaves as `flow-root`.
         else => if (!isButton(computer)) return,
     }
+    // A drop-down box centres its label line in its content box (HTML §15.5.16;
+    // Chromium measured: a 40px select puts the label 10.5px down; `zss.select`).
+    const env = computer.env;
+    if (env.selects.count() != 0 and env.selects.contains(computer.current.node.value) and env.pseudoLink(computer.current.node) == null) {
+        flags.align_content = .center;
+        flags.align_content_overflow = .none;
+        return;
+    }
     flags.align_content = box_style.align_content;
     flags.align_content_overflow = box_style.align_content_overflow;
 }
@@ -1487,10 +1495,30 @@ pub fn containedHeight(flags: BoxTree.Subtree.IntrinsicFlags, content_height: Un
     return if (flags.sized_as_empty_grid) content_height else 0;
 }
 
+/// The content height of list box `index` (`IntrinsicFlags.list_box_rows` > 0;
+/// HTML §15.5.16 leaves it to the UA — Blink's, measured): its display size times
+/// the height of its tallest row, a row being an option's (or other child's) border
+/// box, margins left out; without one, or under size containment, the empty row.
+/// `skip` is the block's (popFlowBlock calls this before it is stored).
+pub fn listBoxHeight(subtree: Subtree.View, index: Subtree.Size, skip: Subtree.Size, flags: BoxTree.Subtree.IntrinsicFlags) Unit {
+    if (flags.contain == .size and flags.explicit_height >= 0) return flags.explicit_height;
+    var row: Unit = 0;
+    if (flags.contain != .size) {
+        const skips = subtree.items(.skip);
+        const offsets = subtree.items(.box_offsets);
+        var child = index + 1;
+        const end = index + skip;
+        while (child < end) : (child += skips[child]) row = @max(row, offsets[child].border_size.h);
+    }
+    if (row == 0) row = flags.list_box_empty_row;
+    return zss.math.mulDivFloor(row, flags.list_box_rows, 1);
+}
+
 pub fn solveUsedHeight(sizes: BlockUsedSizes, width: Unit, content_height: Unit) Unit {
     // Size containment on the block axis (CSS Contain 2 §3.1): the height of a box
-    // without content, or its explicit intrinsic height (CSS Sizing 4 §5.2).
-    const auto_height = if (sizes.intrinsic.contain == .size) containedHeight(sizes.intrinsic, content_height) else content_height;
+    // without content, or its explicit intrinsic height (CSS Sizing 4 §5.2). A list
+    // box's height has been made from its rows (`listBoxHeight`).
+    const auto_height = if (sizes.intrinsic.contain == .size and sizes.intrinsic.list_box_rows == 0) containedHeight(sizes.intrinsic, content_height) else content_height;
     if (sizes.intrinsic.ratio.value != 0) return sizes.intrinsic.ratio.usedBlockSize(
         width,
         sizes.border_inline_start +| sizes.border_inline_end +| sizes.padding_inline_start +| sizes.padding_inline_end,

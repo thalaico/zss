@@ -16,6 +16,7 @@ pub const registered_properties = @import("registered_properties.zig");
 pub const containers = @import("containers.zig");
 pub const counters = @import("counters.zig");
 pub const details = @import("details.zig");
+pub const select = @import("select.zig");
 
 
 pub const BoxTree = @import("BoxTree.zig");

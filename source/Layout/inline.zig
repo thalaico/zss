@@ -66,8 +66,6 @@ pub fn beginMode(box_gen: *BoxGen, size_mode: SizeMode, containing_block_size: C
     const parent_float_ctx: ?flow.FloatContext = null;
     try box_gen.inline_context.pushIfc(box_gen.getLayout().allocator, ifc, size_mode, containing_block_size, parent_float_ctx);
 
-    try pushRootInlineBox(box_gen);
-
     // Set IFC font properties from the containing block's pre-read values.
     // CSS inheritance means the containing block already has correct inherited
     // font/color. Setting at creation time (not bottom-up in popFlowBlock)
@@ -84,6 +82,7 @@ pub fn beginMode(box_gen: *BoxGen, size_mode: SizeMode, containing_block_size: C
         break :blk if (box_gen.stacks.block_info.top) |block_info| block_info.node else null;
     };
     ifc.container_node = container_node;
+    try pushRootInlineBox(box_gen);
     if (container_node) |node| {
         const layout = box_gen.getLayout();
         const parent_index: u32 = @intCast(node.value);
@@ -710,8 +709,11 @@ fn pushRootInlineBox(box_gen: *BoxGen) !void {
 
     const index = try layout.box_tree.appendInlineBox(ifc.ptr);
     setDataRootInlineBox(ifc.ptr, index);
-    // The root inline box takes the containing block's font (its strut).
-    const block_font = if (box_gen.stacks.block_info.top) |info| layout.computer.committedValue(.box_gen, .font, info.node) else null;
+    // The root inline box takes the containing block's font (its strut): the IFC's
+    // container (in a shrink-to-fit pass the block being measured, which pushes no
+    // block_info; its strut was the inline-block's font before s125).
+    const block_font = (if (ifc.ptr.container_node) |node| layout.computer.committedValue(.box_gen, .font, node) else null) orelse
+        if (box_gen.stacks.block_info.top) |info| layout.computer.committedValue(.box_gen, .font, info.node) else null;
     const root_font = block_font orelse layout.computer.computedFont(.box_gen);
     setInlineBoxMetrics(layout, ifc.ptr, index, root_font, .baseline, null);
     try ifcAddBoxStart(layout.box_tree, ifc.ptr, index);

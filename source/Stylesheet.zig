@@ -332,6 +332,29 @@ pub fn create(
     source_code: SourceCode,
     env: *Environment,
 ) !Stylesheet {
+    return createWith(allocator, ast, rule_list_index, source_code, env, false);
+}
+
+/// `create` for the UA sheet: Blink's internal pseudo-classes are parsed
+/// (`selectors.Parser.user_agent`).
+pub fn createUserAgent(
+    allocator: Allocator,
+    ast: Ast,
+    rule_list_index: Ast.Index,
+    source_code: SourceCode,
+    env: *Environment,
+) !Stylesheet {
+    return createWith(allocator, ast, rule_list_index, source_code, env, true);
+}
+
+fn createWith(
+    allocator: Allocator,
+    ast: Ast,
+    rule_list_index: Ast.Index,
+    source_code: SourceCode,
+    env: *Environment,
+    user_agent: bool,
+) !Stylesheet {
     var stylesheet = Stylesheet{
         .namespaces = .{},
         .decl_urls = .init(env),
@@ -352,6 +375,7 @@ pub fn create(
         .unsorted_selectors = .{},
         .layers = &layers,
     };
+    ctx.selector_parser.user_agent = user_agent;
     defer ctx.selector_parser.deinit();
     defer ctx.unsorted_selectors.deinit(allocator);
     defer ctx.parents.deinit(allocator);

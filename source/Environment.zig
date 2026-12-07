@@ -74,6 +74,11 @@ marker_ua_blocks: ?[4]zss.Declarations.Block = null,
 details: std.AutoHashMapUnmanaged(usize, Details) = .empty,
 /// The UA declaration blocks of `zss.details`, parsed once.
 details_ua_blocks: ?[4]zss.Declarations.Block = null,
+/// The label node of each `select` element rendered as a drop-down box (HTML
+/// §15.5.16, `zss.select`), by the element's value.
+selects: std.AutoHashMapUnmanaged(usize, Select) = .empty,
+/// The UA declaration blocks of `zss.select`, parsed once.
+select_ua_blocks: ?[2]zss.Declarations.Block = null,
 next_url_id: ?UrlId.Int,
 urls_to_images: std.AutoArrayHashMapUnmanaged(UrlId, zss.Images.Handle),
 /// The text of a declaration's `url()`, as written (the host records and resolves it):
@@ -297,6 +302,7 @@ pub fn deinit(env: *Environment) void {
     env.free_pseudo_values.deinit(env.allocator);
     env.markers.deinit(env.allocator);
     env.details.deinit(env.allocator);
+    env.selects.deinit(env.allocator);
     env.ids_to_nodes.deinit(env.allocator);
     env.nodes_to_ids.deinit(env.allocator);
     // Free the class name slices stored in nodes_to_classes, then the map itself.
@@ -1455,7 +1461,15 @@ pub const PseudoLink = struct {
     child: ?NodeId,
     kind: Kind,
 
-    pub const Kind = enum { before, after, marker, text, details_content, default_summary };
+    pub const Kind = enum { before, after, marker, text, details_content, default_summary, select_label };
+};
+
+/// A drop-down box's label (HTML §15.5.16, `zss.select`): the select's only child
+/// in the box tree's view, a pseudo node with a text child holding the label.
+pub const Select = struct {
+    node: NodeId,
+    /// The select has its native appearance (the node takes the internal padding).
+    native: bool,
 };
 
 /// What HTML §15.5.4's shadow tree of a `details` element makes of its children:
@@ -1540,6 +1554,7 @@ fn boxChildAfterMarker(env: *const Environment, node: NodeId) ?NodeId {
 fn flatFirstChild(env: *const Environment, node: NodeId) ?NodeId {
     if (env.pseudoLink(node)) |link| return link.child;
     if (env.details.count() != 0) if (env.details.get(node.value)) |d| return d.summary orelse d.default_summary orelse d.content;
+    if (env.selects.count() != 0) if (env.selects.get(node.value)) |s| return s.node;
     return node.firstChild(env);
 }
 
@@ -1561,7 +1576,7 @@ pub fn boxNextSibling(env: *const Environment, node: NodeId) ?NodeId {
         .marker => env.boxChildAfterMarker(link.parent),
         .before => env.flatFirstChild(link.parent) orelse env.pseudo_nodes.get(.{ .node = link.parent, .pseudo = .after }),
         .default_summary => if (env.details.get(link.parent.value)) |d| d.content else null,
-        .details_content => env.pseudo_nodes.get(.{ .node = link.parent, .pseudo = .after }),
+        .details_content, .select_label => env.pseudo_nodes.get(.{ .node = link.parent, .pseudo = .after }),
         .after, .text => null,
     };
     if (env.details.count() != 0) if (node.parent(env)) |p| if (env.details.get(p.value)) |d| {
@@ -1896,6 +1911,16 @@ pub fn discardAllPseudoNodes(env: *Environment) void {
         if (d.default_summary) |s| env.freePseudoNode(s);
     }
     env.details.clearRetainingCapacity();
+    var sit = env.selects.valueIterator();
+    while (sit.next()) |s| env.freePseudoNode(s.node);
+    env.selects.clearRetainingCapacity();
+}
+
+/// Remove the label node `zss.select` made for `element` (no drop-down box in the
+/// box tree any more).
+pub fn discardSelect(env: *Environment, element: NodeId) void {
+    const kv = env.selects.fetchRemove(element.value) orelse return;
+    env.freePseudoNode(kv.value.node);
 }
 
 /// Remove the nodes `zss.details` made for `element` (no `details` element in the

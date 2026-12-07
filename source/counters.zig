@@ -115,6 +115,9 @@ const Walk = struct {
     details: ?struct {
         names: zss.details.Names,
         seen: *std.AutoHashMapUnmanaged(usize, void),
+        /// Drop-down selects get their label node (`zss.select`) the same way.
+        select_names: zss.select.Names,
+        selects_seen: *std.AutoHashMapUnmanaged(usize, void),
         allocator: Allocator,
         changed: ?*std.ArrayListUnmanaged(NodeId),
     } = null,
@@ -174,6 +177,12 @@ const Walk = struct {
             try d.seen.put(w.arena, node.value, {});
             try zss.details.update(env, d.names, node, d.allocator, d.changed);
             // Making nodes may move the storage table.
+            storage = env.cascade_db.getStorage(node);
+        };
+        if (w.details) |d| if (!is_root and env.pseudoLink(node) == null and d.select_names.isSelect(env, node) and zss.select.isDropDown(env, node)) {
+            try d.selects_seen.put(w.arena, node.value, {});
+            const native = field(.box_style, "appearance", storage, zss.values.types.Appearance.none).native();
+            try zss.select.update(env, node, native, w.arena, d.allocator, d.changed);
             storage = env.cascade_db.getStorage(node);
         };
         var frame: Frame = .{
@@ -408,15 +417,19 @@ pub fn run(env: *Environment, allocator: Allocator, restyled: []const NodeId, ch
     var calcs: std.ArrayListUnmanaged(Calc) = .empty;
     var wanted: std.ArrayListUnmanaged(Wanted) = .empty;
     var details_seen: std.AutoHashMapUnmanaged(usize, void) = .empty;
+    var selects_seen: std.AutoHashMapUnmanaged(usize, void) = .empty;
     {
         var first: Walk = .{ .env = env, .arena = arena, .calcs = &calcs, .initial = &initial, .wanted = &wanted, .details = .{
             .names = try zss.details.Names.init(env),
             .seen = &details_seen,
+            .select_names = try zss.select.Names.init(env),
+            .selects_seen = &selects_seen,
             .allocator = allocator,
             .changed = changed,
         } };
         try first.run();
         try zss.details.prune(env, &details_seen, arena, allocator, changed);
+        try zss.select.prune(env, &selects_seen, arena, allocator, changed);
         if (first.reversed_without_value) {
             for (calcs.items) |calc| try initial.put(arena, calc.key, calc.num +| calc.last_nonzero);
             wanted.clearRetainingCapacity();

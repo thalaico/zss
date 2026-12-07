@@ -416,7 +416,8 @@ fn positioningEdge(subtree: Subtree.View, index: Subtree.Size) Unit {
 fn setAutoHeight(subtree: Subtree.View, index: Subtree.Size, content_height: Unit) void {
     // Size containment on the block axis: the height of a box without content, or its
     // explicit intrinsic height (CSS Sizing 4 §5.2).
-    const height = if (subtree.items(.intrinsic)[index].contain == .size) flow.containedHeight(subtree.items(.intrinsic)[index], content_height) else content_height;
+    const flags = subtree.items(.intrinsic)[index];
+    const height = if (flags.list_box_rows != 0) flow.listBoxHeight(subtree, index, subtree.items(.skip)[index], flags) else if (flags.contain == .size) flow.containedHeight(flags, content_height) else content_height;
     setContentHeight(subtree, index, solve.clampSize(height, subtree.items(.min_block_size)[index], subtree.items(.max_block_size)[index]));
 }
 

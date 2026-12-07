@@ -525,5 +525,6 @@ fn popFlowBlock(box_gen: *BoxGen, ctx: *RealizeObjectsContext, object_tree_slice
         data.width_clamped,
         data.used,
         node,
+        ctx.stack.top.?.width,
     );
 }

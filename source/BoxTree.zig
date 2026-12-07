@@ -461,6 +461,12 @@ pub const IntrinsicFlags = struct {
         /// resizes the box, so its current size is not it.
         specified_inline_size: math.Unit = -1,
         specified_block_size: math.Unit = -1,
+        /// A `select` rendered as a list box (HTML §15.5.16): its display size, the
+        /// rows its `auto` height shows (`flow.listBoxHeight`); 0 for other boxes.
+        list_box_rows: u16 = 0,
+        /// The list box's row without options: the font's height (rounded ascent +
+        /// descent) and an option's 1px bottom padding (Blink, measured).
+        list_box_empty_row: math.Unit = 0,
         /// The specified `height` when it is a percentage. Its content height is the
         /// content's while the containing block's height is indefinite (CSS 2.1 §10.5)
         /// — `height_auto` stays false: `align-self: stretch` needs a specified `auto`

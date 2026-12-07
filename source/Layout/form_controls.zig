@@ -51,7 +51,7 @@ const default_input_size: u32 = 20;
 const default_textarea_cols: u32 = 20;
 const default_textarea_rows: u32 = 2;
 
-const Kind = enum { text_input, textarea, select, toggle };
+const Kind = enum { text_input, textarea, select, list_box, toggle };
 
 /// The size of a checkbox or radio button with its native appearance: Blink's
 /// `LayoutTheme` sets an `auto` width or height to 13px (each on its own; the UA sheet
@@ -253,6 +253,15 @@ pub fn applyIntrinsicSizes(layout: *Layout, node: NodeId, sizes: *BlockUsedSizes
     }
 
     const font = controlFont(layout, node) orelse return;
+    if (kind == .list_box) {
+        // A list box (HTML §15.5.16) is as wide as its rows (fit-content: the UA
+        // sheet's options are blocks) and as high as its display size in rows,
+        // once they are laid out (`flow.listBoxHeight`).
+        const upp: f32 = @floatFromInt(zss.math.units_per_pixel);
+        sizes.intrinsic.list_box_rows = zss.select.displaySize(env, node);
+        sizes.intrinsic.list_box_empty_row = zss.math.unitsFromFloat((font.font_height_px + 1) * upp);
+        return;
+    }
     // Size containment: the computer is on `node` at every caller.
     const containment = flow.containmentOf(&layout.computer);
     const explicit = flow.explicitSizes(&layout.computer, containment);
@@ -278,7 +287,7 @@ pub fn applyIntrinsicSizes(layout: *Layout, node: NodeId, sizes: *BlockUsedSizes
             // (measured: `line-height: 5px` makes two rows 10px).
             height_px = usedLineHeightPx(layout, node, font) * @as(f32, @floatFromInt(rows));
         },
-.toggle => unreachable,
+.toggle, .list_box => unreachable,
         .select => {
             fonts.setFontSizeVariant(handle, font_props.font_weight, font_props.font_style, font_size_px);
             const hb_font = fonts.getVariant(handle, font_props.font_weight, font_props.font_style);
@@ -325,7 +334,7 @@ pub fn isToggle(env: *const Environment, node: NodeId) bool {
 
 fn kindOf(env: *const Environment, node: NodeId) ?Kind {
     if (env.nodeTagEql(node, "textarea")) return .textarea;
-    if (env.nodeTagEql(node, "select")) return .select;
+    if (env.nodeTagEql(node, "select")) return if (zss.select.isDropDown(env, node)) .select else .list_box;
     if (!env.nodeTagEql(node, "input")) return null;
     var buf: [32]u8 = undefined;
     const type_value = attributeString(env, node, "type", &buf) orelse return .text_input;
@@ -374,25 +383,21 @@ fn attributeInteger(env: *const Environment, node: NodeId, name: []const u8, def
     return value;
 }
 
-/// The advance width in px of the widest `<option>` text under `node`
-/// (through `<optgroup>`), shaped with `hb_font`; 0 without options or font.
+/// The advance width in px of the widest option label of select `node` (its list
+/// of options, `zss.select`: the `label` attribute or the collapsed text, an
+/// option in an optgroup after Blink's four spaces of indent — measured), shaped
+/// with `hb_font`; 0 without options or font.
 fn widestOptionWidth(env: *const Environment, node: NodeId, hb_font: ?*hb.hb_font_t) f32 {
     const font = hb_font orelse return 0;
     var widest: f32 = 0;
-    var child = env.document_tree_vtable.nodeRelative(env, node, .first_child);
-    while (child) |c| : (child = env.document_tree_vtable.nodeRelative(env, c, .next_sibling)) {
-        if (env.getNodeProperty(.category, c) != .element) continue;
-        if (env.nodeTagEql(c, "optgroup")) {
-            widest = @max(widest, widestOptionWidth(env, c, font));
-            continue;
-        }
-        if (!env.nodeTagEql(c, "option")) continue;
-        var grandchild = env.document_tree_vtable.nodeRelative(env, c, .first_child);
-        while (grandchild) |g| : (grandchild = env.document_tree_vtable.nodeRelative(env, g, .next_sibling)) {
-            if (env.getNodeProperty(.category, g) != .text) continue;
-            const text = env.getText(env.getNodeProperty(.text, g));
-            widest = @max(widest, textAdvancePx(font, std.mem.trim(u8, text, " \t\n\r")));
-        }
+    var buf: [4096]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&buf);
+    var it = zss.select.Options.init(env, node);
+    while (it.next()) |item| {
+        fba.reset();
+        var label: std.ArrayListUnmanaged(u8) = .empty;
+        zss.select.appendLabel(env, item.option, item.in_group, fba.allocator(), &label) catch continue;
+        widest = @max(widest, textAdvancePx(font, label.items));
     }
     return widest;
 }

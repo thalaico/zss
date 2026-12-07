@@ -42,6 +42,9 @@ pub const Parser = struct {
     /// set, the selectors of the list are relative to `&` (§2.1) and `&` is
     /// `:is()` of the last prelude, itself read with the preludes before it.
     nesting: []const Ast.Sequence = &.{},
+    /// The sheet is the UA's: Blink's internal pseudo-classes are parsed
+    /// (`:-internal-list-box`); elsewhere they are unknown.
+    user_agent: bool = false,
 
     pub fn init(
         env: *Environment,
@@ -1004,6 +1007,7 @@ fn matchHyphenatedPseudoClass(parser: *Parser, index: Ast.Index) ?selectors.Pseu
     inline for (map) |entry| {
         if (std.mem.eql(u8, name, entry[0])) return entry[1];
     }
+    if (parser.user_agent and std.mem.eql(u8, name, "-internal-list-box")) return .internal_list_box;
     return null;
 }
 

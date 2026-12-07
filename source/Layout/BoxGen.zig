@@ -999,7 +999,10 @@ pub fn popFlowBlock(
     // CSS Sizing 3 §3.2: on the block axis a content keyword of `min-height` /
     // `max-height` is the content's height.
     // (A replaced element has no content: `replaced.applyNaturalSize` gave it them.)
-    const natural_height = form_controls.lineIfEmpty(layout, block_info.node, auto_height);
+    const natural_height = if (block_info.sizes.intrinsic.list_box_rows != 0)
+        flow.listBoxHeight(subtree, block.index, block.skip, block_info.sizes.intrinsic)
+    else
+        form_controls.lineIfEmpty(layout, block_info.node, auto_height);
     const block_keywords = (block_info.sizes.intrinsic.min_height_keyword.intrinsic() or block_info.sizes.intrinsic.max_height_keyword.intrinsic()) and
         layout.inputs.env.getNodeProperty(.replaced, block_info.node) != .object;
     if (block_keywords) {
@@ -1069,7 +1072,8 @@ fn relayoutAtUsedWidth(layout: *Layout, subtree: Subtree.View, subtree_id: Subtr
     relayout.relayoutContent(layout, subtree, subtree_id, index, width);
     if (sizes.get(.block_size) != null or sizes.intrinsic.ratio.value != 0) return;
     const content_h = subtree.items(.box_offsets)[index].content_size.h;
-    relayout.setContentHeight(subtree, index, flow.solveUsedHeight(sizes, width, form_controls.lineIfEmpty(layout, node, content_h)));
+    const natural = if (sizes.intrinsic.list_box_rows != 0) flow.listBoxHeight(subtree, index, subtree.items(.skip)[index], sizes.intrinsic) else form_controls.lineIfEmpty(layout, node, content_h);
+    relayout.setContentHeight(subtree, index, flow.solveUsedHeight(sizes, width, natural));
 }
 
 pub fn pushStfFlowBlock(
@@ -1098,6 +1102,8 @@ pub fn popStfFlowBlock2(
     auto_width: math.Unit,
     sizes: BlockUsedSizes,
     node: NodeId,
+    /// The parent's content width: the containing block's.
+    containing_block_width: math.Unit,
 ) void {
     const block = box_gen.popBlock();
 
@@ -1108,7 +1114,8 @@ pub fn popStfFlowBlock2(
     const parent_edge = sizes.border_block_start +| sizes.padding_block_start;
     const auto_height = flow.offsetChildBlocks(subtree, block.index, block.skip, container_width, parent_edge, box_tree.ptr).auto_height;
     const width = flow.solveUsedWidth(auto_width, sizes.min_inline_size, sizes.max_inline_size); // TODO This is probably redundant
-    const height = flow.solveUsedHeight(sizes, width, form_controls.lineIfEmpty(box_gen.getLayout(), node, auto_height));
+    const natural = if (sizes.intrinsic.list_box_rows != 0) flow.listBoxHeight(subtree, block.index, block.skip, sizes.intrinsic) else form_controls.lineIfEmpty(box_gen.getLayout(), node, auto_height);
+    const height = flow.solveUsedHeight(sizes, width, natural);
     // STF flow block: always flow (this is the split-text-flow subtree path).
     setDataBlock(subtree, block.index, sizes, block.skip, width, height, node, false, .flow);
     // Its lines were split against the available width while its own width
@@ -1116,6 +1123,17 @@ pub fn popStfFlowBlock2(
     // block's content is always laid out at the block's width (relayout.zig
     // relies on it).
     relayoutAtUsedWidth(box_gen.getLayout(), subtree, subtree_id, block.index, width, sizes, node);
+    // Its colors, backgrounds, radii, opacity and positioning, as `popFlowBlock`
+    // writes them (a block inside a shrink-to-fit inline-block had none: its
+    // background was not painted, a relative offset not applied).
+    const layout = box_gen.getLayout();
+    // (An in-flow block: static, relative or sticky.)
+    const position: BoxTree.BoxStyle.Position = switch (layout.computer.getSpecifiedValueForNode(.box_gen, .box_style, node).position) {
+        .relative => .relative,
+        .sticky => .sticky,
+        .static, .absolute, .fixed => .static,
+    };
+    writeBlockCosmetic(layout, subtree, block.index, node, containing_block_width, null, position) catch {};
 }
 
 pub fn addSubtreeProxy(box_gen: *BoxGen, id: Subtree.Id) !void {

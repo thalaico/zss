@@ -205,6 +205,10 @@ pub const PseudoClass = enum {
     invalid,
     in_range,
     out_of_range,
+    /// Blink's `:-internal-list-box`, parsed in the UA sheet only: a `select`
+    /// rendered as a list box (HTML §15.5.16: a `multiple` attribute or a display
+    /// size above 1; `zss.select.isDropDown` is the other kind).
+    internal_list_box,
     /// A pseudo-class this implementation does not support: matches nothing.
     unrecognized,
 };
@@ -303,7 +307,7 @@ fn compoundTestsState(data: []const Data, start: Data.ListIndex, end: Data.ListI
                 switch (pc) {
                     .root, .scope, .host, .unrecognized, .hover, .active, .focus, .focus_within, .focus_visible => {},
                     .first_child, .last_child, .only_child, .first_of_type, .last_of_type, .only_of_type, .nth_child, .nth_last_child, .nth_of_type, .nth_last_of_type, .empty => {},
-                    .link, .visited, .any_link, .enabled, .disabled, .checked, .lang, .target, .required, .optional, .read_only, .read_write, .placeholder_shown, .default, .indeterminate, .defined, .valid, .invalid, .in_range, .out_of_range => return true,
+                    .link, .visited, .any_link, .enabled, .disabled, .checked, .lang, .target, .required, .optional, .read_only, .read_write, .placeholder_shown, .default, .indeterminate, .defined, .valid, .invalid, .in_range, .out_of_range, .internal_list_box => return true,
                 }
                 idx += pseudoClassPayload(pc);
             },
@@ -793,6 +797,10 @@ pub const InvalidationFeatures = struct {
                         // An ancestor's attribute: its descendants match by it.
                         .lang => try putReach(&f.attributes, allocator, try env.addAttributeNameFromString("lang"), right.merge(.{ .descendants = true })),
                         .disabled, .enabled => try putReach(&f.attributes, allocator, try env.addAttributeNameFromString("disabled"), right.merge(.{ .descendants = true })),
+                        // From the select's own attributes.
+                        .internal_list_box => inline for (.{ "multiple", "size" }) |name| {
+                            try putReach(&f.attributes, allocator, try env.addAttributeNameFromString(name), right);
+                        },
                         else => {},
                     }
                     idx += pseudoClassPayload(pc);
@@ -1702,6 +1710,24 @@ pub fn Matcher(comptime Tree: type) type {
             return false;
         }
 
+        /// A `select` rendered as a list box (HTML §15.5.16): `multiple`, or a display
+        /// size (§4.10.7: `size` by the rules for parsing non-negative integers)
+        /// above 1.
+        fn matchListBox(tree: Tree, element: Node, allocator: Allocator) bool {
+            if (!tree.tagEql(element, "select")) return false;
+            if (tree.hasAttributeByName(element, "multiple")) return true;
+            const text = (tree.attributeStringByName(allocator, element, "size", .sensitive) catch return false) orelse return false;
+            defer allocator.free(text);
+            var i: usize = 0;
+            while (i < text.len and std.mem.indexOfScalar(u8, " \t\n\r\x0c", text[i]) != null) : (i += 1) {}
+            if (i < text.len and text[i] == '+') i += 1;
+            var value: u32 = 0;
+            while (i < text.len and std.ascii.isDigit(text[i])) : (i += 1) {
+                if (value < 1_000_000) value = value * 10 + (text[i] - '0');
+            }
+            return value > 1;
+        }
+
         fn inputType(tree: Tree, element: Node, allocator: Allocator) ?[]u8 {
             return (tree.attributeStringByName(allocator, element, "type", .insensitive) catch return null);
         }
@@ -1840,6 +1866,7 @@ pub fn Matcher(comptime Tree: type) type {
                     if (!tree.tagEql(element, "input") and !tree.tagEql(element, "textarea")) return false;
                     return tree.state(element, .placeholder_shown);
                 },
+                .internal_list_box => return matchListBox(tree, element, allocator),
                 .required => return isRequirable(tree, element) and tree.hasAttributeByName(element, "required"),
                 .optional => return isRequirable(tree, element) and !tree.hasAttributeByName(element, "required"),
                 .read_write => return isReadWrite(tree, element, allocator),
