@@ -3964,19 +3964,39 @@ fn shadowLength(ctx: *Context) ?struct { value: types.ShadowLength, math: bool }
             return null;
         };
         return switch (value) {
-            .linear => |l| if (l.hasMetrics()) blk: {
-                ctx.resetPoint(save);
-                break :blk null;
-            } else .{ .value = .{ .px = l.px, .em = l.em, .rem = l.rem }, .math = true },
-            .node => blk: {
-                ctx.resetPoint(save);
-                break :blk null;
+            .linear => |l| if (l.hasMetrics())
+                .{ .value = .{ .calc = metricCalc(env, l) orelse return null }, .math = true }
+            else
+                .{ .value = .{ .px = l.px, .em = l.em, .rem = l.rem }, .math = true },
+            .node => |id| blk: {
+                if (env.calc.hasMetrics(id)) env.calc.ensureMetricsStore(env.allocator) catch return null;
+                break :blk .{ .value = .{ .calc = id }, .math = true };
             },
         };
     }
     ctx.resetPoint(save);
+    // A dimension in a font-metric unit is a math function of one term (as
+    // `metricLength`): it computes against the element's metrics.
+    if (item.tag == .token_dimension) dim: {
+        const number = item.index.extra(ctx.ast).number orelse break :dim;
+        var children = item.index.children(ctx.ast);
+        const unit_index = children.nextSkipSpaces(ctx.ast) orelse break :dim;
+        const unit = unit_index.extra(ctx.ast).unit orelse break :dim;
+        const metric = zss.values.calc.Metric.ofUnit(unit) orelse break :dim;
+        const env = ctx.env orelse return null;
+        var linear: zss.values.calc.Linear = .{};
+        linear.metric[@intFromEnum(metric)] = number;
+        _ = ctx.next();
+        return .{ .value = .{ .calc = metricCalc(env, linear) orelse return null }, .math = false };
+    }
     const l = length(ctx, types.Length) orelse return null;
     return .{ .value = .of(l), .math = false };
+}
+
+/// A sum with a font-metric term as a calc-table value (the metrics store made).
+fn metricCalc(env: *Environment, linear: zss.values.calc.Linear) ?zss.values.calc.Id {
+    env.calc.ensureMetricsStore(env.allocator) catch return null;
+    return env.calc.addLinear(env.allocator, linear) catch null;
 }
 
 /// `box-shadow` (`.box`), or `text-shadow` (`.text`, CSS Text Decoration 3 §4:
@@ -4010,7 +4030,10 @@ pub fn shadowList(ctx: *Context, declaration_index: Ast.Index, env: *Environment
                 while (length_count < max_lengths) : (length_count += 1) {
                     const next = shadowLength(ctx) orelse break;
                     lengths[length_count] = next.value;
-                    if (length_count == 2 and !next.math and next.value.resolvePx(1, 1) < 0) blur_negative = true;
+                    if (length_count == 2 and !next.math and next.value.calc == null and next.value.resolvePx(1, 1) < 0) blur_negative = true;
+                    if (length_count == 2 and !next.math and next.value.calc != null) if (env.calc.linearOf(next.value.calc.?)) |l| {
+                        if (std.mem.min(f32, &l.metric) < 0) blur_negative = true;
+                    };
                 }
                 if (length_count < 2) return null;
                 continue;
@@ -4035,7 +4058,13 @@ pub fn shadowList(ctx: *Context, declaration_index: Ast.Index, env: *Environment
         });
     }
     if (shadows.items.len == 0) return null;
-    return .{ .list = .{ .list = try env.internShadowList(.{ .shadows = shadows.items }) } };
+    var metrics: zss.values.calc.MetricsRef = .none;
+    for (shadows.items) |s| for ([_]types.ShadowLength{ s.x, s.y, s.blur, s.spread }) |l| {
+        if (l.calc) |id| if (env.calc.hasMetrics(id)) {
+            metrics = .pending;
+        };
+    };
+    return .{ .list = .{ .list = try env.internShadowList(.{ .shadows = shadows.items }), .metrics = metrics } };
 }
 
 const identity16 = [16]f32{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };

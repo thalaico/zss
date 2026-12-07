@@ -1107,6 +1107,7 @@ pub fn internShadowList(env: *Environment, list: zss.values.types.ShadowList) !*
         }
         for ([_]zss.values.types.ShadowLength{ s.x, s.y, s.blur, s.spread }) |l| {
             try w.print(" {x}/{x}/{x}", .{ @as(u32, @bitCast(l.px)), @as(u32, @bitCast(l.em)), @as(u32, @bitCast(l.rem)) });
+            if (l.calc) |id| try w.print("/k{d}", .{@intFromEnum(id)});
         }
         try w.print(" {};", .{s.inset});
     }

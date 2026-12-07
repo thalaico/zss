@@ -1781,11 +1781,14 @@ pub const Shadow = struct {
 };
 
 /// A shadow's length: px + em + rem (a dimension, or a math function of them,
-/// `calc(1px + 1em)`; CSS Values 4 §10).
+/// `calc(1px + 1em)`; CSS Values 4 §10), or a math function of the calc table that
+/// does not fold to that sum (`min()`, `max()`, `clamp()`, a term in `ex`, `ch`,
+/// `cap`, `ic`, `lh` or a root variant), evaluated against the element's font basis.
 pub const ShadowLength = struct {
     px: f32 = 0,
     em: f32 = 0,
     rem: f32 = 0,
+    calc: ?@import("calc.zig").Id = null,
 
     pub fn of(l: Length) ShadowLength {
         return switch (l) {
@@ -1795,8 +1798,16 @@ pub const ShadowLength = struct {
         };
     }
 
+    /// The length in px of a value without a calc term (`calc` null).
     pub fn resolvePx(self: ShadowLength, font_size_px: f32, root_font_size_px: f32) f32 {
         return self.px + self.em * font_size_px + self.rem * root_font_size_px;
+    }
+
+    /// The length in px against the element's font basis (its computed shadow list's
+    /// `basis()`).
+    pub fn resolve(self: ShadowLength, table: *const @import("calc.zig").Table, basis: FontBasis) f32 {
+        if (self.calc) |id| return table.eval(id, table.basisOf(basis), null) orelse 0;
+        return self.resolvePx(basis.font_size, basis.root_font_size);
     }
 };
 
@@ -1815,6 +1826,13 @@ pub const BoxShadow = union(enum) {
         list: *const ShadowList,
         font_size: f32 = 0,
         root_font_size: f32 = 0,
+        /// `pending` from the parser when a length has a font-metric unit; the
+        /// element's metrics record once computed.
+        metrics: @import("calc.zig").MetricsRef = .none,
+
+        pub fn basis(l: @This()) FontBasis {
+            return .{ .font_size = l.font_size, .root_font_size = l.root_font_size, .metrics = l.metrics };
+        }
     },
 };
 

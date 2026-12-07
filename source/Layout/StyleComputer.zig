@@ -252,12 +252,14 @@ pub fn refreshPaintValues(sc: *StyleComputer, comptime stage: Stage, node: NodeI
     entry.opacity = sc.getSpecifiedValueForElement(stage, .opacity, node, cascaded);
     entry.mask = sc.getSpecifiedValueForElement(stage, .mask, node, cascaded);
     const font_px: f32 = if (entry.font) |f| f.font_size.px_val() else 16;
-    entry.box_shadow = computeBoxShadow(sc.getSpecifiedValueForElement(stage, .box_shadow, node, cascaded), font_px, rootFontSizePx(stage, sc, node));
+    const box_shadow = sc.getSpecifiedValueForElement(stage, .box_shadow, node, cascaded);
+    entry.box_shadow = computeBoxShadow(box_shadow, sc.shadowBasis(stage, node, entry.font, box_shadow.box_shadow));
     entry.transform = computeTransform(sc.getSpecifiedValueForElement(stage, .transform, node, cascaded), if (entry.font) |f| sc.fontBasisOf(stage, node, f) else .of(16, rootFontSizePx(stage, sc, node)));
     entry.svg_paint = computeSvgPaint(sc.getSpecifiedValueForElement(stage, .svg_paint, node, cascaded), font_px, rootFontSizePx(stage, sc, node));
     entry.text_decoration = computeTextDecoration(sc.getSpecifiedValueForElement(stage, .text_decoration, node, cascaded), .of(font_px, rootFontSizePx(stage, sc, node)));
     entry.outline = computeOutline(sc.getSpecifiedValueForElement(stage, .outline, node, cascaded), .of(font_px, rootFontSizePx(stage, sc, node)));
-    entry.text_shadow = computeTextShadow(sc.getSpecifiedValueForElement(stage, .text_shadow, node, cascaded), font_px, rootFontSizePx(stage, sc, node));
+    const text_shadow = sc.getSpecifiedValueForElement(stage, .text_shadow, node, cascaded);
+    entry.text_shadow = computeTextShadow(text_shadow, sc.shadowBasis(stage, node, entry.font, text_shadow.text_shadow));
 }
 
 /// Whether this layout visited `node` (generated its boxes, or computed its
@@ -314,13 +316,19 @@ pub fn stageCosmeticValues(sc: *StyleComputer, comptime stage: Stage) void {
     if (cur.svg_paint == null) cur.svg_paint = computeSvgPaint(sc.getSpecifiedValue(stage, .svg_paint), cur.font.?.font_size.px_val(), rootFontSizePx(stage, sc, sc.current.node));
     if (cur.text_decoration == null) cur.text_decoration = computeTextDecoration(sc.getSpecifiedValue(stage, .text_decoration), .of(cur.font.?.font_size.px_val(), rootFontSizePx(stage, sc, sc.current.node)));
     if (cur.outline == null) cur.outline = computeOutline(sc.getSpecifiedValue(stage, .outline), .of(cur.font.?.font_size.px_val(), rootFontSizePx(stage, sc, sc.current.node)));
-    if (cur.text_shadow == null) cur.text_shadow = computeTextShadow(sc.getSpecifiedValue(stage, .text_shadow), cur.font.?.font_size.px_val(), rootFontSizePx(stage, sc, sc.current.node));
+    if (cur.text_shadow == null) {
+        const specified = sc.getSpecifiedValue(stage, .text_shadow);
+        cur.text_shadow = if (specified.text_shadow == .none)
+            specified
+        else
+            computeTextShadow(specified, sc.shadowBasis(stage, sc.current.node, cur.font.?, specified.text_shadow));
+    }
     if (cur.box_shadow == null) {
         const specified = sc.getSpecifiedValue(stage, .box_shadow);
         cur.box_shadow = if (specified.box_shadow == .none)
             specified
         else
-            computeBoxShadow(specified, cur.font.?.font_size.px_val(), rootFontSizePx(stage, sc, sc.current.node));
+            computeBoxShadow(specified, sc.shadowBasis(stage, sc.current.node, cur.font.?, specified.box_shadow));
     }
     // Box generation reads it (a transformed box is a containing block for all
     // its descendants, CSS Transforms 1 §2).
@@ -395,11 +403,11 @@ fn completeComputedValues(sc: *StyleComputer, comptime stage: Stage) void {
     // The layers keep `em` / `rem` and math functions: the painter resolves them
     // against the element's font (as a background's are, `solve.backgroundImage`).
     if (cur.mask == null) cur.mask = sc.getSpecifiedValue(stage, .mask);
-    if (cur.box_shadow == null) cur.box_shadow = computeBoxShadow(sc.getSpecifiedValue(stage, .box_shadow), font_px, root_px);
+    if (cur.box_shadow == null) cur.box_shadow = computeBoxShadow(sc.getSpecifiedValue(stage, .box_shadow), basis);
     if (cur.svg_paint == null) cur.svg_paint = computeSvgPaint(sc.getSpecifiedValue(stage, .svg_paint), font_px, root_px);
     if (cur.text_decoration == null) cur.text_decoration = computeTextDecoration(sc.getSpecifiedValue(stage, .text_decoration), .of(font_px, root_px));
     if (cur.outline == null) cur.outline = computeOutline(sc.getSpecifiedValue(stage, .outline), .of(font_px, root_px));
-    if (cur.text_shadow == null) cur.text_shadow = computeTextShadow(sc.getSpecifiedValue(stage, .text_shadow), font_px, root_px);
+    if (cur.text_shadow == null) cur.text_shadow = computeTextShadow(sc.getSpecifiedValue(stage, .text_shadow), basis);
 }
 
 /// CSS UI 4 §5.2 / §5.4: the width an absolute length snapped as a border width (Chromium
@@ -446,28 +454,42 @@ pub fn computeSvgPaint(specified: SpecifiedValues(.svg_paint), font_px: f32, roo
 
 /// CSS Backgrounds 3 §6.1: lengths made absolute. The list is shared by the elements
 /// that declare it: its value records the font sizes `em` / `rem` resolve against.
-pub fn computeBoxShadow(specified: SpecifiedValues(.box_shadow), font_px: f32, root_px: f32) ComputedValues(.box_shadow) {
+pub fn computeBoxShadow(specified: SpecifiedValues(.box_shadow), basis: types.FontBasis) ComputedValues(.box_shadow) {
     var v = specified;
     switch (v.box_shadow) {
         .none => {},
         .list => |*l| {
-            l.font_size = font_px;
-            l.root_font_size = root_px;
+            l.font_size = basis.font_size;
+            l.root_font_size = basis.root_font_size;
+            if (l.metrics == .pending) l.metrics = basis.metrics;
         },
     }
     return v;
 }
 
+/// What a shadow list resolves against: the element's metrics record is made only
+/// when a length of the list has a font-metric unit (`ex`, `ch`, ...).
+fn shadowBasis(sc: *const StyleComputer, comptime stage: Stage, node: NodeId, font: ?ComputedValues(.font), shadow: types.BoxShadow) types.FontBasis {
+    const root_px = rootFontSizePx(stage, sc, node);
+    const f = font orelse return .of(16, root_px);
+    const pending = switch (shadow) {
+        .none => false,
+        .list => |l| l.metrics == .pending,
+    };
+    return if (pending) sc.fontBasisOf(stage, node, f) else .of(f.font_size.px_val(), root_px);
+}
+
 /// CSS Text Decoration 3 §4: lengths made absolute. The property inherits: an
 /// inherited list keeps the font sizes of the element that declared it (its computed
 /// value); only a list declared here has none yet (as a dash list, `computeSvgPaint`).
-pub fn computeTextShadow(specified: SpecifiedValues(.text_shadow), font_px: f32, root_px: f32) ComputedValues(.text_shadow) {
+pub fn computeTextShadow(specified: SpecifiedValues(.text_shadow), basis: types.FontBasis) ComputedValues(.text_shadow) {
     var v = specified;
     switch (v.text_shadow) {
         .none => {},
         .list => |*l| if (l.font_size == 0) {
-            l.font_size = font_px;
-            l.root_font_size = root_px;
+            l.font_size = basis.font_size;
+            l.root_font_size = basis.root_font_size;
+            if (l.metrics == .pending) l.metrics = basis.metrics;
         },
     }
     return v;
@@ -1071,11 +1093,11 @@ fn specifiedToComputed(comptime stage: Stage, comptime group: groups.Tag, specif
             return resolveEmLengths(group, specified, sc.fontBasisForNode(stage, node));
         },
         .transform => return computeTransform(specified, sc.fontBasisForNode(stage, node)),
-        .box_shadow => return computeBoxShadow(specified, sc.resolvedFontSizePxForNode(stage, node), rootFontSizePx(stage, sc, node)),
+        .box_shadow => return computeBoxShadow(specified, sc.fontBasisForNode(stage, node)),
         .svg_paint => return computeSvgPaint(specified, sc.resolvedFontSizePxForNode(stage, node), rootFontSizePx(stage, sc, node)),
         .text_decoration => return computeTextDecoration(specified, .of(sc.resolvedFontSizePxForNode(stage, node), rootFontSizePx(stage, sc, node))),
         .outline => return computeOutline(specified, .of(sc.resolvedFontSizePxForNode(stage, node), rootFontSizePx(stage, sc, node))),
-        .text_shadow => return computeTextShadow(specified, sc.resolvedFontSizePxForNode(stage, node), rootFontSizePx(stage, sc, node)),
+        .text_shadow => return computeTextShadow(specified, sc.fontBasisForNode(stage, node)),
         .border_radii => {
             var v = specified;
             const basis = sc.fontBasisForNode(stage, node);
