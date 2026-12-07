@@ -397,7 +397,7 @@ const Values = struct {
                     // computationally independent either (WPT
                     // container-units-computational-independence passes now only
                     // because the units are unknown).
-                    .vw, .vh, .vmin, .vmax => if (ctx.independent) return null,
+                    .vw, .vh, .vi, .vb, .vmin, .vmax, .svw, .svh, .svi, .svb, .svmin, .svmax, .lvw, .lvh, .lvi, .lvb, .lvmin, .lvmax, .dvw, .dvh, .dvi, .dvb, .dvmin, .dvmax => if (ctx.independent) return null,
                     // `ex`, `ch`, `cap`, `ic`, `lh` and the root variants need the
                     // element's font metrics: not computationally independent, and
                     // not computed in a registered value yet (KNOWN).

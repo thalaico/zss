@@ -29,7 +29,11 @@ pub const Id = enum(u32) { _ };
 
 /// The px value of a length in an absolute or viewport unit (CSS Values 4
 /// §6.2: 1in = 96px = 2.54cm, 1pt = 1/72in, 1pc = 12pt, 1Q = 1/4mm; §6.1.2
-/// vw/vh/vmin/vmax), or null for a font-relative unit (em, rem).
+/// viewport-percentage units), or null for a font-relative unit (em, rem).
+/// The small (`sv*`), large (`lv*`) and dynamic (`dv*`) viewports are the one
+/// viewport here: no UA interface shows or hides (Chromium headless, measured:
+/// every variant equals `vw` / `vh`). `vi` / `vb` are the inline and block axes of
+/// the root's writing mode — horizontal, so `vw` / `vh`.
 pub fn absoluteLengthPx(unit: zss.syntax.Token.Unit, number: f32, viewport_width_px: f32, viewport_height_px: f32) ?f32 {
     return switch (unit) {
         .px => number,
@@ -39,10 +43,10 @@ pub fn absoluteLengthPx(unit: zss.syntax.Token.Unit, number: f32, viewport_width
         .q => number * 96.0 / 101.6,
         .pt => number * 96.0 / 72.0,
         .pc => number * 16.0,
-        .vw => number * viewport_width_px / 100.0,
-        .vh => number * viewport_height_px / 100.0,
-        .vmin => number * @min(viewport_width_px, viewport_height_px) / 100.0,
-        .vmax => number * @max(viewport_width_px, viewport_height_px) / 100.0,
+        .vw, .vi, .svw, .svi, .lvw, .lvi, .dvw, .dvi => number * viewport_width_px / 100.0,
+        .vh, .vb, .svh, .svb, .lvh, .lvb, .dvh, .dvb => number * viewport_height_px / 100.0,
+        .vmin, .svmin, .lvmin, .dvmin => number * @min(viewport_width_px, viewport_height_px) / 100.0,
+        .vmax, .svmax, .lvmax, .dvmax => number * @max(viewport_width_px, viewport_height_px) / 100.0,
         .em, .rem, .ex, .rex, .cap, .rcap, .ch, .rch, .ic, .ric, .lh, .rlh => null,
     };
 }
