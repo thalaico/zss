@@ -1394,7 +1394,101 @@ pub const ElementState = enum {
     invalid,
     in_range,
     out_of_range,
+    /// `:defined` (HTML §4.16.3): the element's custom element state is
+    /// "uncustomized" or "custom" (HTML §4.13). Only a host with a custom element
+    /// registry knows which elements were upgraded; the default is that an HTML
+    /// element with a valid custom element name is not defined
+    /// (`isUndefinedCustomElementByDefault`).
+    defined,
 };
+
+/// HTML §4.13.3 valid custom element name: a PotentialCustomElementName
+/// (`[a-z] (PCENChar)* '-' (PCENChar)*`, no ASCII upper alpha) that is not one of
+/// the reserved SVG / MathML names.
+pub fn isValidCustomElementName(name: []const u8) bool {
+    var v: CustomElementNameValidator = .{};
+    for (name) |byte| if (!v.feed(byte)) return false;
+    return v.finish(name);
+}
+
+/// Streams a name through HTML §4.13.3's PotentialCustomElementName production
+/// byte by byte (an interned name comes in segments).
+pub const CustomElementNameValidator = struct {
+    count: usize = 0,
+    dash: bool = false,
+    pending: [4]u8 = undefined,
+    pending_len: u3 = 0,
+    need: u3 = 0,
+
+    pub fn feed(v: *CustomElementNameValidator, byte: u8) bool {
+        if (v.need == 0) {
+            if (byte < 0x80) {
+                defer v.count += 1;
+                if (v.count == 0) return byte >= 'a' and byte <= 'z';
+                if (byte == '-') v.dash = true;
+                return byte == '-' or byte == '.' or byte == '_' or (byte >= '0' and byte <= '9') or (byte >= 'a' and byte <= 'z');
+            }
+            if (v.count == 0) return false;
+            v.need = std.unicode.utf8ByteSequenceLength(byte) catch return false;
+            v.pending[0] = byte;
+            v.pending_len = 1;
+        } else {
+            v.pending[v.pending_len] = byte;
+            v.pending_len += 1;
+        }
+        if (v.pending_len < v.need) return true;
+        const cp = std.unicode.utf8Decode(v.pending[0..v.need]) catch return false;
+        v.need = 0;
+        v.pending_len = 0;
+        v.count += 1;
+        return switch (cp) {
+            0xB7, 0xC0...0xD6, 0xD8...0xF6, 0xF8...0x37D, 0x37F...0x1FFF, 0x200C...0x200D, 0x203F...0x2040, 0x2070...0x218F, 0x2C00...0x2FEF, 0x3001...0xD7FF, 0xF900...0xFDCF, 0xFDF0...0xFFFD, 0x10000...0xEFFFF => true,
+            else => false,
+        };
+    }
+
+    /// `name` for the reserved-name check (those are ASCII and short: a longer
+    /// name passed in segments can be given as "").
+    pub fn finish(v: *const CustomElementNameValidator, name: []const u8) bool {
+        if (v.need != 0 or !v.dash) return false;
+        const reserved = [_][]const u8{ "annotation-xml", "color-profile", "font-face", "font-face-src", "font-face-uri", "font-face-format", "font-face-name", "missing-glyph" };
+        for (reserved) |r| if (std.mem.eql(u8, r, name)) return false;
+        return true;
+    }
+};
+
+test "isValidCustomElementName (HTML §4.13.3)" {
+    const valid = [_][]const u8{ "x-foo", "x-", "a-b.c_d", "x-\u{e9}", "x-\u{1F600}", "math-\u{3B1}" };
+    for (valid) |name| try std.testing.expect(isValidCustomElementName(name));
+    const invalid = [_][]const u8{ "x", "X-foo", "x-Foo", "-x", "1-x", "x-\u{D7}", "font-face", "annotation-xml", "missing-glyph", "" };
+    for (invalid) |name| try std.testing.expect(!isValidCustomElementName(name));
+}
+
+/// Without a custom element registry's answer: an element in the HTML namespace
+/// whose local name is a valid custom element name, or that carries an `is`
+/// attribute (the parser created it with that is value), is in the "undefined"
+/// state (HTML §4.13.3 create an element, with no definition); any other element
+/// is "uncustomized".
+pub fn isUndefinedCustomElementByDefault(env: *const Environment, node: NodeId) bool {
+    if (env.getNodeProperty(.category, node) != .element) return false;
+    const ty = env.getNodeProperty(.type, node);
+    if (ty.name == .anonymous or ty.name == .any) return false;
+    if (ty.namespace == .none or ty.namespace == .any) return false;
+    const keys = env.namespaces.map.keys();
+    const ns_index = @intFromEnum(ty.namespace);
+    if (ns_index >= keys.len or !std.mem.eql(u8, keys[ns_index], "http://www.w3.org/1999/xhtml")) return false;
+    if (env.nodeHasAttributeByName(node, "is")) return true;
+    var buf: [32]u8 = undefined;
+    var len: usize = 0;
+    var v: CustomElementNameValidator = .{};
+    var it = env.type_names.iterator(@intFromEnum(ty.name));
+    while (it.next()) |segment| for (segment) |byte| {
+        if (!v.feed(byte)) return false;
+        if (len < buf.len) buf[len] = byte;
+        len += 1;
+    };
+    return v.finish(if (len <= buf.len) buf[0..len] else "");
+}
 
 pub const DocumentTreeVtable = struct {
     // TODO: Make these functions "restricted function types"
@@ -1514,6 +1608,7 @@ pub fn attributeElementState(env: *const Environment, node: NodeId, state: Eleme
         },
         .checked => return env.nodeHasAttributeByName(node, "checked"),
         .selected => return env.nodeHasAttributeByName(node, "selected"),
+        .defined => return !isUndefinedCustomElementByDefault(env, node),
         .disabled => {
             if (env.nodeHasAttributeByName(node, "disabled")) return true;
             var child = node;

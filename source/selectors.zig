@@ -1245,15 +1245,6 @@ pub const EnvTree = struct {
     pub fn tagEql(t: EnvTree, n: NodeId, tag: []const u8) bool {
         return t.env.nodeTagEql(n, tag);
     }
-    pub fn localNameHasDash(t: EnvTree, n: NodeId) bool {
-        const type_name = t.env.getNodeProperty(.type, n).name;
-        if (type_name == .anonymous or type_name == .any) return false;
-        var it = t.env.type_names.iterator(@intFromEnum(type_name));
-        while (it.next()) |segment| {
-            if (std.mem.indexOfScalar(u8, segment, '-') != null) return true;
-        }
-        return false;
-    }
     pub fn hasText(t: EnvTree, n: NodeId) bool {
         return switch (t.env.getNodeProperty(.category, n)) {
             .element => false,
@@ -1270,7 +1261,7 @@ pub const EnvTree = struct {
 /// `parent`, `previousSibling`, `nextSibling`, `firstChild`, `isRoot`,
 /// `scopeNode`, `typeMatches`, `sameType`, `hasId`, `hasClass`,
 /// `hasAttribute`, `hasAttributeByName`, `attributeEquals`,
-/// `attributeString`, `attributeStringByName`, `tagEql`, `localNameHasDash`,
+/// `attributeString`, `attributeStringByName`, `tagEql`,
 /// `hasText`, `state`. Selector names come from `env`'s interners, so a host
 /// tree compares its own strings against them. An attribute selector names
 /// its attribute by namespace and local name (`Environment.ElementAttribute`;
@@ -1882,9 +1873,9 @@ pub fn Matcher(comptime Tree: type) type {
                     }
                     return isSubmitButton(tree, element, allocator) and isDefaultButton(tree, element, allocator);
                 },
-                // Without a custom element registry every built-in element is
-                // defined and every custom element (a name with "-") is not.
-                .defined => return !tree.localNameHasDash(element),
+                // HTML §4.16.3: custom element state "uncustomized" or "custom" —
+                // the host's registry knows (`ElementState.defined`).
+                .defined => return tree.state(element, .defined),
                 .empty => return isEmpty(tree, element),
                 .unrecognized => return false,
             }
