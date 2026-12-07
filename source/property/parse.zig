@@ -3225,6 +3225,13 @@ pub fn animation(ctx: *Context, declaration_index: Ast.Index, env: *Environment)
 
 // --- CSS Backgrounds 3 §6.1 ---
 
+// --- CSS Text Decoration 3 §4 ---
+
+pub fn @"text-shadow"(ctx: *Context, declaration_index: Ast.Index, env: *Environment) !?ReturnType(.@"text-shadow") {
+    const value = (try values.parse.shadowList(ctx, declaration_index, env, .text)) orelse return null;
+    return .{ .text_shadow = .{ .text_shadow = .{ .declared = value } } };
+}
+
 pub fn @"box-shadow"(ctx: *Context, declaration_index: Ast.Index, env: *Environment) !?ReturnType(.@"box-shadow") {
     const value = (try values.parse.boxShadow(ctx, declaration_index, env)) orelse return null;
     return .{ .box_shadow = .{ .box_shadow = .{ .declared = value } } };

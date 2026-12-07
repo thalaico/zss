@@ -1717,11 +1717,31 @@ pub const TransformFunction = union(enum) {
 /// `currentcolor`, omitted lengths are 0.
 pub const Shadow = struct {
     color: Color,
-    x: Length,
-    y: Length,
-    blur: Length,
-    spread: Length,
+    x: ShadowLength,
+    y: ShadowLength,
+    blur: ShadowLength,
+    spread: ShadowLength,
     inset: bool,
+};
+
+/// A shadow's length: px + em + rem (a dimension, or a math function of them,
+/// `calc(1px + 1em)`; CSS Values 4 §10).
+pub const ShadowLength = struct {
+    px: f32 = 0,
+    em: f32 = 0,
+    rem: f32 = 0,
+
+    pub fn of(l: Length) ShadowLength {
+        return switch (l) {
+            .px => |v| .{ .px = v },
+            .em => |v| .{ .em = v },
+            .rem => |v| .{ .rem = v },
+        };
+    }
+
+    pub fn resolvePx(self: ShadowLength, font_size_px: f32, root_font_size_px: f32) f32 {
+        return self.px + self.em * font_size_px + self.rem * root_font_size_px;
+    }
 };
 
 /// The `<shadow>#` of a `box-shadow` value, front to back, interned by the

@@ -84,6 +84,8 @@ pub const Repaint = struct {
     /// The SVG painting properties changed: they inherit, so the descendants'
     /// values are computed again too (nothing of a box changes).
     svg_paint: bool = false,
+    /// `text-shadow` changed: it inherits (as `svg_paint`).
+    text_shadow: bool = false,
 };
 
 /// A paint-only change that still needs layout: a table's collapsing border
@@ -135,7 +137,7 @@ pub fn repaint(layout: *Layout) !void {
 pub fn repaintList(layout: *Layout, changes: []const Repaint) !void {
     const env = layout.inputs.env;
     for (changes) |r| {
-        if (!r.color and !r.svg_paint) {
+        if (!r.color and !r.svg_paint and !r.text_shadow) {
             try repaintNode(layout, r.node);
             continue;
         }

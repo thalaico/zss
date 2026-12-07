@@ -3941,6 +3941,48 @@ fn transformArguments(ctx: *Context, name: TransformName) ?types.TransformFuncti
 /// interned list, or null when it is not valid. `<shadow> = <color>? && [<length>{2}
 /// <length [0,∞]>? <length>?] && inset?`.
 pub fn boxShadow(ctx: *Context, declaration_index: Ast.Index, env: *Environment) !?types.BoxShadow {
+    return shadowList(ctx, declaration_index, env, .box);
+}
+
+pub const ShadowKind = enum { box, text };
+
+/// A shadow's `<length>`: a dimension or a math function of px, em and rem (`math`).
+fn shadowLength(ctx: *Context) ?struct { value: types.ShadowLength, math: bool } {
+    const save = ctx.savePoint();
+    const item = ctx.next() orelse return null;
+    if (item.tag == .function and zss.values.calc.isMathFunction(ctx.source_code, ctx.ast, item.index)) {
+        const env = ctx.env orelse return null;
+        const value = (zss.values.calc.parseLength(ctx.ast, ctx.source_code, &env.calc, env.allocator, item.index, .{
+            .percentages = false,
+            .viewport_width_px = ctx.viewport_width_px,
+            .viewport_height_px = ctx.viewport_height_px,
+        }) catch {
+            ctx.resetPoint(save);
+            return null;
+        }) orelse {
+            ctx.resetPoint(save);
+            return null;
+        };
+        return switch (value) {
+            .linear => |l| if (l.hasMetrics()) blk: {
+                ctx.resetPoint(save);
+                break :blk null;
+            } else .{ .value = .{ .px = l.px, .em = l.em, .rem = l.rem }, .math = true },
+            .node => blk: {
+                ctx.resetPoint(save);
+                break :blk null;
+            },
+        };
+    }
+    ctx.resetPoint(save);
+    const l = length(ctx, types.Length) orelse return null;
+    return .{ .value = .of(l), .math = false };
+}
+
+/// `box-shadow` (`.box`), or `text-shadow` (`.text`, CSS Text Decoration 3 §4:
+/// `none | [<color>? && <length>{2,3}]#`: no `inset`, no spread).
+pub fn shadowList(ctx: *Context, declaration_index: Ast.Index, env: *Environment, kind: ShadowKind) !?types.BoxShadow {
+    const max_lengths: usize = if (kind == .box) 4 else 3;
     ctx.initDecl(declaration_index);
     if (keyword(ctx, bool, &.{.{ "none", true }}) != null) {
         return if (ctx.empty()) .none else null;
@@ -3951,19 +3993,24 @@ pub fn boxShadow(ctx: *Context, declaration_index: Ast.Index, env: *Environment)
     while (ctx.nextListItem()) |_| {
         var color_value: ?types.Color = null;
         var inset = false;
-        var lengths: [4]types.Length = .{ .{ .px = 0 }, .{ .px = 0 }, .{ .px = 0 }, .{ .px = 0 } };
+        var lengths: [4]types.ShadowLength = .{ .{}, .{}, .{}, .{} };
+        // A dimension: a negative blur is invalid; a math function's is clamped where
+        // it is used (CSS Values 4 §10.12).
+        var blur_negative = false;
         var length_count: usize = 0;
         while (true) {
-            if (!inset and keyword(ctx, bool, &.{.{ "inset", true }}) != null) {
+            if (kind == .box and !inset and keyword(ctx, bool, &.{.{ "inset", true }}) != null) {
                 inset = true;
                 continue;
             }
             // The lengths are one group: two to four in a row.
-            if (length_count == 0) if (length(ctx, types.Length)) |first| {
-                lengths[0] = first;
+            if (length_count == 0) if (shadowLength(ctx)) |first| {
+                lengths[0] = first.value;
                 length_count = 1;
-                while (length_count < 4) : (length_count += 1) {
-                    lengths[length_count] = length(ctx, types.Length) orelse break;
+                while (length_count < max_lengths) : (length_count += 1) {
+                    const next = shadowLength(ctx) orelse break;
+                    lengths[length_count] = next.value;
+                    if (length_count == 2 and !next.math and next.value.resolvePx(1, 1) < 0) blur_negative = true;
                 }
                 if (length_count < 2) return null;
                 continue;
@@ -3977,9 +4024,6 @@ pub fn boxShadow(ctx: *Context, declaration_index: Ast.Index, env: *Environment)
         if (length_count == 0) return null;
         ctx.endListItem() orelse return null;
         // The blur radius is non-negative.
-        const blur_negative = switch (lengths[2]) {
-            inline else => |v| v < 0,
-        };
         if (blur_negative) return null;
         try shadows.append(env.allocator, .{
             .color = color_value orelse .current_color,

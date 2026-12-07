@@ -1913,7 +1913,10 @@ pub const ChangeKind = union(enum) {
     /// layout) — as long as the element stays transformed or untransformed (a
     /// transformed box is a containing block and a stacking context): the host
     /// checks that against its boxes (`Layout.repaintInPlace`).
-    paint: struct { color: bool, border_colors: bool, transform: bool = false, svg_paint: bool = false },
+    /// `text_shadow`: it inherits (as `svg_paint`), the descendants' values are
+    /// computed again; nothing of a box changes (CSS Text Decoration 3 §4: no
+    /// effect on layout).
+    paint: struct { color: bool, border_colors: bool, transform: bool = false, svg_paint: bool = false, text_shadow: bool = false },
 };
 
 pub fn classifyChange(env: *const Environment, change: *const Change) ChangeKind {
@@ -1925,11 +1928,13 @@ pub fn classifyChange(env: *const Environment, change: *const Change) ChangeKind
     var border_colors = false;
     var transform = false;
     var svg_paint = false;
+    var text_shadow = false;
     inline for (comptime std.enums.values(zss.values.groups.Tag)) |tag| {
         if (!groupEql(tag, previous.group_map, storage.group_map)) switch (tag) {
             .color => color = true,
             // SVG content has no boxes (the SVG painter reads the values).
             .svg_paint => svg_paint = true,
+            .text_shadow => text_shadow = true,
             .border_colors => border_colors = true,
             .transform => transform = true,
             // `animation-*` changes neither layout nor paint by itself: the host's
@@ -1947,7 +1952,7 @@ pub fn classifyChange(env: *const Environment, change: *const Change) ChangeKind
             else => return .layout,
         };
     }
-    return .{ .paint = .{ .color = color, .border_colors = border_colors, .transform = transform, .svg_paint = svg_paint } };
+    return .{ .paint = .{ .color = color, .border_colors = border_colors, .transform = transform, .svg_paint = svg_paint, .text_shadow = text_shadow } };
 }
 
 /// What makes `classifyChange` answer `.layout` for `change`, for a host's log:
@@ -1959,7 +1964,7 @@ pub fn layoutChangeName(env: *const Environment, change: *const Change) ?[]const
     if (!eqlCustomProperties(&previous.custom_properties, &storage.custom_properties)) return "custom properties";
     inline for (comptime std.enums.values(zss.values.groups.Tag)) |tag| {
         if (!groupEql(tag, previous.group_map, storage.group_map)) switch (tag) {
-            .color, .border_colors, .background_color, .background_clip, .background, .animation, .opacity, .box_shadow, .mask, .transform, .svg_paint, .text_decoration, .outline => {},
+            .color, .border_colors, .background_color, .background_clip, .background, .animation, .opacity, .box_shadow, .mask, .transform, .svg_paint, .text_decoration, .outline, .text_shadow => {},
             else => return @tagName(tag),
         };
     }

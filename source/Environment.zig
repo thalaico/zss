@@ -1022,9 +1022,9 @@ pub fn internShadowList(env: *Environment, list: zss.values.types.ShadowList) !*
             .float => |f| try w.print("cf{x}", .{@intFromPtr(f)}),
             .mix => |m| try w.print("cm{x}", .{@intFromPtr(m)}),
         }
-        for ([_]zss.values.types.Length{ s.x, s.y, s.blur, s.spread }) |l| switch (l) {
-            inline else => |v, tag| try w.print(" {s}{x}", .{ @tagName(tag), @as(u32, @bitCast(v)) }),
-        };
+        for ([_]zss.values.types.ShadowLength{ s.x, s.y, s.blur, s.spread }) |l| {
+            try w.print(" {x}/{x}/{x}", .{ @as(u32, @bitCast(l.px)), @as(u32, @bitCast(l.em)), @as(u32, @bitCast(l.rem)) });
+        }
         try w.print(" {};", .{s.inset});
     }
     const entry = try env.shadow_lists.getOrPut(env.allocator, key.items);

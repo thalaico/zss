@@ -40,6 +40,7 @@ pub const Tag = enum {
     svg_paint,
     text_decoration,
     outline,
+    text_shadow,
 
     fn Value(comptime tag: Tag) type {
         return switch (tag) {
@@ -69,6 +70,7 @@ pub const Tag = enum {
             .svg_paint => SvgPaint,
             .text_decoration => TextDecoration,
             .outline => Outline,
+            .text_shadow => TextShadow,
         };
     }
 
@@ -104,6 +106,7 @@ pub const Tag = enum {
             .color,
             .font,
             .svg_paint,
+            .text_shadow,
             => .inherited,
         };
     }
@@ -135,6 +138,7 @@ pub const Tag = enum {
             .text_decoration,
             .outline,
             .svg_paint,
+            .text_shadow,
             => .single,
 
             .background_clip,
@@ -792,6 +796,17 @@ pub const BoxShadow = struct {
 
     pub const initial_values = BoxShadow{
         .box_shadow = .none,
+    };
+};
+
+/// CSS Text Decoration 3 §4 (inherited): `none | [<color>? && <length>{2,3}]#`, a
+/// shadow list without `inset` or spread.
+/// text_shadow -> text-shadow
+pub const TextShadow = struct {
+    text_shadow: types.BoxShadow,
+
+    pub const initial_values = TextShadow{
+        .text_shadow = .none,
     };
 };
 
