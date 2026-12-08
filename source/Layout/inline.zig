@@ -411,7 +411,7 @@ pub fn inlineElement(box_gen: *BoxGen, node: NodeId, inner_inline: BoxStyle.Inne
                 layout.computer.setComputedValue(.box_gen, .background_color, layout.computer.getSpecifiedValue(.box_gen, .background_color));
                 layout.computer.setComputedValue(.box_gen, .background_clip, layout.computer.getSpecifiedValue(.box_gen, .background_clip));
                 layout.computer.setComputedValue(.box_gen, .background, layout.computer.getSpecifiedValue(.box_gen, .background));
-                layout.computer.setComputedValue(.box_gen, .insets, layout.computer.getSpecifiedValue(.box_gen, .insets));
+                layout.computer.setComputedValue(.box_gen, .insets, layout.computer.computedInsets(.box_gen));
                 layout.computer.setComputedValue(.box_gen, .opacity, layout.computer.getSpecifiedValue(.box_gen, .opacity));
                 layout.computer.commitNode(.box_gen);
             }

@@ -539,7 +539,10 @@ pub fn computeTransform(specified: SpecifiedValues(.transform), basis: types.Fon
 pub fn completeTable(sc: *StyleComputer, comptime stage: Stage, group: Environment.NodeGroup) !void {
     const s = sc.stagePtr(stage);
     for (0..@min(s.nodes.len, sc.env.node_count)) |index| {
-        const node: NodeId = .{ .group = group, .value = index };
+        // Pseudo-element nodes share the document's node values in a group of their
+        // own: completed under the document's group they would have no parent, and
+        // their `rem` would take their own font size as the root's.
+        const node: NodeId = .{ .group = if (sc.env.pseudo_group) |g| (if (sc.env.pseudo_links.contains(index)) g else group) else group, .value = index };
         // A retained table: an entry layout neither visited nor reset is
         // the previous layout's complete one, still valid.
         if (s.blocked) |blocked| {
@@ -669,6 +672,11 @@ pub fn resolvedFontSizePx(sc: *const StyleComputer, comptime stage: Stage) f32 {
 
 /// The current element's computed `font` group: its specified value with
 /// the font size computed (`computeFont`).
+/// The current element's insets with `em` / `rem` resolved (CSS Values 4 §6.1.1).
+pub fn computedInsets(sc: *const StyleComputer, comptime stage: Stage) ComputedValues(.insets) {
+    return resolveEmLengths(.insets, sc.getSpecifiedValue(stage, .insets), sc.fontBasis(stage));
+}
+
 /// The current element's border radii with `em` / `rem` resolved (CSS Values 4 §6.1).
 pub fn computedBorderRadii(sc: *const StyleComputer, comptime stage: Stage) ComputedValues(.border_radii) {
     var v = sc.getSpecifiedValue(stage, .border_radii);
