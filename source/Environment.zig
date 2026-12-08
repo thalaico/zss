@@ -130,6 +130,8 @@ content_lists: std.StringHashMapUnmanaged(*const zss.values.types.ContentList) =
 /// `quotes: auto` marks by content language (`zss.quotes`).
 quotes_cache: zss.quotes.Cache = .empty,
 quote_lists: std.StringHashMapUnmanaged(*const zss.values.types.QuotePairs) = .empty,
+/// Interned `<basic-shape>`s of `clip-path` (`internBasicShape`).
+basic_shapes: std.StringHashMapUnmanaged(*const zss.values.types.BasicShape) = .empty,
 /// Interned transform lists (`internTransformList`).
 transform_lists: std.StringHashMapUnmanaged(*const zss.values.types.TransformList) = .empty,
 /// Grid identifiers (line and area names): `grid_idents.items[id - 1]` is the name of
@@ -446,6 +448,19 @@ pub fn deinit(env: *Environment) void {
         var kt = env.quotes_cache.keyIterator();
         while (kt.next()) |k| env.allocator.free(k.*);
         env.quotes_cache.deinit(env.allocator);
+    }
+    {
+        var it = env.basic_shapes.iterator();
+        while (it.next()) |entry| {
+            switch (entry.value_ptr.*.*) {
+                .polygon => |p| env.allocator.free(p.points),
+                .path => |p| env.allocator.free(p.segments),
+                else => {},
+            }
+            env.allocator.destroy(entry.value_ptr.*);
+            env.allocator.free(entry.key_ptr.*);
+        }
+        env.basic_shapes.deinit(env.allocator);
     }
     {
         var it = env.transform_lists.iterator();
@@ -1247,6 +1262,97 @@ pub fn internDashList(env: *Environment, values: []const zss.values.types.Stroke
     errdefer env.allocator.free(copy_values);
     const copy = try env.allocator.create(zss.values.types.DashList);
     copy.* = .{ .values = copy_values };
+    entry.key_ptr.* = owned_key;
+    entry.value_ptr.* = copy;
+    return copy;
+}
+
+/// The environment's copy of the basic shape `shape` (as `internTransformList`), its
+/// lists copied.
+pub fn internBasicShape(env: *Environment, shape: zss.values.types.BasicShape) !*const zss.values.types.BasicShape {
+    const T = zss.values.types;
+    var key: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer key.deinit(env.allocator);
+    const w = key.writer(env.allocator);
+    const ns = struct {
+        fn lp(wr: anytype, v: T.LengthPercentage) !void {
+            switch (v) {
+                .px, .em, .rem => |x| try wr.print("{s}{x},", .{ @tagName(v), @as(u32, @bitCast(x)) }),
+                .percentage => |pc| try wr.print("%{x},", .{@as(u32, @bitCast(pc.number))}),
+                .calc => |c| try wr.print("c{d}:{x}:{x},", .{ @intFromEnum(c.id), @as(u32, @bitCast(c.font_size)), @as(u32, @bitCast(c.root_font_size)) }),
+            }
+        }
+        fn radius(wr: anytype, r: T.ShapeRadius) !void {
+            switch (r) {
+                .closest_side, .farthest_side => try wr.print("{s},", .{@tagName(r)}),
+                .length => |v| try lp(wr, v),
+            }
+        }
+        fn offset(wr: anytype, o: T.BackgroundPosition.Offset) !void {
+            switch (o) {
+                .px, .em, .rem => |x| try wr.print("{s}{x},", .{ @tagName(o), @as(u32, @bitCast(x)) }),
+                .percentage => |pc| try wr.print("%{x},", .{@as(u32, @bitCast(pc.number))}),
+                .calc => |c| try wr.print("c{d},", .{@intFromEnum(c.id)}),
+            }
+        }
+        fn at(wr: anytype, p: ?T.BackgroundPosition) !void {
+            const pos = p orelse return wr.writeAll("@-");
+            try wr.print("@{s}", .{@tagName(pos.x.side)});
+            try offset(wr, pos.x.offset);
+            try wr.print("{s}", .{@tagName(pos.y.side)});
+            try offset(wr, pos.y.offset);
+        }
+    };
+    try w.print("{s}(", .{@tagName(shape)});
+    switch (shape) {
+        .inset => |r| {
+            for (r.edges) |e| try ns.lp(w, e);
+            for (r.radii) |c| {
+                try ns.lp(w, c.x);
+                try ns.lp(w, c.y);
+            }
+        },
+        .circle => |c| {
+            try ns.radius(w, c.radius);
+            try ns.at(w, c.at);
+        },
+        .ellipse => |e| {
+            try ns.radius(w, e.rx);
+            try ns.radius(w, e.ry);
+            try ns.at(w, e.at);
+        },
+        .polygon => |p| {
+            try w.print("{},", .{p.even_odd});
+            for (p.points) |pt| {
+                try ns.lp(w, pt[0]);
+                try ns.lp(w, pt[1]);
+            }
+        },
+        .path => |p| {
+            try w.print("{},", .{p.even_odd});
+            for (p.segments) |seg| {
+                try w.writeByte(seg.cmd);
+                for (seg.args[0..T.PathSegment.argCount(seg.cmd)]) |a| try w.print("{x},", .{@as(u32, @bitCast(a))});
+            }
+        },
+    }
+    try w.writeByte(')');
+    const entry = try env.basic_shapes.getOrPut(env.allocator, key.items);
+    if (entry.found_existing) {
+        key.deinit(env.allocator);
+        return entry.value_ptr.*;
+    }
+    errdefer env.basic_shapes.removeByPtr(entry.key_ptr);
+    const owned_key = try key.toOwnedSlice(env.allocator);
+    errdefer env.allocator.free(owned_key);
+    var copy_value = shape;
+    switch (copy_value) {
+        .polygon => |*p| p.points = try env.allocator.dupe([2]T.LengthPercentage, p.points),
+        .path => |*p| p.segments = try env.allocator.dupe(T.PathSegment, p.segments),
+        else => {},
+    }
+    const copy = try env.allocator.create(T.BasicShape);
+    copy.* = copy_value;
     entry.key_ptr.* = owned_key;
     entry.value_ptr.* = copy;
     return copy;

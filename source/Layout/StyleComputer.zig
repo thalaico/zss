@@ -101,6 +101,7 @@ const BoxGenComputedValues = struct {
     mask: ?ComputedValues(.mask) = null,
     /// CSS Images 3 §5.5, §5.6 (read by the painter and getComputedStyle).
     object: ?ComputedValues(.object) = null,
+    clip_path: ?ComputedValues(.clip_path) = null,
 };
 
 const Current = struct {
@@ -254,6 +255,7 @@ pub fn refreshPaintValues(sc: *StyleComputer, comptime stage: Stage, node: NodeI
     entry.opacity = sc.getSpecifiedValueForElement(stage, .opacity, node, cascaded);
     entry.mask = sc.getSpecifiedValueForElement(stage, .mask, node, cascaded);
     entry.object = sc.getSpecifiedValueForElement(stage, .object, node, cascaded);
+    entry.clip_path = computeClipPath(sc.getSpecifiedValueForElement(stage, .clip_path, node, cascaded), sc.fontBasisForNode(stage, node));
     const font_px: f32 = if (entry.font) |f| f.font_size.px_val() else 16;
     const box_shadow = sc.getSpecifiedValueForElement(stage, .box_shadow, node, cascaded);
     entry.box_shadow = computeBoxShadow(box_shadow, sc.shadowBasis(stage, node, entry.font, box_shadow.box_shadow));
@@ -408,6 +410,7 @@ fn completeComputedValues(sc: *StyleComputer, comptime stage: Stage) void {
     if (cur.mask == null) cur.mask = sc.getSpecifiedValue(stage, .mask);
     // As a mask's position, the object position is resolved by the painter.
     if (cur.object == null) cur.object = sc.getSpecifiedValue(stage, .object);
+    if (cur.clip_path == null) cur.clip_path = computeClipPath(sc.getSpecifiedValue(stage, .clip_path), basis);
     if (cur.box_shadow == null) cur.box_shadow = computeBoxShadow(sc.getSpecifiedValue(stage, .box_shadow), basis);
     if (cur.svg_paint == null) cur.svg_paint = computeSvgPaint(sc.getSpecifiedValue(stage, .svg_paint), font_px, root_px);
     if (cur.text_decoration == null) cur.text_decoration = computeTextDecoration(sc.getSpecifiedValue(stage, .text_decoration), .of(font_px, root_px));
@@ -503,6 +506,21 @@ pub fn computeTextShadow(specified: SpecifiedValues(.text_shadow), basis: types.
 /// CSS Transforms 1 §3-§4, 2 §5: lengths made absolute. A transform list is shared by
 /// the elements that declare it: its value records the font sizes its `em` / `rem`
 /// lengths resolve against.
+/// `clip-path`: the shape's `em` / `rem` lengths and math functions resolve against the
+/// element's font sizes, recorded in the value (as `computeTransform`).
+pub fn computeClipPath(specified: SpecifiedValues(.clip_path), basis: types.FontBasis) ComputedValues(.clip_path) {
+    var v = specified;
+    switch (v.clip_path) {
+        .none, .box => {},
+        .shape => |*sh| {
+            sh.font_size = basis.font_size;
+            sh.root_font_size = basis.root_font_size;
+            sh.metrics = basis.metrics;
+        },
+    }
+    return v;
+}
+
 pub fn computeTransform(specified: SpecifiedValues(.transform), basis: types.FontBasis) ComputedValues(.transform) {
     var v = specified;
     switch (v.transform) {
@@ -1149,6 +1167,7 @@ fn specifiedToComputed(comptime stage: Stage, comptime group: groups.Tag, specif
             return resolveEmLengths(group, specified, sc.fontBasisForNode(stage, node));
         },
         .transform => return computeTransform(specified, sc.fontBasisForNode(stage, node)),
+        .clip_path => return computeClipPath(specified, sc.fontBasisForNode(stage, node)),
         .box_shadow => return computeBoxShadow(specified, sc.fontBasisForNode(stage, node)),
         .svg_paint => return computeSvgPaint(specified, sc.resolvedFontSizePxForNode(stage, node), rootFontSizePx(stage, sc, node)),
         .text_decoration => return computeTextDecoration(specified, .of(sc.resolvedFontSizePxForNode(stage, node), rootFontSizePx(stage, sc, node))),

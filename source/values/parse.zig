@@ -4402,6 +4402,354 @@ pub fn transformOrigin(ctx: *Context) ?types.TransformOrigin {
     return origin;
 }
 
+/// CSS Masking 1 §5.1 `<geometry-box>`.
+pub fn geometryBox(ctx: *Context) ?types.GeometryBox {
+    return keyword(ctx, types.GeometryBox, &.{
+        .{ "border-box", .border_box },   .{ "padding-box", .padding_box },
+        .{ "content-box", .content_box }, .{ "margin-box", .margin_box },
+        .{ "fill-box", .fill_box },       .{ "stroke-box", .stroke_box },
+        .{ "view-box", .view_box },
+    });
+}
+
+/// CSS Masking 1 §5.1 `clip-path`: `none | [ <basic-shape> || <geometry-box> ]`. Not
+/// parsed (not done): `<clip-source>` (`url()`, an SVG `clipPath`) and `shape()`.
+pub fn clipPath(ctx: *Context, env: *Environment) !?types.ClipPath {
+    if (keyword(ctx, bool, &.{.{ "none", true }}) != null) return .none;
+    var box: ?types.GeometryBox = null;
+    var shape: ?types.BasicShape = null;
+    var points: std.ArrayListUnmanaged([2]types.LengthPercentage) = .empty;
+    defer points.deinit(env.allocator);
+    var segments: std.ArrayListUnmanaged(types.PathSegment) = .empty;
+    defer segments.deinit(env.allocator);
+    for (0..2) |_| {
+        if (box == null) if (geometryBox(ctx)) |b| {
+            box = b;
+            continue;
+        };
+        if (shape == null) if (try basicShape(ctx, env, &points, &segments)) |sh| {
+            shape = sh;
+            continue;
+        };
+        break;
+    }
+    const sh = shape orelse return if (box) |b| .{ .box = b } else null;
+    return .{ .shape = .{ .shape = try env.internBasicShape(sh), .box = box } };
+}
+
+/// CSS Shapes 1 §3.1 `<basic-shape>` (`shape()` not done); the lists of `polygon()` and
+/// `path()` are built in `points` / `segments` (the environment copies them).
+fn basicShape(ctx: *Context, env: *Environment, points: *std.ArrayListUnmanaged([2]types.LengthPercentage), segments: *std.ArrayListUnmanaged(types.PathSegment)) !?types.BasicShape {
+    const item = ctx.next() orelse return null;
+    if (item.tag != .function) {
+        ctx.resetPoint(item.index);
+        return null;
+    }
+    const Name = enum { inset, rect, xywh, circle, ellipse, polygon, path };
+    const name = ctx.source_code.mapIdentifierValue(item.index.location(ctx.ast), Name, &.{
+        .{ "inset", .inset },     .{ "rect", .rect },       .{ "xywh", .xywh },
+        .{ "circle", .circle },   .{ "ellipse", .ellipse }, .{ "polygon", .polygon },
+        .{ "path", .path },
+    }) orelse {
+        ctx.resetPoint(item.index);
+        return null;
+    };
+    const state = ctx.enterSequence(item.index);
+    defer ctx.resetState(state);
+    const shape: ?types.BasicShape = switch (name) {
+        .inset => shapeRect(ctx, false, false),
+        .rect => shapeRect(ctx, true, false),
+        .xywh => shapeRect(ctx, false, true),
+        .circle => blk: {
+            const radius = shapeRadius(ctx);
+            const at = shapeAt(ctx) orelse break :blk null;
+            break :blk .{ .circle = .{ .radius = radius orelse .closest_side, .at = at.position } };
+        },
+        .ellipse => blk: {
+            var rx: types.ShapeRadius = .closest_side;
+            var ry: types.ShapeRadius = .closest_side;
+            if (shapeRadius(ctx)) |first| {
+                rx = first;
+                ry = shapeRadius(ctx) orelse break :blk null;
+            }
+            const at = shapeAt(ctx) orelse break :blk null;
+            break :blk .{ .ellipse = .{ .rx = rx, .ry = ry, .at = at.position } };
+        },
+        .polygon => blk: {
+            const rule = fillRule(ctx);
+            if (rule != null and !skipComma(ctx)) break :blk null;
+            points.clearRetainingCapacity();
+            while (true) {
+                const x = lengthPercentage(ctx, types.LengthPercentage) orelse break :blk null;
+                const y = lengthPercentage(ctx, types.LengthPercentage) orelse break :blk null;
+                try points.append(env.allocator, .{ x, y });
+                if (!skipComma(ctx)) break;
+            }
+            break :blk .{ .polygon = .{ .even_odd = rule == .evenodd, .points = points.items } };
+        },
+        .path => blk: {
+            const rule = fillRule(ctx);
+            if (rule != null and !skipComma(ctx)) break :blk null;
+            const location = string(ctx) orelse break :blk null;
+            const text = try ctx.source_code.copyString(location, .{ .allocator = env.allocator });
+            defer env.allocator.free(text);
+            segments.clearRetainingCapacity();
+            if (!try pathData(text, env.allocator, segments)) break :blk null;
+            break :blk .{ .path = .{ .even_odd = rule == .evenodd, .segments = segments.items } };
+        },
+    };
+    if (shape == null or !ctx.empty()) return error_or_null: {
+        ctx.resetState(state);
+        ctx.resetPoint(item.index);
+        // The caller sees no shape; the declaration is then invalid (nothing else
+        // parses a function here).
+        break :error_or_null null;
+    };
+    return shape;
+}
+
+const FillRule = enum { nonzero, evenodd };
+fn fillRule(ctx: *Context) ?FillRule {
+    return keyword(ctx, FillRule, &.{ .{ "nonzero", .nonzero }, .{ "evenodd", .evenodd } });
+}
+
+/// `closest-side | farthest-side | <length-percentage [0,∞]>`.
+fn shapeRadius(ctx: *Context) ?types.ShapeRadius {
+    if (keyword(ctx, types.ShapeRadius, &.{ .{ "closest-side", .closest_side }, .{ "farthest-side", .farthest_side } })) |k| return k;
+    const value = nonNegativeOrMath(ctx) orelse return null;
+    return .{ .length = value };
+}
+
+/// `<length-percentage [0,∞]>`: a negative literal is invalid; a math function is
+/// clamped (CSS Values 4 §10.12: `calc(-10px)` computes to `0px`, Chromium measured).
+fn nonNegativeOrMath(ctx: *Context) ?types.LengthPercentage {
+    const first = ctx.next() orelse return null;
+    ctx.resetPoint(first.index);
+    const is_math = first.tag == .function;
+    const value = lengthPercentage(ctx, types.LengthPercentage) orelse return null;
+    switch (value) {
+        .px, .em, .rem => |v| if (v < 0) {
+            if (!is_math) {
+                ctx.resetPoint(first.index);
+                return null;
+            }
+            return .{ .px = 0 };
+        },
+        .percentage => |p| if (p.number < 0) {
+            if (!is_math) {
+                ctx.resetPoint(first.index);
+                return null;
+            }
+            return .{ .percentage = .{ .number = 0 } };
+        },
+        .calc => {},
+    }
+    return value;
+}
+
+/// `[ at <position> ]?`: null when something else follows; `.position` null when absent.
+fn shapeAt(ctx: *Context) ?struct { position: ?types.BackgroundPosition } {
+    if (ctx.empty()) return .{ .position = null };
+    if (keyword(ctx, bool, &.{.{ "at", true }}) == null) return null;
+    const pos = background.maskPosition(ctx) orelse return null;
+    return .{ .position = pos };
+}
+
+/// `inset( <length-percentage>{1,4} [ round <'border-radius'> ]? )`, `rect( [ <lp> | auto
+/// ]{4} [ round … ]? )`, `xywh( <lp>{2} <lp [0,∞]>{2} [ round … ]? )` — all as the
+/// `inset()` they compute to (CSS Shapes 1 §3.2): `rect(t r b l)` is `inset(t calc(100% -
+/// r) calc(100% - b) l)`, `auto` 0%; `xywh(x y w h)` is `inset(y calc(100% - x - w)
+/// calc(100% - y - h) x)`.
+fn shapeRect(ctx: *Context, comptime is_rect: bool, comptime is_xywh: bool) ?types.BasicShape {
+    const LP = types.LengthPercentage;
+    var edges: [4]LP = undefined;
+    if (is_rect) {
+        var given: [4]?LP = undefined;
+        for (&given) |*g| {
+            if (keyword(ctx, bool, &.{.{ "auto", true }}) != null) {
+                g.* = null;
+            } else g.* = lengthPercentage(ctx, LP) orelse return null;
+        }
+        const zero: LP = .{ .percentage = .{ .number = 0 } };
+        edges = .{
+            given[0] orelse zero,
+            if (given[1]) |r| complement(ctx, &.{r}) orelse return null else zero,
+            if (given[2]) |b| complement(ctx, &.{b}) orelse return null else zero,
+            given[3] orelse zero,
+        };
+    } else if (is_xywh) {
+        var v: [4]LP = undefined;
+        for (&v, 0..) |*d, i| d.* = (if (i < 2) lengthPercentage(ctx, LP) else nonNegativeOrMath(ctx)) orelse return null;
+        edges = .{ v[1], complement(ctx, &.{ v[0], v[2] }) orelse return null, complement(ctx, &.{ v[1], v[3] }) orelse return null, v[0] };
+    } else {
+        var given: [4]LP = undefined;
+        var n: usize = 0;
+        while (n < 4) : (n += 1) given[n] = lengthPercentage(ctx, LP) orelse break;
+        edges = switch (n) {
+            0 => return null,
+            1 => .{ given[0], given[0], given[0], given[0] },
+            2 => .{ given[0], given[1], given[0], given[1] },
+            3 => .{ given[0], given[1], given[2], given[1] },
+            else => given,
+        };
+    }
+    var radii: [4]types.BorderRadius = @splat(types.BorderRadius.zero);
+    if (keyword(ctx, bool, &.{.{ "round", true }}) != null) {
+        const ns = struct {
+            fn list(c: *Context) ?[4]LP {
+                var r: [4]LP = undefined;
+                var num: usize = 0;
+                while (num < 4) : (num += 1) r[num] = borderRadius(c) orelse break;
+                return switch (num) {
+                    0 => null,
+                    1 => .{ r[0], r[0], r[0], r[0] },
+                    2 => .{ r[0], r[1], r[0], r[1] },
+                    3 => .{ r[0], r[1], r[2], r[1] },
+                    else => r,
+                };
+            }
+        };
+        const xs = ns.list(ctx) orelse return null;
+        const ys = if (slash(ctx)) ns.list(ctx) orelse return null else xs;
+        for (&radii, 0..) |*r, i| r.* = .{ .x = xs[i], .y = ys[i] };
+    }
+    return .{ .inset = .{ .edges = edges, .radii = radii } };
+}
+
+/// `100% - a - b - …` as a <length-percentage>: a percentage when every term is one or a
+/// zero length, a length-only result folded (`calc(100% - 20px)` stays a math function).
+fn complement(ctx: *Context, terms: []const types.LengthPercentage) ?types.LengthPercentage {
+    var pct: f32 = 100;
+    var px: f32 = 0;
+    var others: [4]types.LengthPercentage = undefined;
+    var other_count: usize = 0;
+    for (terms) |t| switch (t) {
+        .percentage => |p| pct -= p.number,
+        .px => |v| px -= v,
+        else => {
+            others[other_count] = t;
+            other_count += 1;
+        },
+    };
+    if (other_count == 0 and px == 0) return .{ .percentage = .{ .number = pct } };
+    const env = ctx.env orelse return null;
+    return .{ .calc = .{ .id = env.calc.complementOf(env.allocator, pct, px, others[0..other_count]) catch return null, .font_size = 0, .root_font_size = 0 } };
+}
+
+/// SVG 2 §9.3.9 path data (the grammar, strictly: an error anywhere makes the whole
+/// `path()` invalid, CSS Shapes 1 §3.1), into absolute segments. An empty string is
+/// invalid (Chromium measured), as is data that does not start with a moveto.
+pub fn pathData(text: []const u8, allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(types.PathSegment)) !bool {
+    var i: usize = 0;
+    const ns = struct {
+        fn ws(t: []const u8, at: *usize) void {
+            while (at.* < t.len and (t[at.*] == ' ' or t[at.*] == '\t' or t[at.*] == '\n' or t[at.*] == '\r' or t[at.*] == 0x0c)) at.* += 1;
+        }
+        fn commaWs(t: []const u8, at: *usize) void {
+            ws(t, at);
+            if (at.* < t.len and t[at.*] == ',') {
+                at.* += 1;
+                ws(t, at);
+            }
+        }
+        fn number(t: []const u8, at: *usize) ?f32 {
+            const start = at.*;
+            var j = start;
+            if (j < t.len and (t[j] == '+' or t[j] == '-')) j += 1;
+            var digits = false;
+            while (j < t.len and std.ascii.isDigit(t[j])) : (j += 1) digits = true;
+            if (j < t.len and t[j] == '.') {
+                j += 1;
+                while (j < t.len and std.ascii.isDigit(t[j])) : (j += 1) digits = true;
+            }
+            if (!digits) return null;
+            if (j < t.len and (t[j] == 'e' or t[j] == 'E')) {
+                var k = j + 1;
+                if (k < t.len and (t[k] == '+' or t[k] == '-')) k += 1;
+                if (k < t.len and std.ascii.isDigit(t[k])) {
+                    while (k < t.len and std.ascii.isDigit(t[k])) k += 1;
+                    j = k;
+                }
+            }
+            const v = std.fmt.parseFloat(f32, t[start..j]) catch return null;
+            if (!std.math.isFinite(v)) return null;
+            at.* = j;
+            return v;
+        }
+        fn flag(t: []const u8, at: *usize) ?f32 {
+            if (at.* >= t.len) return null;
+            const ch = t[at.*];
+            if (ch != '0' and ch != '1') return null;
+            at.* += 1;
+            return if (ch == '1') 1 else 0;
+        }
+    };
+    var cur = [2]f32{ 0, 0 };
+    var start = [2]f32{ 0, 0 };
+    var cmd: u8 = 0;
+    ns.ws(text, &i);
+    if (i >= text.len) return false;
+    while (true) {
+        ns.ws(text, &i);
+        if (i >= text.len) break;
+        const ch = text[i];
+        if (std.ascii.isAlphabetic(ch)) {
+            if (std.mem.indexOfScalar(u8, "MmLlHhVvCcSsQqTtAaZz", ch) == null) return false;
+            cmd = ch;
+            i += 1;
+        } else {
+            // A repeated command: after a moveto, a lineto; after a closepath, none.
+            switch (cmd) {
+                0, 'Z', 'z' => return false,
+                'M' => cmd = 'L',
+                'm' => cmd = 'l',
+                else => {},
+            }
+        }
+        if (out.items.len == 0 and std.ascii.toUpper(cmd) != 'M') return false;
+        const upper = std.ascii.toUpper(cmd);
+        const rel = std.ascii.isLower(cmd);
+        var seg: types.PathSegment = .{ .cmd = upper };
+        if (upper == 'Z') {
+            cur = start;
+            try out.append(allocator, seg);
+            continue;
+        }
+        const count = types.PathSegment.argCount(upper);
+        ns.ws(text, &i);
+        for (0..count) |k| {
+            if (k > 0) ns.commaWs(text, &i);
+            seg.args[k] = (if (upper == 'A' and (k == 3 or k == 4)) ns.flag(text, &i) else ns.number(text, &i)) orelse return false;
+        }
+        if (rel) switch (upper) {
+            'H' => seg.args[0] += cur[0],
+            'V' => seg.args[0] += cur[1],
+            'A' => {
+                seg.args[5] += cur[0];
+                seg.args[6] += cur[1];
+            },
+            else => {
+                var k: usize = 0;
+                while (k < count) : (k += 2) {
+                    seg.args[k] += cur[0];
+                    seg.args[k + 1] += cur[1];
+                }
+            },
+        };
+        switch (upper) {
+            'H' => cur[0] = seg.args[0],
+            'V' => cur[1] = seg.args[0],
+            else => {
+                cur = .{ seg.args[count - 2], seg.args[count - 1] };
+            },
+        }
+        if (upper == 'M') start = cur;
+        try out.append(allocator, seg);
+        ns.commaWs(text, &i);
+    }
+    return out.items.len != 0;
+}
+
 /// `transform-box` (Transforms 1 §5).
 pub fn transformBox(ctx: *Context) ?types.TransformBox {
     return keyword(ctx, types.TransformBox, &.{

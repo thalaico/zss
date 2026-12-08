@@ -3624,6 +3624,21 @@ pub fn @"object-position"(ctx: *Context, declaration_index: Ast.Index) ?ReturnTy
     return .{ .object = .{ .position_x = .{ .declared = value.x }, .position_y = .{ .declared = value.y } } };
 }
 
+/// CSS Masking 1 §5.1 `clip-path` (`values.parse.clipPath`).
+pub fn @"clip-path"(ctx: *Context, declaration_index: Ast.Index, env: *Environment) !?ReturnType(.@"clip-path") {
+    ctx.initDecl(declaration_index);
+    const value = (try values.parse.clipPath(ctx, env)) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .clip_path = .{ .clip_path = .{ .declared = value } } };
+}
+/// Chromium's alias of `clip-path`.
+pub fn @"-webkit-clip-path"(ctx: *Context, declaration_index: Ast.Index, env: *Environment) !?ReturnType(.@"-webkit-clip-path") {
+    ctx.initDecl(declaration_index);
+    const value = (try values.parse.clipPath(ctx, env)) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .clip_path = .{ .clip_path = .{ .declared = value } } };
+}
+
 pub fn @"transform-box"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"transform-box") {
     ctx.initDecl(declaration_index);
     const value = values.parse.transformBox(ctx) orelse return null;

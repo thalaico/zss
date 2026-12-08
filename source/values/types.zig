@@ -2246,5 +2246,86 @@ pub const TransformOrigin = struct {
 /// The `object-fit` property (CSS Images 3 §5.5).
 pub const ObjectFit = enum { fill, contain, cover, none, scale_down };
 
+/// CSS Masking 1 §5.1 `<geometry-box>` (`<shape-box> | fill-box | stroke-box | view-box`).
+pub const GeometryBox = enum {
+    border_box,
+    padding_box,
+    content_box,
+    margin_box,
+    fill_box,
+    stroke_box,
+    view_box,
+
+    pub fn name(b: GeometryBox) []const u8 {
+        return switch (b) {
+            .border_box => "border-box",
+            .padding_box => "padding-box",
+            .content_box => "content-box",
+            .margin_box => "margin-box",
+            .fill_box => "fill-box",
+            .stroke_box => "stroke-box",
+            .view_box => "view-box",
+        };
+    }
+};
+
+/// A `circle()` / `ellipse()` radius (CSS Shapes 1 §3.1 `<radial-size>` as Chromium takes
+/// it: `closest-side | farthest-side | <length-percentage [0,∞]>`; the `-corner` keywords
+/// are rejected, as Chromium rejects them).
+pub const ShapeRadius = union(enum) {
+    closest_side,
+    farthest_side,
+    length: LengthPercentage,
+};
+
+/// One segment of `path()` data (SVG 2 §9.3), made absolute: `cmd` is the upper-case
+/// command letter (`M L H V C S Q T A Z`), `args` its numbers (an arc's flags as 0 / 1).
+pub const PathSegment = struct {
+    cmd: u8,
+    args: [7]f32 = @splat(0),
+
+    pub fn argCount(cmd: u8) usize {
+        return switch (cmd) {
+            'M', 'L', 'T' => 2,
+            'H', 'V' => 1,
+            'C' => 6,
+            'S', 'Q' => 4,
+            'A' => 7,
+            else => 0,
+        };
+    }
+};
+
+/// CSS Shapes 1 §3.1 `<basic-shape>`, as computed (§3.2): `rect()` and `xywh()` are
+/// `inset()`; positions keep their side keywords (Chromium serializes `at right 10px
+/// bottom 20px` so). Lengths keep `em` / `rem` / math functions: they are resolved with
+/// the font sizes the `ClipPath` value records.
+pub const BasicShape = union(enum) {
+    /// Top, right, bottom, left; the corner radii top-left, top-right, bottom-right,
+    /// bottom-left (percentages of the reference box, as Blink).
+    inset: struct { edges: [4]LengthPercentage, radii: [4]BorderRadius },
+    /// `at` null: not given (the center, and `circle()` serializes without it).
+    circle: struct { radius: ShapeRadius, at: ?BackgroundPosition },
+    ellipse: struct { rx: ShapeRadius, ry: ShapeRadius, at: ?BackgroundPosition },
+    polygon: struct { even_odd: bool, points: []const [2]LengthPercentage },
+    path: struct { even_odd: bool, segments: []const PathSegment },
+};
+
+/// The `clip-path` property (CSS Masking 1 §5.1): `none`, a `<geometry-box>` alone, or a
+/// `<basic-shape>` with its reference box (null: not given, the border box). The font
+/// sizes the shape's `em` / `rem` lengths resolve against are recorded when the value is
+/// computed (as `Transform`). `url()` and `shape()` are not parsed (not done).
+pub const ClipPath = union(enum) {
+    none,
+    box: GeometryBox,
+    shape: struct {
+        shape: *const BasicShape,
+        box: ?GeometryBox = null,
+        font_size: f32 = 0,
+        root_font_size: f32 = 0,
+        metrics: @import("calc.zig").MetricsRef = .none,
+    },
+};
+
 /// The `transform-box` property (Transforms 1 §5).
 pub const TransformBox = enum { content_box, border_box, fill_box, stroke_box, view_box };

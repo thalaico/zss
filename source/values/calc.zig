@@ -334,6 +334,35 @@ pub const Table = struct {
         }
     }
 
+    /// `100% − Σ terms`, where the terms are `pct`% (already taken from 100) and `px`
+    /// folded in, plus `others` (font-relative lengths, math functions): one linear node
+    /// when every term is linear (CSS Values 4 §10.10), else a sum with the non-linear
+    /// terms negated. For the `inset()` that `rect()` / `xywh()` compute to (CSS Shapes 1
+    /// §3.2).
+    pub fn complementOf(table: *Table, allocator: Allocator, pct: f32, px: f32, others: []const zss.values.types.LengthPercentage) !Id {
+        var lin: Linear = .{ .percentage = pct, .px = px };
+        var rest: [4]Id = undefined;
+        var rest_count: usize = 0;
+        for (others) |o| switch (o) {
+            .px => |v| lin.px -= v,
+            .em => |v| lin.em -= v,
+            .rem => |v| lin.rem -= v,
+            .percentage => |p| lin.percentage -= p.number,
+            .calc => |c| if (table.linearOf(c.id)) |l| {
+                lin = lin.add(l.scale(-1));
+            } else {
+                rest[rest_count] = try table.add(allocator, .{ .scale = .{ .child = c.id, .factor = -1 } });
+                rest_count += 1;
+            },
+        };
+        const head = try table.add(allocator, .{ .linear = lin });
+        if (rest_count == 0) return head;
+        const start: u32 = @intCast(table.children.items.len);
+        try table.children.append(allocator, head);
+        try table.children.appendSlice(allocator, rest[0..rest_count]);
+        return table.add(allocator, .{ .sum = .{ .start = start, .len = @intCast(1 + rest_count) } });
+    }
+
     fn add(table: *Table, allocator: Allocator, node: Node) !Id {
         try table.nodes.append(allocator, node);
         return @enumFromInt(table.nodes.items.len - 1);

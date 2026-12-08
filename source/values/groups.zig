@@ -42,6 +42,7 @@ pub const Tag = enum {
     outline,
     text_shadow,
     object,
+    clip_path,
 
     fn Value(comptime tag: Tag) type {
         return switch (tag) {
@@ -73,6 +74,7 @@ pub const Tag = enum {
             .outline => Outline,
             .text_shadow => TextShadow,
             .object => Object,
+            .clip_path => ClipPath,
         };
     }
 
@@ -104,6 +106,7 @@ pub const Tag = enum {
             .text_decoration,
             .outline,
             .object,
+            .clip_path,
             => .not_inherited,
 
             .color,
@@ -143,6 +146,7 @@ pub const Tag = enum {
             .svg_paint,
             .text_shadow,
             .object,
+            .clip_path,
             => .single,
 
             .background_clip,
@@ -795,6 +799,18 @@ pub const Mask = struct {
         .origin = .border_box,
         .size = .{ .size = .{ .width = .auto, .height = .auto } },
         .composite = .add,
+    };
+};
+
+/// CSS Masking 1 §5.1 (not inherited). A group of its own: a change of it is a layout
+/// change for `cascade.classifyChange` (the clip limits hit testing, which the geometry
+/// pass records).
+/// clip_path -> clip-path
+pub const ClipPath = struct {
+    clip_path: types.ClipPath,
+
+    pub const initial_values = ClipPath{
+        .clip_path = .none,
     };
 };
 
