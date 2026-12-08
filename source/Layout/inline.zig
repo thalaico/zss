@@ -434,6 +434,7 @@ pub fn inlineElement(box_gen: *BoxGen, node: NodeId, inner_inline: BoxStyle.Inne
                 flow.commitZIndex(&layout.computer);
 
                 const box_style_specified = layout.computer.getSpecifiedValue(.box_gen, .box_style);
+                sizes.intrinsic.line_clamp = solve.lineClampOf(box_style_specified);
                 const ib_font = layout.computer.computedFont(.box_gen);
                 layout.computer.setComputedValue(.box_gen, .font, ib_font);
                 layout.computer.setComputedValue(.box_gen, .color, layout.computer.getSpecifiedValue(.box_gen, .color));

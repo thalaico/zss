@@ -344,7 +344,13 @@ fn collectItems(f: *Flex, skip: Subtree.Size) !void {
         item.grow = subtree.items(.flex_grow)[child];
         item.shrink = subtree.items(.flex_shrink)[child];
         if (subtree.items(.node)[child]) |node| {
-            if (f.layout.computer.committedValue(.box_gen, .box_style, node)) |style| item.order = style.order;
+            if (f.layout.computer.committedValue(.box_gen, .box_style, node)) |style|
+                item.order = if (f.info.webkit_box) @intCast(@min(style.box_ordinal_group, std.math.maxInt(i32))) else style.order;
+        }
+        // An anonymous item of a legacy box has `-webkit-box-flex: 0` (`flow.webkitBox`).
+        if (f.info.webkit_box and !item.is_block) {
+            item.grow = 0;
+            item.shrink = 0;
         }
         ordered = ordered or item.order != 0;
         item.alignment = itemAlignment(subtree.items(.align_self)[child], f.info.align_items, f.wrap_reverse);
@@ -631,6 +637,19 @@ fn contentMainSize(f: *Flex, item: *Item, explicit_content: bool) Unit {
         return subtree.items(.box_offsets)[box].border_size.h;
     }
     if (ratioBaseSize(f, item)) |base| return base;
+    if (f.info.webkit_box) {
+        // A legacy box's row item: its fit-content width in the container (Chromium
+        // measured: a paragraph is as wide as the box, not its max-content).
+        const sizes: intrinsic.Sizes = switch (subtree.items(.type)[box]) {
+            .block => if (explicit_content)
+                intrinsic.contentBorderBoxSizes(layout, subtree, f.subtree_id, box)
+            else
+                intrinsic.blockBorderBoxSizes(layout, subtree, f.subtree_id, box),
+            .ifc_container => |ifc_id| intrinsic.ifcSizes(layout, box_tree.getIfc(ifc_id), subtree, f.subtree_id),
+            .subtree_proxy => |id| intrinsic.blockBorderBoxSizes(layout, box_tree.getSubtree(id).view(), id, 0),
+        };
+        return @min(sizes.max, @max(sizes.min, f.width -| item.marginsMain()));
+    }
     return switch (subtree.items(.type)[box]) {
         .block => if (explicit_content)
             intrinsic.contentBorderBoxSizes(layout, subtree, f.subtree_id, box).max
@@ -726,6 +745,22 @@ fn mainLimits(f: *Flex, item: *Item) void {
     const box = item.box;
     const box_tree = layout.box_tree.ptr;
     const bo = subtree.items(.box_offsets)[box];
+    if (f.info.webkit_box) {
+        // A legacy box's item has no automatic minimum size (Chromium measured: it
+        // shrinks below its min-content size); a `min-*` length is kept.
+        const flags = subtree.items(.intrinsic)[box];
+        const is_block = subtree.items(.type)[box] == .block;
+        if (f.column) {
+            const max_h = if (is_block) subtree.items(.max_block_size)[box] else infinity;
+            item.max = if (max_h == infinity) infinity else max_h +| item.edges;
+            item.min = if (is_block and !flags.min_height_auto) subtree.items(.min_block_size)[box] +| item.edges else 0;
+        } else {
+            const max_w = if (is_block) subtree.items(.max_inline_size)[box] else infinity;
+            item.max = if (max_w == infinity) infinity else max_w +| item.edges;
+            item.min = if (is_block and !flags.min_width_auto) subtree.items(.min_inline_size)[box] +| item.edges else 0;
+        }
+        return;
+    }
     switch (subtree.items(.type)[box]) {
         .block => {},
         .ifc_container => |ifc_id| {

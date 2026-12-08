@@ -132,7 +132,7 @@ fn contextOf(display: types.Display) Context {
         // An inline would take an anonymous inline-table (not supported); a flex or
         // grid container's children are blockified; a column's or column group's
         // children are not rendered.
-        .@"inline", .flex, .inline_flex, .grid, .inline_grid, .table_column, .table_column_group, .contents, .none => .none,
+        .@"inline", .flex, .inline_flex, .webkit_box, .webkit_inline_box, .grid, .inline_grid, .table_column, .table_column_group, .contents, .none => .none,
     };
 }
 

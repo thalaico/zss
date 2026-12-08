@@ -464,6 +464,9 @@ pub const IntrinsicFlags = struct {
         /// another one (`Layout/relayout.zig` `resolvePercentEdges`), and zero in its
         /// intrinsic contributions (CSS Sizing 3 §5.2.1c).
         percent_edges: bool = false,
+        /// A line-clamp container's `-webkit-line-clamp` (CSS Overflow 4 §5.1.1,
+        /// `Layout/line_clamp.zig`); 0: not one.
+        line_clamp: u32 = 0,
         margin_top_auto: bool = false,
         margin_bottom_auto: bool = false,
         /// Set when the block size is ratio-dependent (CSS Sizing 4 §4.2).
@@ -808,6 +811,10 @@ pub const InlineFormattingContext = struct {
     /// consulted by flow.relayoutIfcAtWidth so flex re-layout doesn't
     /// resurrect zeroed whitespace IFCs.
     has_visible_content: bool = false,
+    /// The last line box before a line-clamp container's clamp point, when this IFC
+    /// has it and content follows it (CSS Overflow 4 §5.1.1, `Layout/line_clamp.zig`):
+    /// the host paints Blink's ellipsis at its end. Null: none.
+    clamp_line: ?u32 = null,
     /// The glyphs include inline-block glyphs (`Special.Kind.InlineBlock`).
     has_inline_blocks: bool = false,
     /// Some special glyph is the static position of an out-of-flow box

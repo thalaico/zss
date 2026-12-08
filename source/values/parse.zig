@@ -433,6 +433,66 @@ pub fn keyword(ctx: *Context, comptime Type: type, kvs: []const SourceCode.KV(Ty
     }
 }
 
+pub fn boxOrient(ctx: *Context) ?types.BoxOrient {
+    return keyword(ctx, types.BoxOrient, &.{
+        .{ "horizontal", .horizontal },
+        .{ "vertical", .vertical },
+        .{ "inline-axis", .horizontal },
+        .{ "block-axis", .vertical },
+    });
+}
+
+pub fn boxDirection(ctx: *Context) ?types.BoxDirection {
+    return keyword(ctx, types.BoxDirection, &.{ .{ "normal", .normal }, .{ "reverse", .reverse } });
+}
+
+pub fn boxPack(ctx: *Context) ?types.BoxPack {
+    return keyword(ctx, types.BoxPack, &.{ .{ "start", .start }, .{ "end", .end }, .{ "center", .center }, .{ "justify", .justify } });
+}
+
+pub fn boxAlign(ctx: *Context) ?types.BoxAlign {
+    return keyword(ctx, types.BoxAlign, &.{ .{ "stretch", .stretch }, .{ "start", .start }, .{ "end", .end }, .{ "center", .center }, .{ "baseline", .baseline } });
+}
+
+/// `-webkit-box-flex: <number>`: any number, negative ones too (Chromium accepts and
+/// computes `-1`).
+pub fn boxFlex(ctx: *Context) ?f32 {
+    const item = ctx.next() orelse return null;
+    const value: ?f32 = switch (item.tag) {
+        .token_integer => if (item.index.extra(ctx.ast).integer) |i| @as(f32, @floatFromInt(i)) else null,
+        .token_number => item.index.extra(ctx.ast).number,
+        else => null,
+    };
+    return value orelse {
+        ctx.resetPoint(item.index);
+        return null;
+    };
+}
+
+/// `-webkit-box-ordinal-group: <integer [1,∞]>` (Chromium: 0 is invalid).
+pub fn boxOrdinalGroup(ctx: *Context) ?u32 {
+    const save = ctx.savePoint();
+    const n = integer(ctx) orelse return null;
+    if (n < 1) {
+        ctx.resetPoint(save);
+        return null;
+    }
+    return @intCast(n);
+}
+
+/// `none | <integer [1,∞]>`: zero and negative integers are invalid (CSS Overflow 4
+/// §5.2).
+pub fn lineClamp(ctx: *Context) ?types.LineClamp {
+    if (keyword(ctx, enum { none }, &.{.{ "none", .none }})) |_| return .none;
+    const save = ctx.savePoint();
+    const n = integerValue(ctx) orelse return null;
+    if (n < 1) {
+        ctx.resetPoint(save);
+        return null;
+    }
+    return @enumFromInt(@as(u32, @intCast(n)));
+}
+
 pub fn integer(ctx: *Context) ?i32 {
     const item = ctx.next() orelse return null;
     if (item.tag == .token_integer) {
@@ -1169,6 +1229,8 @@ pub fn display(ctx: *Context) ?types.Display {
         .{ "grid", .grid },
         .{ "inline-grid", .inline_grid },
         .{ "flow-root", .flow_root },
+        .{ "-webkit-box", .webkit_box },
+        .{ "-webkit-inline-box", .webkit_inline_box },
     });
 }
 

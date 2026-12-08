@@ -70,6 +70,10 @@ fn blockElementIn(box_gen: *BoxGen, node: NodeId, inner_block: BoxStyle.InnerBlo
                 parent_info.is_flex_container or parent_info.is_grid_container
             else
                 false;
+            const parent_is_webkit_box = if (box_gen.stacks.block_info.top) |parent_info|
+                parent_info.is_flex_container and parent_info.flex.webkit_box
+            else
+                false;
             const box_style_specified = computer.getSpecifiedValue(.box_gen, .box_style);
             const layout_width: ContainingBlockWidth = if (parent_is_flex_row) blk: {
                 break :blk .{ .normal = containing_block_size.width };
@@ -106,6 +110,7 @@ fn blockElementIn(box_gen: *BoxGen, node: NodeId, inner_block: BoxStyle.InnerBlo
             // item's flow, placed by it.
             const outside_marker = box_gen.getLayout().inputs.env.marker(node) != null;
             if (outside_marker) sizes.intrinsic.marker = true;
+            sizes.intrinsic.line_clamp = solve.lineClampOf(box_style_specified);
             if (!parent_is_flex_or_grid and position != .absolute) {
                 if (box_gen.stacks.block_info.top) |parent| alignToParentTextAlign(&sizes, containing_block_size.width, parent.text_align);
             }
@@ -135,9 +140,17 @@ fn blockElementIn(box_gen: *BoxGen, node: NodeId, inner_block: BoxStyle.InnerBlo
             // Store per-block flex item properties and float/clear/BFC state
             {
                 const info = &box_gen.stacks.block_info.top.?;
-                info.flex_grow = box_style_specified.flex_grow;
-                info.flex_shrink = box_style_specified.flex_shrink;
-                info.align_self = box_style_specified.align_self;
+                if (parent_is_webkit_box) {
+                    // An item of a legacy box (`webkitBox`).
+                    const factor = @max(0, box_style_specified.box_flex);
+                    info.flex_grow = factor;
+                    info.flex_shrink = factor;
+                    info.align_self = .auto;
+                } else {
+                    info.flex_grow = box_style_specified.flex_grow;
+                    info.flex_shrink = box_style_specified.flex_shrink;
+                    info.align_self = box_style_specified.align_self;
+                }
                 info.justify_self = box_style_specified.justify_self;
                 info.grid_placement = .{
                     .row_start = box_style_specified.grid_row_start,
@@ -187,6 +200,10 @@ pub fn setupContainer(box_gen: *BoxGen, inner_block: BoxStyle.InnerBlock, box_st
             .metrics = basis.metrics,
             .env = computer.env,
         };
+        switch (box_style_specified.display) {
+            .webkit_box, .webkit_inline_box => webkitBox(&info.flex, box_style_specified),
+            else => {},
+        }
     }
     if (inner_block == .grid) {
         const info = &box_gen.stacks.block_info.top.?;
@@ -215,6 +232,42 @@ pub fn setupContainer(box_gen: *BoxGen, inner_block: BoxStyle.InnerBlock, box_st
         info.grid.contain = c.size;
         info.grid.explicit_height = explicitSizes(computer, c)[1];
     }
+}
+
+/// The legacy box (`display: -webkit-box`, Compat §3.4; no line clamp), as Chromium 145
+/// lays it out (measured, `tests/playwright/webkit-box-probe.cjs`): the flex layout of a
+/// single line whose direction is `-webkit-box-orient` (horizontal: `row`, vertical:
+/// `column`) reversed by `-webkit-box-direction`, packed by `-webkit-box-pack`
+/// (`start` / `end` / `center` / `justify`: `flex-start` / `flex-end` / `center` /
+/// `space-between` of that direction) and aligned by `-webkit-box-align`; `flex-direction`,
+/// `flex-wrap`, `justify-content` and `align-items` are ignored, the gaps are kept. Its
+/// items (`flex.zig`): `-webkit-box-flex` is both their grow and shrink factor (a negative
+/// one neither), `-webkit-box-ordinal-group` their order; `flex-grow`, `flex-shrink`,
+/// `order` and `align-self` are ignored, `flex-basis` is kept; an automatic minimum size
+/// is zero, and a row item's `content` flex base size is its fit-content width in the
+/// container.
+fn webkitBox(info: *BoxGen.FlexContainerInfo, style: anytype) void {
+    const reverse = style.box_direction == .reverse;
+    info.webkit_box = true;
+    info.direction = if (style.box_orient.isVertical())
+        (if (reverse) .column_reverse else .column)
+    else if (reverse) .row_reverse else .row;
+    info.wrap = .nowrap;
+    info.justify_content = switch (style.box_pack) {
+        .start => .flex_start,
+        .end => .flex_end,
+        .center => .center,
+        .justify => .space_between,
+    };
+    info.align_items = switch (style.box_align) {
+        .stretch => .stretch,
+        .start => .flex_start,
+        .end => .flex_end,
+        .center => .center,
+        .baseline => .baseline,
+    };
+    info.align_content = .normal;
+    info.align_content_overflow = .none;
 }
 
 pub fn nullNode(box_gen: *BoxGen) ?void {

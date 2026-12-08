@@ -90,8 +90,14 @@ const FloatGlyphs = struct {
 /// `skip`) at content width `content_w`. Returns the root's auto content
 /// height.
 pub fn layoutBfc(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id, root: Subtree.Size, skip: Subtree.Size, content_w: Unit) Unit {
+    const h = layoutBfcParts(layout, subtree, subtree_id, root, skip, content_w);
+    return @max(h.content, h.floats);
+}
+
+/// `layoutBfc`, the bottom of the in-flow content and that of the floats apart.
+pub fn layoutBfcParts(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id, root: Subtree.Size, skip: Subtree.Size, content_w: Unit) struct { content: Unit, floats: Unit } {
     @import("./reuse.zig").noteLaidOutAgain(&layout.reuse_state, subtree_id, root, skip);
-    const tops = layout.allocator.alloc(Unit, skip) catch return 0;
+    const tops = layout.allocator.alloc(Unit, skip) catch return .{ .content = 0, .floats = 0 };
     defer layout.allocator.free(tops);
     @memset(tops, unresolved);
     var pass: Pass = .{ .layout = layout, .subtree = subtree, .subtree_id = subtree_id, .root = root, .tops = tops };
@@ -99,11 +105,11 @@ pub fn layoutBfc(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id,
     pass.walk(root, root + skip, 0, content_w) catch {};
     // The last child's bottom margin stays inside a BFC root.
     pass.resolve() catch {};
-    var height = pass.y;
-    for (pass.exclusions.items) |e| height = @max(height, e.bottom);
+    var floats: Unit = 0;
+    for (pass.exclusions.items) |e| floats = @max(floats, e.bottom);
     pass.writeOffsets(root, root + skip, 0);
-    flow.contentOffsetsSet(subtree, root, height);
-    return height;
+    flow.contentOffsetsSet(subtree, root, @max(pass.y, floats));
+    return .{ .content = pass.y, .floats = floats };
 }
 
 const Queued = struct { index: Subtree.Size, x0: Unit, width: Unit };

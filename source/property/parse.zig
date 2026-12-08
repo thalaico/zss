@@ -210,6 +210,58 @@ pub fn @"place-content"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType
     return .{ .box_style = .{ .align_content = .{ .declared = a.value }, .align_content_overflow = .{ .declared = a.overflow }, .justify_content = .{ .declared = j } } };
 }
 
+// Compat §3.4.4: -webkit-box-orient
+pub fn @"-webkit-box-orient"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"-webkit-box-orient") {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.boxOrient(ctx) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .box_style = .{ .box_orient = .{ .declared = value } } };
+}
+
+// Compat §3.4: the legacy box's other properties.
+pub fn @"-webkit-box-direction"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"-webkit-box-direction") {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.boxDirection(ctx) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .box_style = .{ .box_direction = .{ .declared = value } } };
+}
+
+pub fn @"-webkit-box-pack"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"-webkit-box-pack") {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.boxPack(ctx) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .box_style = .{ .box_pack = .{ .declared = value } } };
+}
+
+pub fn @"-webkit-box-align"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"-webkit-box-align") {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.boxAlign(ctx) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .box_style = .{ .box_align = .{ .declared = value } } };
+}
+
+pub fn @"-webkit-box-flex"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"-webkit-box-flex") {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.boxFlex(ctx) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .box_style = .{ .box_flex = .{ .declared = value } } };
+}
+
+pub fn @"-webkit-box-ordinal-group"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"-webkit-box-ordinal-group") {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.boxOrdinalGroup(ctx) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .box_style = .{ .box_ordinal_group = .{ .declared = value } } };
+}
+
+// CSS Overflow 4 §5.1.1: -webkit-line-clamp: none | <integer [1,∞]>
+pub fn @"-webkit-line-clamp"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"-webkit-line-clamp") {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.lineClamp(ctx) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .box_style = .{ .line_clamp = .{ .declared = value } } };
+}
+
 // CSS Display 3 §3: order: <integer>
 pub fn order(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.order) {
     ctx.initDecl(declaration_index);

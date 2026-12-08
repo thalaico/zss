@@ -41,6 +41,12 @@ pub const Display = enum {
     /// CSS Display 3 §2.1: a block container that always establishes a new block
     /// formatting context for its contents.
     flow_root,
+    /// Compat §3.4.5 `-webkit-box` / `-webkit-inline-box`: Blink's legacy flexible box.
+    /// With `-webkit-box-orient: vertical` and an integer `-webkit-line-clamp` the box
+    /// is a line-clamp container and computes to `flow-root` / `inline-block` (CSS
+    /// Overflow 4 §5.1.1; Chromium measured: `solve.boxStyle`).
+    webkit_box,
+    webkit_inline_box,
     /// CSS Display 3 §2.5: the element generates no box; its children
     /// take its place (`Layout.skipContents`).
     contents,
@@ -168,6 +174,39 @@ pub const BoxSizing = enum {
 /// the computed value is the keyword. Every keyword but `none` asks a widget for its
 /// native appearance (the compat keywords "have the same effect as auto").
 /// `base` / `base-select` are rejected: no widget here has a base appearance.
+/// `-webkit-box-orient` (Compat §3.4.4): `horizontal | vertical | inline-axis | block-axis`.
+/// `inline-axis` and `block-axis` are parsed as `horizontal` and `vertical` (Chromium
+/// computes them so).
+pub const BoxOrient = enum {
+    horizontal,
+    vertical,
+
+    /// Whether the box lays its children out along the block axis.
+    pub fn isVertical(o: BoxOrient) bool {
+        return o == .vertical;
+    }
+};
+
+/// `-webkit-box-direction` (Compat §3.4.3; not inherited in Chromium, measured).
+pub const BoxDirection = enum { normal, reverse };
+
+/// `-webkit-box-pack` (Compat §3.4.6): the main-axis packing of a `-webkit-box`.
+pub const BoxPack = enum { start, end, center, justify };
+
+/// `-webkit-box-align` (Compat §3.4.1): the cross-axis alignment of a `-webkit-box`.
+pub const BoxAlign = enum { stretch, start, end, center, baseline };
+
+/// `-webkit-line-clamp: none | <integer [1,∞]>` (CSS Overflow 4 §5.1.1): the number of
+/// lines, 0 for `none`.
+pub const LineClamp = enum(u32) {
+    none = 0,
+    _,
+
+    pub fn lines(c: LineClamp) u32 {
+        return @intFromEnum(c);
+    }
+};
+
 pub const Appearance = enum {
     none,
     auto,
@@ -338,7 +377,7 @@ pub const ContainerType = enum {
     pub fn containment(self: ContainerType, display: Display) ContainerType {
         return switch (display) {
             .table, .table_row, .table_cell, .table_row_group, .table_header_group, .table_footer_group, .table_column_group, .table_column, .@"inline", .contents, .none => .normal,
-            .block, .inline_block, .table_caption, .flex, .inline_flex, .inline_grid, .grid, .list_item, .flow_root => self,
+            .block, .inline_block, .table_caption, .flex, .inline_flex, .webkit_box, .webkit_inline_box, .inline_grid, .grid, .list_item, .flow_root => self,
         };
     }
 };

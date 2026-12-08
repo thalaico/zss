@@ -40,6 +40,7 @@ const markers = @import("./markers.zig");
 const flex = @import("./flex.zig");
 const table = @import("./table.zig");
 const bfc = @import("./bfc.zig");
+const line_clamp = @import("./line_clamp.zig");
 const inline_layout = @import("./inline.zig");
 const replaced = @import("./replaced.zig");
 const sizing = @import("./sizing.zig");
@@ -470,7 +471,12 @@ fn relayoutContentAuto(layout: *Layout, subtree: Subtree.View, subtree_id: Subtr
 
     // A formatting context with floats is laid out top-down (bfc.zig).
     if (subtree.items(.bfc_floats)[index]) {
-        const height = @max(bfc.layoutBfc(layout, subtree, subtree_id, index, skip, content_w), markers.place(layout, subtree, index, skip, subtree.items(.box_offsets)[index].content_pos.x));
+        const parts = bfc.layoutBfcParts(layout, subtree, subtree_id, index, skip, content_w);
+        var height = @max(@max(parts.content, parts.floats), markers.place(layout, subtree, index, skip, subtree.items(.box_offsets)[index].content_pos.x));
+        const clamp_lines = subtree.items(.intrinsic)[index].line_clamp;
+        if (clamp_lines != 0) if (line_clamp.clamp(layout, subtree, index, line_clamp.stored(subtree, index), clamp_lines, false)) |h| {
+            height = @max(h, parts.floats);
+        };
         contentLaidOut(subtree, index, height);
         flow.setContentExtent(subtree, index, height);
         if (subtree.items(.intrinsic)[index].height_auto) setContentHeight(subtree, index, height);
@@ -489,6 +495,13 @@ fn relayoutContentAuto(layout: *Layout, subtree: Subtree.View, subtree_id: Subtr
     const parent_edge = positioningEdge(subtree, index);
     const bfc_root = subtree.items(.is_bfc)[index] or subtree.items(.out_of_flow)[index];
     const result = flow.offsetChildBlocks(subtree, index, skip, content_w, parent_edge, box_tree);
+    // A line-clamp container: its content ends at the clamp point (CSS Overflow 4 §5.1.1).
+    const clamp_lines = subtree.items(.intrinsic)[index].line_clamp;
+    if (clamp_lines != 0) if (line_clamp.clamp(layout, subtree, index, line_clamp.stored(subtree, index), clamp_lines, true)) |h| {
+        contentLaidOut(subtree, index, h);
+        if (subtree.items(.intrinsic)[index].height_auto) setAutoHeight(subtree, index, h);
+        return;
+    };
     // An outside list marker (CSS Lists 3 §3.5), against the new first line.
     const marker_floor = markers.place(layout, subtree, index, skip, subtree.items(.box_offsets)[index].content_pos.x);
     const end_edges = bo.border_size.h -| bo.content_pos.y -| bo.content_size.h;
@@ -682,7 +695,7 @@ pub fn unresolvePercentHeights(layout: *Layout, subtree: Subtree.View, subtree_i
 
 /// border_block_start + padding_block_start of block `index`, as `offsetChildBlocks`
 /// takes it: a BFC root's first child margin cannot escape (CSS 2.1 §8.3.1).
-fn positioningEdge(subtree: Subtree.View, index: Subtree.Size) Unit {
+pub fn positioningEdge(subtree: Subtree.View, index: Subtree.Size) Unit {
     const edge = subtree.items(.box_offsets)[index].content_pos.y;
     const bfc_root = subtree.items(.is_bfc)[index] or subtree.items(.out_of_flow)[index];
     return if (bfc_root and edge == 0) 1 else edge;
@@ -690,7 +703,7 @@ fn positioningEdge(subtree: Subtree.View, index: Subtree.Size) Unit {
 
 /// Set an `auto` content height, limited by `min-height` / `max-height`
 /// (CSS 2.1 §10.7); a relayout recomputes the height from the content.
-fn setAutoHeight(subtree: Subtree.View, index: Subtree.Size, content_height: Unit) void {
+pub fn setAutoHeight(subtree: Subtree.View, index: Subtree.Size, content_height: Unit) void {
     // Size containment on the block axis: the height of a box without content, or its
     // explicit intrinsic height (CSS Sizing 4 §5.2).
     const flags = subtree.items(.intrinsic)[index];

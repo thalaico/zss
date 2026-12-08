@@ -164,7 +164,8 @@ pub fn opacity(specified: SpecifiedValues(.opacity)) f32 {
 /// `parent_blockifies` is true when the parent is a flex or grid container,
 /// per CSS Display §2.7 + Flexbox §4: children of flex/grid containers have
 /// their computed display blockified (e.g. inline-flex → flex, inline → block).
-pub fn boxStyle(specified: SpecifiedValues(.box_style), comptime is_root: zss.Layout.IsRoot, parent_blockifies: bool) struct { ComputedValues(.box_style), BoxTree.BoxStyle } {
+pub fn boxStyle(specified_in: SpecifiedValues(.box_style), comptime is_root: zss.Layout.IsRoot, parent_blockifies: bool) struct { ComputedValues(.box_style), BoxTree.BoxStyle } {
+    const specified = lineClampContainer(specified_in);
     var computed: ComputedValues(.box_style) = .{
         .display = undefined,
         .position = specified.position,
@@ -198,6 +199,13 @@ pub fn boxStyle(specified: SpecifiedValues(.box_style), comptime is_root: zss.La
         .scrollbar_gutter = specified.scrollbar_gutter,
         .scrollbar_width = specified.scrollbar_width,
         .appearance = specified.appearance,
+        .box_orient = specified.box_orient,
+        .box_direction = specified.box_direction,
+        .box_pack = specified.box_pack,
+        .box_align = specified.box_align,
+        .box_flex = specified.box_flex,
+        .box_ordinal_group = specified.box_ordinal_group,
+        .line_clamp = specified.line_clamp,
         .contain = specified.contain,
         .contain_intrinsic_width = specified.contain_intrinsic_width,
         .contain_intrinsic_height = specified.contain_intrinsic_height,
@@ -255,6 +263,7 @@ pub fn boxStyle(specified: SpecifiedValues(.box_style), comptime is_root: zss.La
                 computed.display = switch (specified.display) {
                     .@"inline", .inline_block => .block,
                     .inline_flex => .flex,
+                    .webkit_inline_box => .webkit_box,
                     .inline_grid => .grid,
                     else => specified.display,
                 };
@@ -288,8 +297,8 @@ pub fn boxStyle(specified: SpecifiedValues(.box_style), comptime is_root: zss.La
             // Columns generate no box (CSS 2.1 §17.2); their widths and
             // backgrounds are column properties (not supported yet).
             .table_column, .table_column_group => .none,
-            .flex => .{ .block = .flex },
-            .inline_flex => .{ .@"inline" = .{ .block = .flex } },
+            .flex, .webkit_box => .{ .block = .flex },
+            .inline_flex, .webkit_inline_box => .{ .@"inline" = .{ .block = .flex } },
             .grid => .{ .block = .grid },
             .inline_grid => .{ .@"inline" = .{ .block = .grid } },
             .contents, .none => unreachable,
@@ -298,6 +307,32 @@ pub fn boxStyle(specified: SpecifiedValues(.box_style), comptime is_root: zss.La
     };
 
     return .{ computed, used };
+}
+
+/// CSS Overflow 4 §5.1.1: `-webkit-line-clamp` takes effect only on a box whose
+/// `display` is `-webkit-box` or `-webkit-inline-box` and whose `-webkit-box-orient` is
+/// vertical; such a box is a line-clamp container, which establishes an independent
+/// formatting context (§5.3 `collapse`). Chromium computes its display to `flow-root` /
+/// `inline-block` (measured; `block-axis` is `vertical`).
+/// The lines a box of specified box style `specified` clamps its content to, 0: it is no
+/// line-clamp container (`lineClampContainer`).
+pub fn lineClampOf(specified: SpecifiedValues(.box_style)) u32 {
+    if (specified.line_clamp == .none or !specified.box_orient.isVertical()) return 0;
+    return switch (specified.display) {
+        .webkit_box, .webkit_inline_box => specified.line_clamp.lines(),
+        else => 0,
+    };
+}
+
+fn lineClampContainer(specified: SpecifiedValues(.box_style)) SpecifiedValues(.box_style) {
+    var result = specified;
+    if (specified.line_clamp == .none or !specified.box_orient.isVertical()) return result;
+    result.display = switch (specified.display) {
+        .webkit_box => .flow_root,
+        .webkit_inline_box => .inline_block,
+        else => specified.display,
+    };
+    return result;
 }
 
 /// Given a specified value for 'display', returns the computed value according to the table found in section 9.7 of CSS2.2.
@@ -312,6 +347,7 @@ fn blockify(display: types.Display) types.Display {
         .table_row, .table_cell, .table_caption, .table_column, .table_column_group => .block,
             .table_row_group, .table_header_group, .table_footer_group => .block,
         .flex, .inline_flex => .flex,
+        .webkit_box, .webkit_inline_box => .webkit_box,
         .grid, .inline_grid => .grid,
         // The root element (CSS Display 3 §2.5).
         .contents => .block,
@@ -325,7 +361,7 @@ fn innerBlockType(computed_display: types.Display) BoxTree.BoxStyle.InnerBlock {
         .table => .flow,
         .table_row => .flow,
         .table_cell, .table_caption, .table_column, .table_column_group => .flow,
-        .flex, .inline_flex => .flex,
+        .flex, .inline_flex, .webkit_box, .webkit_inline_box => .flex,
         .grid, .inline_grid => .grid,
         .@"inline", .inline_block, .contents, .none => unreachable,
             .table_row_group, .table_header_group, .table_footer_group => .flow,

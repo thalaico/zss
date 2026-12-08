@@ -23,6 +23,7 @@ const markers = @import("./markers.zig");
 const flex = @import("flex.zig");
 const intrinsic = @import("intrinsic.zig");
 const bfc = @import("bfc.zig");
+const line_clamp = @import("line_clamp.zig");
 const initial = @import("initial.zig");
 const @"inline" = @import("inline.zig");
 const solve = @import("solve.zig");
@@ -116,6 +117,9 @@ pub const FlexContainerKey = struct {
 /// What a flex container's layout reads of its computed style (CSS Flexbox 1 §5,
 /// §8): the box generation records it, `flex.zig` lays the items out from it.
 pub const FlexContainerInfo = struct {
+    /// A `-webkit-box` / `-webkit-inline-box` (Compat §3.4.4, §3.4.5): the flex layout
+    /// with Chromium's legacy rules (`flow.webkitBox`).
+    webkit_box: bool = false,
     direction: zss.values.types.FlexDirection = .row,
     wrap: zss.values.types.FlexWrap = .nowrap,
     justify_content: zss.values.types.JustifyContent = .normal,
@@ -940,9 +944,15 @@ pub fn popFlowBlock(
         const result = flow.offsetChildBlocks(subtree, block.index, block.skip, container_width, parent_edge, layout.box_tree.ptr);
         // A formatting context with floats is laid out top-down instead.
         if (block_info.bfc_has_floats) {
-            const height = bfc.layoutBfc(layout, subtree, box_gen.currentSubtree(), block.index, block.skip, container_width);
+            const parts = bfc.layoutBfcParts(layout, subtree, box_gen.currentSubtree(), block.index, block.skip, container_width);
+            const height = @max(parts.content, parts.floats);
+            // A line-clamp container (CSS Overflow 4 §5.1.1): its lines are placed beside
+            // the floats; its height ends at the clamp point, or the floats' bottom.
+            if (block_info.sizes.intrinsic.line_clamp != 0) if (line_clamp.clamp(layout, subtree, block.index, .{ .skip = block.skip, .content_w = container_width, .edge = parent_edge }, block_info.sizes.intrinsic.line_clamp, false)) |h| break :blk @max(h, parts.floats);
             break :blk @max(height, markers.place(layout, subtree, block.index, block.skip, block_info.sizes.border_inline_start +| block_info.sizes.padding_inline_start));
         }
+        // A line-clamp container: its content ends at the clamp point (CSS Overflow 4 §5.1.1).
+        if (block_info.sizes.intrinsic.line_clamp != 0) if (line_clamp.clamp(layout, subtree, block.index, .{ .skip = block.skip, .content_w = container_width, .edge = parent_edge }, block_info.sizes.intrinsic.line_clamp, true)) |h| break :blk h;
         // An outside list marker (CSS Lists 3 §3.5): placed against the first line.
         const marker_floor = markers.place(layout, subtree, block.index, block.skip, block_info.sizes.border_inline_start +| block_info.sizes.padding_inline_start);
         // Parent-child margin collapsing: adjust parent's margin to absorb
