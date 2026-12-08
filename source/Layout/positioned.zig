@@ -317,6 +317,16 @@ fn place(
         static_pos_x +|= position.x;
         static_pos_y +|= position.y;
     };
+    // CSS Grid 2 §10.2 (auto placement; not done: a grid area as the containing
+    // block): in a grid container the static position is that of the sole grid item
+    // in an area that is the container's content box, aligned by its `justify-self`
+    // and `align-self` (`normal` and `stretch` as `start`).
+    if (parent) |p| if (layout.box_gen.grid_containers.getPtr(.{ .subtree_id = subtree_id, .block_idx = p })) |info| {
+        const area = view.items(.box_offsets)[p].content_size;
+        const outer = zss.math.Size{ .w = ml +| bo.border_size.w +| mr, .h = mt +| bo.border_size.h +| mb };
+        static_pos_x +|= gridStaticOffset(flags.justify_self.resolve(info.justify_items), area.w -| outer.w);
+        static_pos_y +|= gridStaticOffset(view.items(.align_self)[index].resolve(info.align_items), area.h -| outer.h);
+    };
 
     const x: Unit = if (left) |l|
         cb.origin.x +| cb.start +| l
@@ -334,6 +344,16 @@ fn place(
     // The renderer places the box at renderer_cb.origin + offset + insets.
     view.items(.offset)[index] = .{ .x = 0, .y = 0 };
     view.items(.insets)[index] = .{ .x = x - renderer_cb.origin.x, .y = y - renderer_cb.origin.y };
+}
+
+/// The offset of a margin box aligned by `value` in `free` space (Box Alignment 3
+/// §6: `normal`, `stretch` and `baseline` as `start` for the static position).
+fn gridStaticOffset(value: zss.values.types.AlignItems, free: Unit) Unit {
+    return switch (value) {
+        .center => @divTrunc(free, 2),
+        .end, .flex_end => free,
+        .normal, .stretch, .start, .flex_start, .baseline => 0,
+    };
 }
 
 /// The static-position rectangle in one axis, from the containing block's start
