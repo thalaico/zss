@@ -2329,6 +2329,18 @@ pub fn spacing(ctx: *Context) ?types.Spacing {
     };
 }
 
+/// `text-indent`: `<length-percentage>` (CSS Text 3 §8.1), negative values allowed;
+/// the `hanging` and `each-line` keywords are not parsed (Chromium rejects them).
+pub fn textIndent(ctx: *Context) ?types.TextIndent {
+    if (keyword(ctx, enum { normal }, &.{.{ "normal", .normal }})) |_| return null;
+    const s = spacing(ctx) orelse return null;
+    return switch (s) {
+        .normal => null,
+        .length => |l| .{ .length = .{ .px = l.px, .percentage = l.percentage } },
+        .linear => |l| .{ .linear = .{ .px = l.px, .em = l.em, .rem = l.rem, .percentage = l.percentage } },
+    };
+}
+
 /// Parse a unitless number factor (CSS <number> for line-height).
 fn parseNumberFactor(ctx: *Context) ?f32 {
     const item = ctx.next() orelse return null;

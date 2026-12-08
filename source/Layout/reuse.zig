@@ -484,6 +484,9 @@ pub fn tryReuse(box_gen: *BoxGen, node: NodeId, box_style: BoxTree.BoxStyle) !bo
     try new_tree.ifcs.ensureUnusedCapacity(allocator, range_ifcs);
     try takeBlocks(box_gen, previous, ref.subtree, new_subtree, @intCast(start), skip, delta);
 
+    // An in-flow block-level child (CSS Text 3 §8.1: no first formatted line after it).
+    if (old_view.items(.float_side)[ref.index] == .none and box_style.position != .absolute and box_style.position != .fixed)
+        infos.top.?.has_flow_child = true;
     layout.computer.keepCurrentNode(.box_gen);
     box_gen.addSkip(skip);
     layout.advanceNode();

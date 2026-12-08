@@ -72,6 +72,7 @@ pub fn beginMode(box_gen: *BoxGen, size_mode: SizeMode, containing_block_size: C
     // The block container of the IFC: the block on top of the stack.
     const container_node: ?NodeId = if (box_gen.stacks.block_info.top) |block_info| block_info.node else null;
     ifc.container_node = container_node;
+    ifc.first_formatted_line = if (box_gen.stacks.block_info.top) |block_info| !block_info.has_flow_child else true;
     try pushRootInlineBox(box_gen);
     if (container_node) |node| {
         const layout = box_gen.getLayout();
@@ -86,6 +87,7 @@ pub fn beginMode(box_gen: *BoxGen, size_mode: SizeMode, containing_block_size: C
                 ifc.text_transform = font_specified.text_transform;
                 ifc.overflow_wrap = font_specified.overflow_wrap;
                 ifc.text_align = font_specified.text_align;
+                ifc.text_indent = font_specified.text_indent;
                 ifc.text_wrap_style = font_specified.text_wrap_style;
                 ifc.line_height = font_specified.line_height;
             }
@@ -2755,7 +2757,9 @@ const IFCLineSplitState = struct {
             // left / start; justify is not implemented (start-aligned).
             else => 0,
         };
-        const shift: Unit = if (phantom) 0 else aligned;
+        // A phantom line is aligned too: the inline boxes on it have a position
+        // (Chromium measured: an empty span alone in a centered block is at the middle).
+        const shift: Unit = aligned;
         self.line_box.align_shift = shift;
         if (!phantom) if (self.record) |r| try r.append(self.allocator, .{
             .start = self.line_box.elements[0],
@@ -3192,6 +3196,11 @@ const Lines = struct {
     height: Unit = 0,
     left: Unit = 0,
     right: Unit,
+    /// CSS Text 3 §8.1: `text-indent`, a margin at the start edge of the IFC's first
+    /// line when that is its block container's first formatted line (0 otherwise).
+    indent: Unit = 0,
+    /// The current line is the IFC's first.
+    first: bool = true,
     /// Floats met on the current line that did not fit on it.
     deferred: std.ArrayListUnmanaged(Subtree.Size) = .empty,
     snapshot: Snapshot = .{},
@@ -3257,8 +3266,8 @@ const Lines = struct {
         const b = self.band(self.top, self.height);
         self.left = b.left;
         self.right = b.right;
-        s.line_box.x_offset = b.left;
-        s.cursor = b.left;
+        s.line_box.x_offset = self.lineStart(b);
+        s.cursor = s.line_box.x_offset;
         const snap = &self.snapshot;
         snap.i = @max(s.line_box.elements[0], 2);
         snap.cursor = s.cursor;
@@ -3326,8 +3335,14 @@ const Lines = struct {
         self.left = b.left;
         self.right = b.right;
         s.line_box.baseline = top;
-        s.line_box.x_offset = b.left;
-        s.cursor = b.left;
+        s.line_box.x_offset = self.lineStart(b);
+        s.cursor = s.line_box.x_offset;
+    }
+
+    /// Where the current line's content starts in the space `b` the floats leave:
+    /// its start edge, past the indent on the first line.
+    fn lineStart(self: *const Lines, b: Band) Unit {
+        return b.left +| (if (self.first) self.indent else 0);
     }
 
     /// The floats the finished line deferred go below it.
@@ -3390,6 +3405,7 @@ const Lines = struct {
         try lc.layout.box_tree.appendLineBox(lc.ifc, s.line_box);
         try self.placeDeferred(s.line_box.baseline +| s.max_bottom_height);
         s.newLineBox(skipped);
+        self.first = false;
         try self.startLine(s);
         return null;
     }
@@ -3527,6 +3543,9 @@ fn splitLines(
         .strut_h = nominal_line_h,
         .max_w = max_line_box_length,
         .right = max_line_box_length,
+        // A percentage of the block container's own inline size (the line length
+        // without floats).
+        .indent = if (ifc.first_formatted_line) ifc.text_indent.units(max_line_box_length) else 0,
     };
     defer lines.deinit(layout.allocator);
 

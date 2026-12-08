@@ -246,10 +246,13 @@ pub fn ifcSizes(layout: *Layout, ifc: *const Ifc, subtree: Subtree.View, subtree
     const spaces = ifc.spaces.items;
 
     var result: Sizes = .{};
-    var line: Unit = 0; // current line for max-content
+    // CSS Text 3 §8.1: the first line starts past `text-indent`, its percentage 0 for
+    // intrinsic sizes (a negative indent shortens it).
+    const indent: Unit = if (ifc.first_formatted_line) ifc.text_indent.units(null) else 0;
+    var line: Unit = indent; // current line for max-content
     var line_has_content = false;
     var hanging: Unit = 0; // advance of collapsible spaces ending the line
-    var segment: Unit = 0; // current unbreakable segment for min-content
+    var segment: Unit = indent; // current unbreakable segment for min-content
     var segment_hanging: Unit = 0; // spaces ending the segment
     var next_break: usize = 0;
     var next_atomic_break: usize = 0;

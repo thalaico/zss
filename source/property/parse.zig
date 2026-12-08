@@ -2129,6 +2129,13 @@ pub fn @"text-align"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@
     return .{ .font = .{ .text_align = .{ .declared = value } } };
 }
 
+pub fn @"text-indent"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"text-indent") {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.textIndent(ctx) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .font = .{ .text_indent = .{ .declared = value } } };
+}
+
 pub fn @"vertical-align"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"vertical-align") {
     ctx.initDecl(declaration_index);
     const value = values.parse.verticalAlign(ctx) orelse return null;

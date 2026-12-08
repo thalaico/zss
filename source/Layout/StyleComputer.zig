@@ -958,6 +958,14 @@ fn computeFont(comptime stage: Stage, specified: SpecifiedValues(.font), sc: *co
     }
     // CSS Text Decoration 4 §2.6: a length computes to an absolute length.
     result.text_underline_offset = specified.text_underline_offset.resolveEm(.of(size, fontRootFontSizePx(stage, sc, node)));
+    // CSS Text 3 §8.1: `text-indent` computes to a length and a percentage.
+    result.text_indent = switch (specified.text_indent) {
+        .length => specified.text_indent,
+        .linear => |l| .{ .length = .{
+            .px = zss.values.calc.clampPx(l.px + l.em * size + (if (l.rem != 0) l.rem * fontRootFontSizePx(stage, sc, node) else 0)),
+            .percentage = l.percentage,
+        } },
+    };
     // CSS Text 3 §7: `letter-spacing` and `word-spacing` compute to an absolute
     // length (`normal` to zero); a percentage stays one (Chromium, measured).
     // Clamped as Blink clamps lengths (`1e9px` computes to 2^25 px).

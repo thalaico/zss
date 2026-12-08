@@ -836,6 +836,12 @@ pub const InlineFormattingContext = struct {
     /// Decoration 3 §2, are read by the painter from its computed values).
     container_node: ?NodeId = null,
     text_align: values.types.TextAlign = .start,
+    /// The block container's `text-indent` (CSS Text 3 §8.1), applied to the IFC's
+    /// first line when `first_formatted_line`: no in-flow block-level box comes before
+    /// the IFC in its block container (the first line of an anonymous block box is
+    /// indented only if the box is its element's first child).
+    text_indent: values.types.TextIndent = .{ .length = .{ .px = 0 } },
+    first_formatted_line: bool = true,
     /// The block container's `text-wrap-style` (CSS Text 4 §6.2: it applies to block
     /// containers, and line breaking reads it from there, as Blink does).
     text_wrap_style: values.types.TextWrapStyle = .auto,

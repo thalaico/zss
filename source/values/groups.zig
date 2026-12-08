@@ -298,6 +298,8 @@ pub const Font = struct {
     font_weight: types.FontWeight,
     font_style: types.FontStyle,
     text_align: types.TextAlign,
+    /// CSS Text 3 §8.1 (inherited).
+    text_indent: types.TextIndent,
     visibility: types.Visibility,
     border_spacing: types.BorderSpacing,
     border_collapse: types.BorderCollapse,
@@ -342,6 +344,7 @@ pub const Font = struct {
         .font_style = .normal,
         .text_transform = .none,
         .text_align = .start,
+        .text_indent = .{ .length = .{ .px = 0 } },
         .visibility = .visible,
         .border_spacing = .{ .h = .{ .px = 0 }, .v = .{ .px = 0 } }, // CSS initial value; the UA sheet sets 2px on tables
         .border_collapse = .separate,

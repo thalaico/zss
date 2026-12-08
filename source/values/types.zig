@@ -1724,6 +1724,31 @@ pub const Spacing = union(enum) {
     }
 };
 
+/// `text-indent` (CSS Text 3 §8.1): `<length-percentage>`. Not done: the `hanging` and
+/// `each-line` keywords — a declaration with either is invalid (as in Chromium, which
+/// does not parse them).
+pub const TextIndent = union(enum) {
+    /// The computed value: px plus a percentage of the block container's own inline
+    /// size (the number as written: 10 for `10%`).
+    length: struct { px: f32, percentage: f32 = 0 },
+    /// Specified only: font-relative terms, computed to `length` at the element
+    /// (StyleComputer.computeFont; an em length is inherited as px).
+    linear: struct { px: f32 = 0, em: f32 = 0, rem: f32 = 0, percentage: f32 = 0 },
+
+    /// The indent in layout units for a block container `inline_size` wide; a
+    /// percentage is 0 for intrinsic sizes (pass null). Truncated to a layout unit,
+    /// as Blink's `LayoutUnit(float)` (measured: 50% of 139.640625 px is 69.8125).
+    pub fn units(indent: TextIndent, inline_size: ?zss.math.Unit) zss.math.Unit {
+        const l = switch (indent) {
+            .length => |l| l,
+            .linear => unreachable,
+        };
+        const base: f32 = if (inline_size) |w| @floatFromInt(w) else 0;
+        const px_units: f32 = l.px * zss.math.units_per_pixel;
+        return @intFromFloat(@trunc(std.math.clamp(px_units + l.percentage / 100.0 * base, -1e9, 1e9)));
+    }
+};
+
 /// CSS content property for generated content (::before/::after).
 /// Drives box generation in insertPseudoElement: .normal/.none suppress generation,
 /// .empty_string creates a leaf block (clearfix), .string creates an IFC with shaped text.

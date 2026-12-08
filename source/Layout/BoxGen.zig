@@ -630,6 +630,9 @@ pub const BlockInfo = struct {
     /// align-items). See BoxTree.Subtree.Block.align_self for full semantics.
     align_self: zss.values.types.AlignSelf = .auto,
     justify_self: zss.values.types.AlignSelf = .auto,
+    /// An in-flow block-level child was generated in this block: an IFC that
+    /// starts after it holds no first formatted line (CSS Text 3 §8.1).
+    has_flow_child: bool = false,
     /// A float was generated in this BFC root's formatting context:
     /// `bfc.zig` lays the context out when the root is finished.
     bfc_has_floats: bool = false,
@@ -853,6 +856,10 @@ pub fn popFlowBlock(
     const block = box_gen.popBlock();
     var block_info = box_gen.stacks.block_info.pop();
     _ = box_gen.stacks.containing_block_size.pop();
+    if (box_gen.stacks.block_info.top) |*parent| {
+        if (!block_info.out_of_flow and block_info.float_side == .none and !block_info.inline_level and !block_info.inline_float)
+            parent.has_flow_child = true;
+    }
     // The specified block margins, before child margins are folded into them.
     const specified_margin_top = block_info.sizes.margin_block_start;
     const specified_margin_bottom = block_info.sizes.margin_block_end;
