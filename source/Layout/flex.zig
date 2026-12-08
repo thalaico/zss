@@ -574,8 +574,9 @@ fn flexBaseSize(f: *Flex, item: *Item) Unit {
             break :blk solve.positiveCalc(env, layout.computer.fontBasisForNode(.box_gen, node.?).calc(c), main);
         },
     };
-    // A: a definite used flex basis. The floor of the content box at zero that
-    // `box-sizing` brings is not applied here.
+    // A: a definite used flex basis. Under `box-sizing: border-box` its content box
+    // is floored at zero (CSS Box Sizing 3 §4.1, as for `width`; Chromium measured:
+    // `flex: 1 1 0` on a box with 18px of borders and padding starts at 18px).
     // A content-box size holds the scrollbar gutters in the main axis (CSS Overflow 3
     // §5.2; Chromium, measured: they are in `edges` but not added to it).
     const gutters: Unit = if (f.column) 0 else blk: {
@@ -584,7 +585,7 @@ fn flexBaseSize(f: *Flex, item: *Item) Unit {
     };
     if (specified) |value| {
         item.basis_definite = true;
-        return if (flags.border_box) value else value +| item.edges -| @min(gutters, value);
+        return if (flags.border_box) @max(value, item.edges) else value +| item.edges -| @min(gutters, value);
     }
     if (basis == .auto) {
         // §7.2.3: `auto` is the main size property.
@@ -787,8 +788,7 @@ fn mainLimits(f: *Flex, item: *Item) void {
             // The content size suggestion of a replaced element: the height its
             // width gives it through the ratio; a specified height caps it.
             const node = subtree.items(.node)[box].?;
-            const preferred: ?f32 = if (flags.ratio.value != 0) flags.ratio.value else null;
-            const content = replaced_layout.heightForWidth(layout.inputs.env, node, flags, bo.content_size.w, subtree.items(.min_block_size)[box], max_h, preferred) +| item.edges;
+            const content = replaced_layout.heightForWidth(layout.inputs.env, node, flags, bo.content_size.w, subtree.items(.min_block_size)[box], max_h, flags.ratio, .ofBox(bo)) +| item.edges;
             item.min = @min(@min(content, bo.border_size.h), item.max);
         } else if (flags.height_auto) {
             // The content size suggestion: the min-content height, which is the
@@ -863,13 +863,20 @@ fn replacedMinimum(f: *Flex, item: *const Item) Unit {
     const node = subtree.items(.node)[box].?;
     const flags = subtree.items(.intrinsic)[box];
     const bo = subtree.items(.box_offsets)[box];
-    const ratio: ?f32 = if (flags.ratio.value != 0) flags.ratio.value else replaced_layout.natural(env, node, flags).ratio;
+    // Its preferred ratio from the computed value: `intrinsic.ratio` holds one only
+    // where the height follows the width.
+    const natural_ratio = replaced_layout.natural(env, node, flags).ratio;
+    const ratio = if (layout.computer.committedValue(.box_gen, .content_width, node)) |cw|
+        replaced_layout.preferredRatio(cw.aspect_ratio, cw.box_sizing, natural_ratio)
+    else
+        replaced_layout.ratioOf(flags.ratio, natural_ratio);
+    const edges: replaced_layout.Edges = .ofBox(bo);
     const height_definite = if (layout.computer.committedValue(.box_gen, .content_height, node)) |sizes| sizes.height != .auto else false;
     const min_h = subtree.items(.min_block_size)[box];
     const max_h = subtree.items(.max_block_size)[box];
     const through = struct {
-        fn width(height: Unit, r: f32) Unit {
-            return zss.math.unitsFromFloat(@round(@as(f32, @floatFromInt(height)) * r));
+        fn width(height: Unit, r: Subtree.Ratio, e: replaced_layout.Edges) Unit {
+            return zss.math.unitsFromFloat(@round(replaced_layout.widthThrough(r, @floatFromInt(height), e)));
         }
     }.width;
     // Stretched in a single line of definite cross size: the definite cross size
@@ -881,13 +888,13 @@ fn replacedMinimum(f: *Flex, item: *const Item) Unit {
         // Box generation gave it that width.
         bo.content_size.w
     else if (height_definite and ratio != null)
-        through(bo.content_size.h, ratio.?)
+        through(bo.content_size.h, ratio.?, edges)
     else
         replaced_layout.naturalWidth(env, node, flags) orelse 0;
     if (ratio) |r| {
-        if (max_h != infinity) content = @min(content, through(max_h, r));
-        if (min_h > 0) content = @max(content, through(min_h, r));
-        if (height_definite) content = @min(content, through(solve.clampSize(bo.content_size.h, min_h, max_h), r));
+        if (max_h != infinity) content = @min(content, through(max_h, r, edges));
+        if (min_h > 0) content = @max(content, through(min_h, r, edges));
+        if (height_definite) content = @min(content, through(solve.clampSize(bo.content_size.h, min_h, max_h), r, edges));
     }
     return content +| item.edges;
 }

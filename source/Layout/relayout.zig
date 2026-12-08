@@ -437,7 +437,7 @@ fn relayoutContentAuto(layout: *Layout, subtree: Subtree.View, subtree_id: Subtr
     // the new width (CSS 2.1 §10.6.2).
     if (subtree.items(.intrinsic)[index].replaced_auto_height) {
         if (subtree.items(.node)[index]) |node| {
-            setContentHeight(subtree, index, replaced.heightForWidth(layout.inputs.env, node, subtree.items(.intrinsic)[index], content_w, subtree.items(.min_block_size)[index], subtree.items(.max_block_size)[index], if (subtree.items(.intrinsic)[index].ratio.value != 0) subtree.items(.intrinsic)[index].ratio.value else null));
+            setContentHeight(subtree, index, replaced.heightForWidth(layout.inputs.env, node, subtree.items(.intrinsic)[index], content_w, subtree.items(.min_block_size)[index], subtree.items(.max_block_size)[index], subtree.items(.intrinsic)[index].ratio, .ofBox(bo.*)));
         }
         return;
     }

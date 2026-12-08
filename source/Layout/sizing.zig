@@ -79,7 +79,8 @@ pub fn contentSizes(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.
                 node,
                 flags,
                 if (flags.replaced_auto_height) null else bo.content_size.h,
-                if (flags.ratio.value != 0) flags.ratio.value else null,
+                flags.ratio,
+                .ofBox(bo),
             );
             return .{ .min = w, .max = w };
         }

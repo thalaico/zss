@@ -686,7 +686,7 @@ pub fn solveAllSizesIn(
     replaced.applyNaturalSize(computer.env, computer.current.node, &sizes, sizes.isAuto(.inline_size), switch (containing_block_width) {
         .normal => |cbw| stretchWidth(sizes, cbw),
         .stf => null,
-    }, specified_sizes.content_width.aspect_ratio);
+    }, specified_sizes.content_width.aspect_ratio, specified_sizes.content_width.box_sizing);
     applyAspectRatio(computer, specified_sizes, &sizes);
     switch (containing_block_width) {
         .normal => {

@@ -34,8 +34,10 @@ const default_height_px: f32 = 150;
 /// suggests it for an element with a natural ratio and no natural dimensions,
 /// and Chromium uses it.
 /// `aspect`: the computed `aspect-ratio`; the preferred ratio is the natural one
-/// unless a `<ratio>` without `auto` replaces it (CSS Sizing 4 §4.1; its sizes are
-/// taken as content-box sizes here, whatever `box-sizing` says).
+/// unless a `<ratio>` without `auto` replaces it (CSS Sizing 4 §4.1). That one is of
+/// the box `box-sizing` names (§5.1: `box_sizing`); the natural ratio is always of
+/// the content box. Sizes go through it with `Ratio.blockSize` / `inlineSize`'s
+/// rule (`heightThrough` / `widthThrough` here, in floats).
 /// The natural dimensions of a replaced element, in layout units (as floats).
 pub const Natural = struct {
     w: ?f32 = null,
@@ -71,7 +73,7 @@ pub fn natural(env: *const zss.Environment, node: NodeId, flags: zss.BoxTree.Sub
     return result;
 }
 
-pub fn applyNaturalSize(env: *const zss.Environment, node: NodeId, sizes: *BlockUsedSizes, width_auto: bool, stretch_width: ?Unit, aspect: zss.values.types.AspectRatio) void {
+pub fn applyNaturalSize(env: *const zss.Environment, node: NodeId, sizes: *BlockUsedSizes, width_auto: bool, stretch_width: ?Unit, aspect: zss.values.types.AspectRatio, box_sizing: zss.values.types.BoxSizing) void {
     switch (env.getNodeProperty(.replaced, node)) {
         .no, .unsized_image => return,
         .object => {},
@@ -81,9 +83,14 @@ pub fn applyNaturalSize(env: *const zss.Environment, node: NodeId, sizes: *Block
     const natural_w = nat.w;
     const natural_h = nat.h;
     const natural_ratio = nat.ratio;
-    const ratio: ?f32 = aspect.preferred(natural_ratio);
-    // A ratio that is not the natural one: kept for a later width (`heightForWidth`).
-    const replaced_ratio: ?f32 = if (ratio != null and (natural_ratio == null or ratio.? != natural_ratio.?)) ratio else null;
+    const ratio = preferredRatio(aspect, box_sizing, natural_ratio);
+    // A ratio that is not the natural one, or of the border box: kept for a later
+    // width (`heightForWidth`) and for every other reader of `intrinsic.ratio`.
+    const replaced_ratio: ?Ratio = if (ratio) |r| (if (r.border_box or natural_ratio == null or r.value != natural_ratio.?) r else null) else null;
+    const edges: Edges = .{
+        .w = units(sizes.border_inline_start +| sizes.border_inline_end +| sizes.padding_inline_start +| sizes.padding_inline_end),
+        .h = units(sizes.border_block_start +| sizes.border_block_end +| sizes.padding_block_start +| sizes.padding_block_end),
+    };
 
     // CSS Sizing 3 §3.2, §5.1: a content keyword of `min-width` / `max-width` /
     // `min-height` / `max-height` is the size `auto` gives the element in that
@@ -99,9 +106,9 @@ pub fn applyNaturalSize(env: *const zss.Environment, node: NodeId, sizes: *Block
     for ([2]bool{ !width_set, width_set }) |block_axis| {
         if (block_axis and block_keywords) {
             const content: f32 = if (width_set and ratio != null)
-                units(sizes.get(.inline_size).?) / ratio.?
+                heightThrough(ratio.?, units(sizes.get(.inline_size).?), edges)
             else
-                natural_h orelse if (natural_w != null and ratio != null) natural_w.? / ratio.? else default_height_px * upp;
+                natural_h orelse if (natural_w != null and ratio != null) heightThrough(ratio.?, natural_w.?, edges) else default_height_px * upp;
             const size = zss.math.unitsFromFloat(@round(content));
             if (kw.min_height_keyword.intrinsic()) sizes.min_block_size = size;
             if (kw.max_height_keyword.intrinsic()) sizes.max_block_size = size;
@@ -109,9 +116,9 @@ pub fn applyNaturalSize(env: *const zss.Environment, node: NodeId, sizes: *Block
         }
         if (!block_axis and inline_keywords) {
             const content: f32 = if (sizes.get(.block_size) != null and ratio != null)
-                units(sizes.get(.block_size).?) * ratio.?
+                widthThrough(ratio.?, units(sizes.get(.block_size).?), edges)
             else
-                natural_w orelse if (natural_h != null and ratio != null) natural_h.? * ratio.? else default_width_px * upp;
+                natural_w orelse if (natural_h != null and ratio != null) widthThrough(ratio.?, natural_h.?, edges) else default_width_px * upp;
             const size = zss.math.unitsFromFloat(@round(content));
             if (kw.min_width_keyword.intrinsic()) sizes.min_inline_size = size;
             if (kw.max_width_keyword.intrinsic()) sizes.max_inline_size = size;
@@ -131,39 +138,50 @@ pub fn applyNaturalSize(env: *const zss.Environment, node: NodeId, sizes: *Block
     if (width_auto and height_auto) {
         // §10.3.2 and §10.6.2 for both `auto`, in their order.
         // Given another width later (a stretched flex item), the height follows it.
-        if (replaced_ratio) |r| sizes.intrinsic.ratio = .{ .value = r };
+        if (replaced_ratio) |r| sizes.intrinsic.ratio = r;
         sizes.intrinsic.replaced_auto_height = true;
         if (natural_w) |nw| {
             w = nw;
-            h = natural_h orelse if (ratio) |r| nw / r else default_height_px * upp;
+            // A `<ratio>` without `auto` replaces the natural ratio: the height is the
+            // natural width through it, the natural height left aside (Chromium
+            // measured: a 100×100 image with `aspect-ratio: 2/1` is 100×50).
+            h = if (replaced_ratio) |r| heightThrough(r, nw, edges) else natural_h orelse if (ratio) |r| heightThrough(r, nw, edges) else default_height_px * upp;
         } else if (natural_h) |nh| {
             h = nh;
-            w = if (ratio) |r| nh * r else default_width_px * upp;
+            w = if (ratio) |r| widthThrough(r, nh, edges) else default_width_px * upp;
         } else if (ratio) |r| {
             w = if (stretch_width) |sw| @floatFromInt(@max(0, sw)) else default_width_px * upp;
             sizes.intrinsic.width_fills_cb = stretch_width != null;
-            h = w / r;
+            // The height floored to the layout unit, the width taken back from it
+            // (Blink, measured: 293px wide through 3:1 is 292.96875 × 97.65625).
+            h = @floor(heightThrough(r, w, edges));
+            if (stretch_width != null) w = @floor(widthThrough(r, h, edges));
         } else {
             w = default_width_px * upp;
             h = default_height_px * upp;
         }
         if (ratio != null and w > 0 and h > 0) {
+            // The size scaled with its proportions kept: those of the box the ratio
+            // is of (the border box for a `<ratio>` under `box-sizing: border-box`).
+            const e: Edges = if (ratio.?.border_box) edges else .{};
+            const bw = w + e.w;
+            const bh = h + e.h;
             // §10.4: the size adjusted to the min/max constraints with the
             // ratio kept where they allow.
             if (w > max_w and h > max_h) {
-                if (max_w / w <= max_h / h) {
-                    h = @max(min_h, max_w * h / w);
+                if ((max_w + e.w) / bw <= (max_h + e.h) / bh) {
+                    h = @max(min_h, ((max_w + e.w) * bh / bw - e.h));
                     w = max_w;
                 } else {
-                    w = @max(min_w, max_h * w / h);
+                    w = @max(min_w, ((max_h + e.h) * bw / bh - e.w));
                     h = max_h;
                 }
             } else if (w < min_w and h < min_h) {
-                if (min_w / w <= min_h / h) {
-                    w = @min(max_w, min_h * w / h);
+                if ((min_w + e.w) / bw <= (min_h + e.h) / bh) {
+                    w = @min(max_w, ((min_h + e.h) * bw / bh - e.w));
                     h = min_h;
                 } else {
-                    h = @min(max_h, min_w * h / w);
+                    h = @min(max_h, ((min_w + e.w) * bh / bw - e.h));
                     w = min_w;
                 }
             } else if (w < min_w and h > max_h) {
@@ -173,16 +191,16 @@ pub fn applyNaturalSize(env: *const zss.Environment, node: NodeId, sizes: *Block
                 w = max_w;
                 h = min_h;
             } else if (w > max_w) {
-                h = @max(max_w * h / w, min_h);
+                h = @max(((max_w + e.w) * bh / bw - e.h), min_h);
                 w = max_w;
             } else if (w < min_w) {
-                h = @min(min_w * h / w, max_h);
+                h = @min(((min_w + e.w) * bh / bw - e.h), max_h);
                 w = min_w;
             } else if (h > max_h) {
-                w = @max(max_h * w / h, min_w);
+                w = @max(((max_h + e.h) * bw / bh - e.w), min_w);
                 h = max_h;
             } else if (h < min_h) {
-                w = @min(min_h * w / h, max_w);
+                w = @min(((min_h + e.h) * bw / bh - e.w), max_w);
                 h = min_h;
             }
         } else {
@@ -193,11 +211,13 @@ pub fn applyNaturalSize(env: *const zss.Environment, node: NodeId, sizes: *Block
         // §10.3.2: the used height times the ratio; else the natural width;
         // else 300px.
         h = @floatFromInt(sizes.get(.block_size).?);
-        w = std.math.clamp(if (ratio) |r| h * r else natural_w orelse default_width_px * upp, min_w, max_w);
+        // Floored to the layout unit (Blink, measured: 100px through 16:9 is
+        // 177.765625).
+        w = std.math.clamp(if (ratio) |r| @floor(widthThrough(r, h, edges)) else natural_w orelse default_width_px * upp, min_w, max_w);
     } else {
         w = @floatFromInt(sizes.get(.inline_size).?);
-        h = @floatFromInt(heightForWidth(env, node, sizes.intrinsic, sizes.get(.inline_size).?, sizes.min_block_size, sizes.max_block_size, replaced_ratio));
-        if (replaced_ratio) |r| sizes.intrinsic.ratio = .{ .value = r };
+        h = @floatFromInt(heightForWidth(env, node, sizes.intrinsic, sizes.get(.inline_size).?, sizes.min_block_size, sizes.max_block_size, replaced_ratio orelse .{}, edges));
+        if (replaced_ratio) |r| sizes.intrinsic.ratio = r;
         // Laid out again at another width (a grid area, a flex item's size), the
         // height follows (`relayout.relayoutContent`).
         sizes.intrinsic.replaced_auto_height = true;
@@ -223,16 +243,17 @@ pub fn applyNaturalSize(env: *const zss.Environment, node: NodeId, sizes: *Block
 /// CSS 2.1 §10.6.2: the `auto` height of replaced element `node` at the used width
 /// `width`: the width divided by the natural ratio; else the natural height; else
 /// 150px — within the min/max heights.
-/// `preferred`: a preferred aspect ratio that replaces the natural one.
-pub fn heightForWidth(env: *const zss.Environment, node: NodeId, flags: zss.BoxTree.Subtree.IntrinsicFlags, width: Unit, min_block_size: Unit, max_block_size: Unit, preferred: ?f32) Unit {
+/// `preferred`: a preferred aspect ratio that replaces the natural one (`intrinsic.ratio`,
+/// `value` 0: none); `edges`: the box's borders and padding per axis.
+pub fn heightForWidth(env: *const zss.Environment, node: NodeId, flags: zss.BoxTree.Subtree.IntrinsicFlags, width: Unit, min_block_size: Unit, max_block_size: Unit, preferred: Ratio, edges: Edges) Unit {
     const upp: f32 = @floatFromInt(units_per_pixel);
     const nat = natural(env, node, flags);
     const natural_h = nat.h;
-    const ratio: ?f32 = preferred orelse nat.ratio;
+    const ratio = ratioOf(preferred, nat.ratio);
     const min_h: f32 = @floatFromInt(min_block_size);
     const max_h: f32 = @max(min_h, units(max_block_size));
     const w: f32 = @floatFromInt(width);
-    const h = std.math.clamp(if (ratio) |r| w / r else natural_h orelse default_height_px * upp, min_h, max_h);
+    const h = std.math.clamp(if (ratio) |r| heightThrough(r, w, edges) else natural_h orelse default_height_px * upp, min_h, max_h);
     return zss.math.unitsFromFloat(@round(h));
 }
 
@@ -240,16 +261,16 @@ pub fn heightForWidth(env: *const zss.Environment, node: NodeId, flags: zss.BoxT
 /// axis (its min-content and max-content sizes are one): from its definite content
 /// height `block_size` through its ratio (`preferred`, else the natural one); else
 /// the natural width; else the natural height through the ratio; else 300px.
-pub fn contentInlineSize(env: *const zss.Environment, node: NodeId, flags: zss.BoxTree.Subtree.IntrinsicFlags, block_size: ?Unit, preferred: ?f32) Unit {
+pub fn contentInlineSize(env: *const zss.Environment, node: NodeId, flags: zss.BoxTree.Subtree.IntrinsicFlags, block_size: ?Unit, preferred: Ratio, edges: Edges) Unit {
     const upp: f32 = @floatFromInt(units_per_pixel);
     const nat = natural(env, node, flags);
     const natural_w = nat.w;
     const natural_h = nat.h;
-    const ratio: ?f32 = preferred orelse nat.ratio;
+    const ratio = ratioOf(preferred, nat.ratio);
     const size: f32 = if (block_size != null and ratio != null)
-        units(block_size.?) * ratio.?
+        widthThrough(ratio.?, units(block_size.?), edges)
     else
-        natural_w orelse if (natural_h != null and ratio != null) natural_h.? * ratio.? else default_width_px * upp;
+        natural_w orelse if (natural_h != null and ratio != null) widthThrough(ratio.?, natural_h.?, edges) else default_width_px * upp;
     return zss.math.unitsFromFloat(@round(size));
 }
 
@@ -269,4 +290,45 @@ pub fn naturalWidth(env: *const zss.Environment, node: NodeId, flags: zss.BoxTre
 
 fn units(v: Unit) f32 {
     return @floatFromInt(v);
+}
+
+const Ratio = zss.BoxTree.Subtree.Ratio;
+
+/// A box's borders and padding, per axis, in layout units.
+pub const Edges = struct {
+    w: f32 = 0,
+    h: f32 = 0,
+
+    pub fn ofBox(bo: zss.BoxTree.BoxOffsets) Edges {
+        return .{ .w = units(bo.border_size.w -| bo.content_size.w), .h = units(bo.border_size.h -| bo.content_size.h) };
+    }
+};
+
+/// A replaced element's preferred aspect ratio (CSS Sizing 4 §4.1): the computed
+/// `aspect-ratio`'s `<ratio>` unless it is `auto` with a natural ratio, then that;
+/// of the border box for a `<ratio>` without `auto` under `box-sizing: border-box`
+/// (§5.1). Null when there is none.
+pub fn preferredRatio(aspect: zss.values.types.AspectRatio, box_sizing: zss.values.types.BoxSizing, natural_ratio: ?f32) ?Ratio {
+    const v = aspect.preferred(natural_ratio) orelse return null;
+    return .{ .value = v, .border_box = aspect.usesBoxSizing() and box_sizing == .border_box };
+}
+
+/// The ratio a replaced element's sizes go through: `preferred` (its `intrinsic.ratio`)
+/// when it has one, else its natural ratio (of the content box).
+pub fn ratioOf(preferred: Ratio, natural_ratio: ?f32) ?Ratio {
+    if (preferred.value != 0) return preferred;
+    return if (natural_ratio) |v| .{ .value = v } else null;
+}
+
+/// The content height for the content width `w` through `r` (CSS Sizing 4 §5.1: the
+/// ratio is of the border box when `r.border_box`).
+pub fn heightThrough(r: Ratio, w: f32, edges: Edges) f32 {
+    if (!r.border_box) return w / r.value;
+    return @max(0, (w + edges.w) / r.value - edges.h);
+}
+
+/// The content width for the content height `h` through `r`.
+pub fn widthThrough(r: Ratio, h: f32, edges: Edges) f32 {
+    if (!r.border_box) return h * r.value;
+    return @max(0, (h + edges.h) * r.value - edges.w);
 }

@@ -2572,7 +2572,7 @@ fn inlineBlockSolveSizes(
     // CSS Sizing 3 §4.2: `stretch` fills the containing block.
     flow.solveStretchSizes(&used, containing_block_size.width, containing_block_size.height, .{});
     // An atomic inline replaced element (CSS 2.1 §10.3.2, §10.6.2).
-    replaced.applyNaturalSize(env, computer.current.node, &used, used.isAuto(.inline_size), flow.stretchWidth(used, containing_block_size.width), specified.content_width.aspect_ratio);
+    replaced.applyNaturalSize(env, computer.current.node, &used, used.isAuto(.inline_size), flow.stretchWidth(used, containing_block_size.width), specified.content_width.aspect_ratio, specified.content_width.box_sizing);
     flow.applyAspectRatio(computer, specified, &used);
     flow.settleRatioBlockSize(&used);
 
