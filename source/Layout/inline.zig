@@ -3526,6 +3526,10 @@ fn splitLines(
     // CSS Text 3 §5: a word longer than the line overflows it; the line
     // ends at the next soft wrap opportunity.
     var overflowing = false;
+    // The advance of the collapsible spaces since the line's last content: removed
+    // if the line ends after them (CSS Text 3 §4.1.2), inline box ends between them
+    // and the line's end or not.
+    var trailing_spaces: Unit = 0;
     var lines: Lines = .{
         .floats = parent_float_ctx,
         .strut_h = nominal_line_h,
@@ -3555,6 +3559,7 @@ fn splitLines(
         const marker = i;
         // Whether the line held content before this glyph.
         const line_had_content = !s.at_line_start;
+        if (!line_had_content) trailing_spaces = 0;
 
         if (gi == 0) {
             i +|= 1;
@@ -3620,7 +3625,19 @@ fn splitLines(
         // zero-width space) count by their advance, as in Blink. A line with
         // content that has no advance yet (a zero-width space, an empty atomic
         // inline) is ended as well (Blink, measured).
-        const counts = metrics.width > 0 or (metrics.advance > 0 and gi != 0 and spaceAt(ifc, i) == null);
+        // An inline box's start or end counts by its margin, border and padding
+        // (Blink's open / close tag items: a `margin-right` alone ends a line).
+        const box_edge = gi == 0 and switch (@as(std.meta.Tag(BoxTreeManaged.SpecialGlyph), @enumFromInt(@intFromEnum(Ifc.Special.decode(glyphs.items(.index)[i]).kind)))) {
+            .BoxStart, .BoxEnd => true,
+            else => false,
+        };
+        const counts = metrics.width > 0 or (metrics.advance > 0 and (box_edge or (gi != 0 and spaceAt(ifc, i) == null)));
+        // An inline box's end (its padding, border, margin) after collapsible spaces
+        // fits if it fits without them: the line can end after the box, with the
+        // spaces removed (Chromium measured: `<a style="padding-right:14.4px">View
+        // data on GitHub </a>` stays on a line exactly as wide as its max-content).
+        const is_box_end = gi == 0 and @as(std.meta.Tag(BoxTreeManaged.SpecialGlyph), @enumFromInt(@intFromEnum(Ifc.Special.decode(glyphs.items(.index)[i]).kind))) == .BoxEnd;
+        const fit_cursor = if (is_box_end) s.cursor -| trailing_spaces else s.cursor;
         // On a line the plan decides (one that starts in a planned range), content
         // never ends the line by overflowing it (Blink's `SetBreakAt`: the
         // available width is "nearly max"). The first line's elements start at the
@@ -3636,7 +3653,7 @@ fn splitLines(
             // The line's first content overflows it: the line ends at the next
             // soft wrap opportunity (Blink, measured).
             overflowing = true;
-        } else if (by_width and !overflowing and (s.cursor > s.line_box.x_offset or line_had_content) and counts and s.cursor +| metrics.advance > fit_right) {
+        } else if (by_width and !overflowing and (s.cursor > s.line_box.x_offset or line_had_content) and counts and fit_cursor +| metrics.advance > fit_right) {
             if (last_break_i != null and last_break_elements_1 > s.line_box.elements[0]) {
                 if (try lines.rewindPastFloat(&s, last_break_i.?)) |restart| {
                     overflowing = false;
@@ -3715,6 +3732,13 @@ fn splitLines(
         }
 
         s.cursor +|= metrics.advance;
+        if (gi != 0) {
+            const space = spaceAt(ifc, i);
+            trailing_spaces = if (space != null and space.?.collapsible) trailing_spaces +| metrics.advance else 0;
+        } else switch (@as(std.meta.Tag(BoxTreeManaged.SpecialGlyph), @enumFromInt(@intFromEnum(Ifc.Special.decode(glyphs.items(.index)[i]).kind)))) {
+            .BoxStart, .BoxEnd, .OutOfFlowInline, .OutOfFlowBlock, .Float => {},
+            else => trailing_spaces = 0,
+        }
 
         if (plan.endsAfter(i) or lines.endsAfter(i)) {
             overflowing = false;
