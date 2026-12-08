@@ -1286,11 +1286,43 @@ pub const Gradient = struct {
         radial: Radial,
     };
 
+    /// A `<color-interpolation-method>` (CSS Images 4 §3.1, CSS Color 4 §13.3).
+    pub const Interpolation = struct {
+        space: zss.values.color.Space,
+        hue: zss.values.color.HueMethod = .shorter,
+    };
+
     repeating: bool,
     kind: Kind,
     stops: []const Stop,
+    /// The one given, or null.
+    interpolation: ?Interpolation = null,
 
     pub const to_bottom = Direction{ .to = .{ .x = .none, .y = .bottom } };
+
+    /// Whether a stop color is an sRGB-interpolating color (CSS Color 4 §13.3): its
+    /// computed value is a legacy `rgb()` / `rgba()`, or it is `currentcolor` or
+    /// `transparent`.
+    pub fn legacyColor(c: Color) bool {
+        return switch (c) {
+            .rgba, .transparent, .current_color => true,
+            .float, .mix => false,
+        };
+    }
+
+    /// The space the gradient interpolates in and its hue method: the given one, else
+    /// sRGB when every stop color is sRGB-interpolating, else Oklab (CSS Images 4
+    /// §3.5.2, CSS Color 4 §13.3; Chromium decides for the whole gradient, measured: one
+    /// `oklch()` stop turns its red-to-blue span into Oklab).
+    pub fn interpolationOf(g: Gradient) Interpolation {
+        if (g.interpolation) |i| return i;
+        return .{ .space = g.defaultSpace() };
+    }
+
+    pub fn defaultSpace(g: Gradient) zss.values.color.Space {
+        for (g.stops) |stop| if (stop.color) |c| if (!legacyColor(c)) return .oklab;
+        return .srgb;
+    }
 };
 
 pub const BackgroundImage = union(enum) {

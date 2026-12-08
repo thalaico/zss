@@ -13,6 +13,7 @@ pub const Space = enum {
     srgb,
     srgb_linear,
     display_p3,
+    display_p3_linear,
     a98_rgb,
     prophoto_rgb,
     rec2020,
@@ -30,6 +31,7 @@ pub const Space = enum {
         .{ "srgb", .srgb },
         .{ "srgb-linear", .srgb_linear },
         .{ "display-p3", .display_p3 },
+        .{ "display-p3-linear", .display_p3_linear },
         .{ "a98-rgb", .a98_rgb },
         .{ "prophoto-rgb", .prophoto_rgb },
         .{ "rec2020", .rec2020 },
@@ -43,6 +45,7 @@ pub const Space = enum {
             .srgb => "srgb",
             .srgb_linear => "srgb-linear",
             .display_p3 => "display-p3",
+            .display_p3_linear => "display-p3-linear",
             .a98_rgb => "a98-rgb",
             .prophoto_rgb => "prophoto-rgb",
             .rec2020 => "rec2020",
@@ -381,6 +384,7 @@ fn toXyzD65(f: Float) V3 {
     return switch (f.space) {
         .srgb, .srgb_linear => mul(lin_srgb_to_xyz, lin3(f.space, v)),
         .display_p3 => mul(lin_p3_to_xyz, lin3(.display_p3, v)),
+        .display_p3_linear => mul(lin_p3_to_xyz, v),
         .a98_rgb => mul(lin_a98_to_xyz, lin3(.a98_rgb, v)),
         .rec2020 => mul(lin_2020_to_xyz, lin3(.rec2020, v)),
         .prophoto_rgb => mul(d50_to_d65, mul(lin_prophoto_to_xyz_d50, lin3(.prophoto_rgb, v))),
@@ -409,6 +413,7 @@ fn fromXyzD65(xyz: V3, space: Space) V3 {
     return switch (space) {
         .srgb, .srgb_linear => gamma3(space, mul(xyz_to_lin_srgb, xyz)),
         .display_p3 => gamma3(.display_p3, mul(xyz_to_lin_p3, xyz)),
+        .display_p3_linear => mul(xyz_to_lin_p3, xyz),
         .a98_rgb => gamma3(.a98_rgb, mul(xyz_to_lin_a98, xyz)),
         .rec2020 => gamma3(.rec2020, mul(xyz_to_lin_2020, xyz)),
         .prophoto_rgb => gamma3(.prophoto_rgb, mul(xyz_d50_to_lin_prophoto, mul(d65_to_d50, xyz))),
@@ -428,7 +433,7 @@ const Category = enum { red, green, blue, lightness, colorfulness, hue, opponent
 
 fn category(space: Space, i: usize) Category {
     return switch (space) {
-        .srgb, .srgb_linear, .display_p3, .a98_rgb, .prophoto_rgb, .rec2020 => @as([3]Category, .{ .red, .green, .blue })[i],
+        .srgb, .srgb_linear, .display_p3, .display_p3_linear, .a98_rgb, .prophoto_rgb, .rec2020 => @as([3]Category, .{ .red, .green, .blue })[i],
         .xyz_d50, .xyz_d65 => .none,
         .lab, .oklab => @as([3]Category, .{ .lightness, .opponent_a, .opponent_b })[i],
         .lch, .oklch => @as([3]Category, .{ .lightness, .colorfulness, .hue })[i],

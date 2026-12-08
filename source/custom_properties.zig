@@ -376,6 +376,7 @@ const Resolver = struct {
         var ctx: registered.Context = .{
             .arena = r.arena.allocator(),
             .gpa = env.allocator,
+            .env = env,
             .viewport_width_px = @floatFromInt(env.viewport_width_px),
             .viewport_height_px = @floatFromInt(env.viewport_height_px),
             .fonts = .{ .ptr = &request, .get = FontRequest.get },

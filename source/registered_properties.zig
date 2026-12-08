@@ -179,6 +179,11 @@ pub const Context = struct {
     arena: Allocator,
     /// For parsing.
     gpa: Allocator,
+    /// Keeps a color in its own space (`lab()`, `oklch()`, `color()`, …: CSS Color 4
+    /// §15, Chromium measured: a registered <color> of `oklab(70% -0.12 0.04 / 0.1)`
+    /// computes to `oklab(0.7 -0.12 0.04 / 0.1)`); without one such a color computes
+    /// to its sRGB value.
+    env: ?*zss.Environment = null,
     viewport_width_px: f32 = 0,
     viewport_height_px: f32 = 0,
     /// The element's computed font size and the root element's, asked for only
@@ -319,6 +324,7 @@ const Values = struct {
             },
             .color => {
                 var pctx = zss.values.parse.Context.init(ast, v.source);
+                pctx.env = v.ctx.env;
                 pctx.initSequence(.{ .start = item, .end = item.nextSibling(ast) });
                 const color = zss.values.parse.color(&pctx) orelse return null;
                 if (!pctx.empty()) return null;

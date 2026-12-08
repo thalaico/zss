@@ -946,6 +946,7 @@ pub fn internGradient(env: *Environment, gradient: zss.values.types.Gradient) !*
             }
         },
     }
+    if (gradient.interpolation) |i| try w.print(" in {s} {s}", .{ @tagName(i.space), @tagName(i.hue) });
     for (gradient.stops) |stop| try w.print("|{any} {any}", .{ stop.color, stop.position });
     const entry = try env.gradients.getOrPut(env.allocator, key.items);
     if (entry.found_existing) {
@@ -958,7 +959,7 @@ pub fn internGradient(env: *Environment, gradient: zss.values.types.Gradient) !*
     const stops = try env.allocator.dupe(zss.values.types.Gradient.Stop, gradient.stops);
     errdefer env.allocator.free(stops);
     const copy = try env.allocator.create(zss.values.types.Gradient);
-    copy.* = .{ .repeating = gradient.repeating, .kind = gradient.kind, .stops = stops };
+    copy.* = .{ .repeating = gradient.repeating, .kind = gradient.kind, .stops = stops, .interpolation = gradient.interpolation };
     entry.key_ptr.* = owned_key;
     entry.value_ptr.* = copy;
     return copy;

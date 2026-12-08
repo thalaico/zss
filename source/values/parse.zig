@@ -1003,27 +1003,45 @@ fn mixColor(ctx: *Context) ?struct { types.Color, ?f32 } {
     return .{ c, weight };
 }
 
+/// A `<color-interpolation-method>` (CSS Color 4 §13.3):
+///   in [ <rectangular-color-space> | <polar-color-space> <hue-interpolation-method>? ]
+/// `absent` (nothing consumed) when it does not start with `in`.
+pub const InterpolationMethod = union(enum) { absent, invalid, method: types.Gradient.Interpolation };
+
+pub fn colorInterpolationMethod(ctx: *Context) InterpolationMethod {
+    const Space = zss.values.color.Space;
+    if (keyword(ctx, void, &.{.{ "in", {} }}) == null) return .absent;
+    const ident = identifier(ctx) orelse return .invalid;
+    const space = ctx.source_code.mapIdentifierValue(ident, Space, &(Space.names ++ [_]struct { []const u8, Space }{
+        .{ "lab", .lab }, .{ "lch", .lch }, .{ "oklab", .oklab }, .{ "oklch", .oklch }, .{ "hsl", .hsl }, .{ "hwb", .hwb },
+    })) orelse return .invalid;
+    var hue: zss.values.color.HueMethod = .shorter;
+    if (keyword(ctx, zss.values.color.HueMethod, &.{
+        .{ "shorter", .shorter }, .{ "longer", .longer }, .{ "increasing", .increasing }, .{ "decreasing", .decreasing },
+    })) |h| {
+        // Only a polar space takes a hue method.
+        if (space.hueIndex() == null) return .invalid;
+        if (keyword(ctx, void, &.{.{ "hue", {} }}) == null) return .invalid;
+        hue = h;
+    }
+    return .{ .method = .{ .space = space, .hue = hue } };
+}
+
 /// CSS Color 5 §3 `color-mix( [<color-interpolation-method> ,]? [<color> && <percentage [0,100]>?]#{2} )`:
 /// mixed now when neither color is `currentcolor` (the computed value is the mixed
 /// color, in the interpolation space — sRGB for hsl / hwb), else kept as a mix.
 fn colorMix(ctx: *Context) ?types.Color {
-    const Space = zss.values.color.Space;
-    var space: Space = .oklab;
+    var space: zss.values.color.Space = .oklab;
     var hue: zss.values.color.HueMethod = .shorter;
-    if (keyword(ctx, void, &.{.{ "in", {} }})) |_| {
-        const ident = identifier(ctx) orelse return null;
-        space = ctx.source_code.mapIdentifierValue(ident, Space, &(Space.names ++ [_]struct { []const u8, Space }{
-            .{ "lab", .lab }, .{ "lch", .lch }, .{ "oklab", .oklab }, .{ "oklch", .oklch }, .{ "hsl", .hsl }, .{ "hwb", .hwb },
-        })) orelse return null;
-        if (keyword(ctx, zss.values.color.HueMethod, &.{
-            .{ "shorter", .shorter }, .{ "longer", .longer }, .{ "increasing", .increasing }, .{ "decreasing", .decreasing },
-        })) |h| {
-            if (space.hueIndex() == null) return null;
-            if (keyword(ctx, void, &.{.{ "hue", {} }}) == null) return null;
-            hue = h;
-        }
-        const comma = ctx.next() orelse return null;
-        if (comma.tag != .token_comma) return null;
+    switch (colorInterpolationMethod(ctx)) {
+        .absent => {},
+        .invalid => return null,
+        .method => |m| {
+            space = m.space;
+            hue = m.hue;
+            const comma = ctx.next() orelse return null;
+            if (comma.tag != .token_comma) return null;
+        },
     }
     const a, const pa_given = mixColor(ctx) orelse return null;
     const comma = ctx.next() orelse return null;
@@ -2492,8 +2510,8 @@ fn parseLength(ctx: *Context) ?types.Length {
 ///   [ <radial-shape> || <radial-size> ]? [ at <position> ]? , <color-stop-list>
 /// with the color stop list of CSS Images 4 §3.5.1 (one stop is a list, a stop has up
 /// to two positions, a color hint may stand between two stops). A unitless 0 is an
-/// angle here (as in browsers). Not parsed, so not a gradient: a color interpolation
-/// method (`in oklch`), a `calc()` as a stop position or a radial size (Chromium rejects
+/// angle here (as in browsers). The `<color-interpolation-method>` of CSS Images 4
+/// §3.1 before or after the head. Not parsed, so not a gradient: a `calc()` as a stop position or a radial size (Chromium rejects
 /// the latter too), conic gradients, the prefixed forms. Consumes nothing on failure.
 pub fn gradient(ctx: *Context, env: *Environment) !?*const types.Gradient {
     const item = ctx.next() orelse return null;
@@ -2514,31 +2532,58 @@ pub fn gradient(ctx: *Context, env: *Environment) !?*const types.Gradient {
     var stops: std.ArrayListUnmanaged(types.Gradient.Stop) = .empty;
     defer stops.deinit(env.allocator);
     const state = ctx.enterSequence(item.index);
+    var interpolation: ?types.Gradient.Interpolation = null;
     const kind: ?types.Gradient.Kind = blk: {
-        const head: ?types.Gradient.Kind = if (form.radial)
-            (if (radialGradientHead(ctx)) |r| .{ .radial = r } else null)
-        else
-            (if (linearGradientHead(ctx)) |d| .{ .linear = d } else null);
-        const k = head orelse break :blk null;
+        // CSS Images 4 §3.1, §3.2.1: [ <head> || <color-interpolation-method> ]? ,
+        var given = false;
+        switch (colorInterpolationMethod(ctx)) {
+            .absent => {},
+            .invalid => break :blk null,
+            .method => |m| {
+                interpolation = m;
+                given = true;
+            },
+        }
+        const head: types.Gradient.Kind = if (form.radial) r: {
+            const r = radialGradientHead(ctx) orelse break :blk null;
+            given = given or r.given;
+            break :r .{ .radial = r.value };
+        } else l: {
+            const l = linearGradientHead(ctx) orelse break :blk null;
+            given = given or l.given;
+            break :l .{ .linear = l.value };
+        };
+        if (interpolation == null) switch (colorInterpolationMethod(ctx)) {
+            .absent => {},
+            .invalid => break :blk null,
+            .method => |m| {
+                interpolation = m;
+                given = true;
+            },
+        };
+        if (given) {
+            const comma = ctx.next() orelse break :blk null;
+            if (comma.tag != .token_comma) break :blk null;
+        }
         if (!(gradientStops(ctx, env.allocator, &stops) catch |err| {
             ctx.resetState(state);
             return err;
         })) break :blk null;
-        break :blk k;
+        break :blk head;
     };
     ctx.resetState(state);
     const k = kind orelse {
         ctx.resetPoint(item.index);
         return null;
     };
-    return try env.internGradient(.{ .repeating = form.repeating, .kind = k, .stops = stops.items });
+    return try env.internGradient(.{ .repeating = form.repeating, .kind = k, .stops = stops.items, .interpolation = interpolation });
 }
 
-/// What comes before the color stops of a radial gradient, with the comma after it
-/// when there is any (CSS Images 3 §3.2.1). A circle's size is one <length>; an
+/// What comes before the color stops of a radial gradient, without the comma
+/// (CSS Images 3 §3.2.1); `given` when anything was. A circle's size is one <length>; an
 /// ellipse's two <length-percentage>; neither is negative. The shape left out is a
 /// circle for one length and an ellipse otherwise.
-fn radialGradientHead(ctx: *Context) ?types.Gradient.Radial {
+fn radialGradientHead(ctx: *Context) ?Head(types.Gradient.Radial) {
     const Radial = types.Gradient.Radial;
     var shape: ?Radial.Shape = null;
     var size: ?Radial.RadialSize = null;
@@ -2593,11 +2638,11 @@ fn radialGradientHead(ctx: *Context) ?types.Gradient.Radial {
         center = background.maskPosition(ctx) orelse return null;
         any = true;
     }
-    if (any) {
-        const comma = ctx.next() orelse return null;
-        if (comma.tag != .token_comma) return null;
-    }
-    return .{ .shape = shp, .size = sz, .position = center };
+    return .{ .value = .{ .shape = shp, .size = sz, .position = center }, .given = any };
+}
+
+fn Head(comptime T: type) type {
+    return struct { value: T, given: bool };
 }
 
 fn radialLengthNegative(v: types.Gradient.Offset) bool {
@@ -2606,8 +2651,9 @@ fn radialLengthNegative(v: types.Gradient.Offset) bool {
     };
 }
 
-/// What comes before the color stops of a linear gradient, with its comma.
-fn linearGradientHead(ctx: *Context) ?types.Gradient.Direction {
+/// What comes before the color stops of a linear gradient, without the comma; `given`
+/// when anything was.
+fn linearGradientHead(ctx: *Context) ?Head(types.Gradient.Direction) {
     const Gradient = types.Gradient;
     var direction: ?Gradient.Direction = null;
     if (angle(ctx)) |degrees| {
@@ -2632,11 +2678,7 @@ fn linearGradientHead(ctx: *Context) ?types.Gradient.Direction {
         const zero = item.tag == .token_integer and (item.index.extra(ctx.ast).integer orelse 1) == 0;
         if (zero) direction = .{ .angle = 0 } else ctx.resetPoint(item.index);
     }
-    if (direction != null) {
-        const comma = ctx.next() orelse return null;
-        if (comma.tag != .token_comma) return null;
-    }
-    return direction orelse Gradient.to_bottom;
+    return .{ .value = direction orelse Gradient.to_bottom, .given = direction != null };
 }
 
 /// A <color-stop-list> to the end of the arguments; false when it is not one.
