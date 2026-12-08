@@ -444,6 +444,9 @@ pub const IntrinsicFlags = struct {
         /// A replaced element whose `auto` height is its used width through its
         /// natural ratio (CSS 2.1 §10.6.2): a new width gives a new height.
         replaced_auto_height: bool = false,
+        /// The box of a replaced element: never self-collapsing (CSS 2.1 §8.3.1 is
+        /// about block containers; Chromium measured).
+        replaced: bool = false,
         /// `margin-top` / `margin-bottom: auto` (a flex item's absorb free space,
         /// CSS Flexbox §8.1; zero elsewhere).
         margin_top_auto: bool = false,

@@ -18,6 +18,7 @@ pub const counters = @import("counters.zig");
 pub const quotes = @import("quotes.zig");
 pub const details = @import("details.zig");
 pub const select = @import("select.zig");
+pub const table_fixup = @import("table_fixup.zig");
 
 
 pub const BoxTree = @import("BoxTree.zig");

@@ -150,6 +150,8 @@ const Walk = struct {
         /// Drop-down selects get their label node (`zss.select`) the same way.
         select_names: zss.select.Names,
         selects_seen: *std.AutoHashMapUnmanaged(usize, void),
+        /// The boxes the walk reached that have anonymous table objects among their children.
+        table_seen: *std.AutoHashMapUnmanaged(usize, void),
         allocator: Allocator,
         changed: ?*std.ArrayListUnmanaged(NodeId),
     } = null,
@@ -217,6 +219,12 @@ const Walk = struct {
             try zss.select.update(env, node, native, w.arena, d.allocator, d.changed);
             storage = env.cascade_db.getStorage(node);
         };
+        // Anonymous table objects among its children (`zss.table_fixup`).
+        if (w.details) |d| {
+            try zss.table_fixup.update(env, node, display, parent.display, w.arena, d.allocator, d.changed);
+            if (env.table_wrapper_children.contains(node.value)) try d.table_seen.put(w.arena, node.value, {});
+            storage = env.cascade_db.getStorage(node);
+        }
         var frame: Frame = .{
             .node = node,
             .mark = 0,
@@ -531,7 +539,7 @@ fn lastSet(sets: []const types.CounterEntry, name: types.CounterName) ?i64 {
 
 /// The specified value of one property from an element's cascaded values (the
 /// rules of `StyleComputer.getSpecifiedValueForElement`, for one field).
-fn field(comptime group: groups.Tag, comptime name: []const u8, storage: ?*const Storage, parent: anytype) @TypeOf(parent) {
+pub fn field(comptime group: groups.Tag, comptime name: []const u8, storage: ?*const Storage, parent: anytype) @TypeOf(parent) {
     const initial = @field(group.initialValues(), name);
     const inherited = comptime group.inheritanceType() == .inherited;
     const s = storage orelse return if (inherited) parent else initial;
@@ -567,18 +575,21 @@ pub fn run(env: *Environment, allocator: Allocator, restyled: []const NodeId, ch
     var texts: std.ArrayListUnmanaged(TextWant) = .empty;
     var details_seen: std.AutoHashMapUnmanaged(usize, void) = .empty;
     var selects_seen: std.AutoHashMapUnmanaged(usize, void) = .empty;
+    var table_seen: std.AutoHashMapUnmanaged(usize, void) = .empty;
     {
         var first: Walk = .{ .env = env, .arena = arena, .calcs = &calcs, .initial = &initial, .wanted = &wanted, .texts = &texts, .details = .{
             .names = try zss.details.Names.init(env),
             .seen = &details_seen,
             .select_names = try zss.select.Names.init(env),
             .selects_seen = &selects_seen,
+            .table_seen = &table_seen,
             .allocator = allocator,
             .changed = changed,
         } };
         try first.run();
         try zss.details.prune(env, &details_seen, arena, allocator, changed);
         try zss.select.prune(env, &selects_seen, arena, allocator, changed);
+        try zss.table_fixup.prune(env, &table_seen, arena);
         if (first.reversed_without_value) {
             for (calcs.items) |calc| try initial.put(arena, calc.key, calc.num +| calc.last_nonzero);
             wanted.clearRetainingCapacity();

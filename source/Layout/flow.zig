@@ -605,6 +605,7 @@ pub fn solveAllSizesIn(
     }, containing_block_height, stretch_margins);
     // A replaced element's auto sizes come from its natural size (CSS 2.1
     // §10.3.2, §10.6.2), before auto margins are resolved (§10.3.4).
+    sizes.intrinsic.replaced = computer.env.getNodeProperty(.replaced, computer.current.node) != .no;
     replaced.applyNaturalSize(computer.env, computer.current.node, &sizes, sizes.isAuto(.inline_size), switch (containing_block_width) {
         .normal => |cbw| stretchWidth(sizes, cbw),
         .stf => null,
@@ -1748,10 +1749,20 @@ pub fn offsetChildBlocks(
             const margin_top = box_offsets.border_pos.y; // = margin_block_start
             const border_box_h = box_offsets.border_size.h;
             const margin_bottom = margins.bottom;
-            // A box with no border-box height (no content, padding or
-            // border) is self-collapsing: its top and bottom margins
-            // collapse through it, and with the margins on either side.
-            const is_empty_box = (border_box_h == 0);
+            // A box with no border-box height (no padding or border), no
+            // in-flow content (its content height before `height` applied is 0:
+            // `height: 0` over a line is no such box) and no independent
+            // formatting context of its own (a flow-root, a table, a flex or grid
+            // container: the clearfix ::before keeps margins apart) is
+            // self-collapsing (§8.3.1): its top and bottom margins collapse
+            // through it, and with the margins on either side.
+            // (An anonymous block of inline content is self-collapsing when it
+            // has no line box; it sets none of the fields of an element's box.)
+            const is_empty_box = border_box_h == 0 and switch (subtree.items(.type)[child]) {
+                .block => !subtree.items(.is_bfc)[child] and subtree.items(.inner_block)[child] == .flow and
+                    subtree.items(.intrinsic)[child].content_extent == 0 and !subtree.items(.intrinsic)[child].replaced,
+                .ifc_container, .subtree_proxy => true,
+            };
 
             strut.append(margin_top);
             if (at_top_edge and can_escape) {

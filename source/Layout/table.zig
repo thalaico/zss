@@ -35,9 +35,11 @@
 //! as Chromium lays them out. Row and row-group borders do not take part
 //! yet.
 //!
-//! Not supported yet (documented, not approximated): anonymous table
-//! objects (§17.2.1: a row outside a table, or text directly in a row, is
-//! laid out as a plain block), row/row-group borders in the collapsing
+//! Anonymous table objects (§17.2.1) are made in the box tree's view before
+//! box generation (`zss.table_fixup`): an anonymous table, row or cell is a
+//! node like any other here.
+//!
+//! Not supported yet (documented, not approximated): row/row-group borders in the collapsing
 //! model, painting collapsed borders other than solid, column and
 //! column-group widths and backgrounds, `table-layout: fixed`,
 //! `inline-table`, caption-side bottom, vertical-align: baseline (treated as
@@ -172,13 +174,15 @@ pub const Context = struct {
 /// Generate the box of a block-level element whose computed `display` is a
 /// table display type, if its parent allows it. Returns false when the
 /// element is not a table part here (the caller lays it out as a plain
-/// block — anonymous table objects are not generated).
+/// block: a table part `zss.table_fixup` left misparented — in an inline box,
+/// which would take an anonymous inline-table — or a blockified one).
 pub fn dispatch(box_gen: *BoxGen, node: NodeId, box_style: BoxStyle) !bool {
     const layout = box_gen.getLayout();
     const box_style_values = layout.computer.getComputedValue(.box_gen, .box_style) orelse return false;
     const display = box_style_values.display;
-    // HTML §15.5.3: a button whose `display` is a table type behaves as `flow-root`.
-    if (layout.inputs.env.getNodeProperty(.category, node) == .element and layout.inputs.env.nodeTagEql(node, "button")) return false;
+    // HTML §15.5.3, §15.3.12: a button, a fieldset or its legend whose `display` is
+    // a table type behaves as `flow-root`.
+    if (zss.table_fixup.tableDisplayIgnored(layout.inputs.env, node)) return false;
     const parent_role: Role = if (box_gen.stacks.block_info.top) |info| info.table_role else .none;
     const open_table: ?*Table = if (box_gen.table_context.open.items.len > 0) box_gen.table_context.open.items[box_gen.table_context.open.items.len - 1] else null;
 
@@ -495,9 +499,13 @@ fn measure(layout: *Layout, subtree: Subtree.View, t: *Table) !Measured {
         }
         if (pct_total < 1.0) table_max = @max(table_max, @as(Unit, zss.math.unitsFromFloat(@as(f32, @floatFromInt(max_non_percent)) / (1.0 - pct_total))) + spacing_total);
     }
+    // CSS Tables 3 §3.9.3: the table is at least as wide as its widest caption's
+    // min-content contribution (CAPMIN), as it is at least GRIDMIN.
+    var capmin: Unit = 0;
+    for (t.captions.items) |cap| capmin = @max(capmin, intrinsic.blockContribution(layout, subtree, t.subtree_id, cap).min);
     result.spacing_total = spacing_total;
-    result.table_min = sum_min +| spacing_total;
-    result.table_max = table_max;
+    result.table_min = @max(sum_min +| spacing_total, capmin);
+    result.table_max = @max(table_max, result.table_min);
     return result;
 }
 

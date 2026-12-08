@@ -79,6 +79,16 @@ details_ua_blocks: ?[4]zss.Declarations.Block = null,
 selects: std.AutoHashMapUnmanaged(usize, Select) = .empty,
 /// The UA declaration blocks of `zss.select`, parsed once.
 select_ua_blocks: ?[2]zss.Declarations.Block = null,
+/// Anonymous table objects (CSS 2.1 §17.2.1, `zss.table_fixup`): each wrapper node, by
+/// its value.
+table_wrappers: std.AutoHashMapUnmanaged(usize, TableWrapper) = .empty,
+/// A box-tree child that a wrapper holds, by its value: its innermost wrapper.
+table_wrapped: std.AutoHashMapUnmanaged(usize, NodeId) = .empty,
+/// The wrappers made among the children of a box (an element, a pseudo node or a
+/// wrapper), by its value, in order.
+table_wrapper_children: std.AutoHashMapUnmanaged(usize, TableWrapperList) = .empty,
+/// The UA declaration blocks of `zss.table_fixup`, parsed once.
+table_wrapper_ua_blocks: ?[3]zss.Declarations.Block = null,
 next_url_id: ?UrlId.Int,
 urls_to_images: std.AutoArrayHashMapUnmanaged(UrlId, zss.Images.Handle),
 /// The text of a declaration's `url()`, as written (the host records and resolves it):
@@ -308,6 +318,15 @@ pub fn deinit(env: *Environment) void {
     env.markers.deinit(env.allocator);
     env.details.deinit(env.allocator);
     env.selects.deinit(env.allocator);
+    {
+        var it = env.table_wrappers.valueIterator();
+        while (it.next()) |w| w.run.deinit(env.allocator);
+        var lit = env.table_wrapper_children.valueIterator();
+        while (lit.next()) |l| l.list.deinit(env.allocator);
+    }
+    env.table_wrappers.deinit(env.allocator);
+    env.table_wrapped.deinit(env.allocator);
+    env.table_wrapper_children.deinit(env.allocator);
     env.ids_to_nodes.deinit(env.allocator);
     env.nodes_to_ids.deinit(env.allocator);
     // Free the class name slices stored in nodes_to_classes, then the map itself.
@@ -1643,7 +1662,25 @@ pub const PseudoLink = struct {
     /// `content` list, `types.ContentList.segmentCount`).
     next: ?NodeId = null,
 
-    pub const Kind = enum { before, after, marker, text, details_content, default_summary, select_label };
+    pub const Kind = enum { before, after, marker, text, details_content, default_summary, select_label, table_wrapper };
+};
+
+/// An anonymous table, row or cell (`zss.table_fixup`): a pseudo node (`PseudoLink`
+/// kind `table_wrapper`, `parent` the box it is in, `child` null) that takes the
+/// place of `run` among the box-tree children of `parent`.
+pub const TableWrapper = struct {
+    kind: Kind,
+    /// The box it is in: an element, a pseudo node, or the wrapper it is nested in.
+    parent: NodeId,
+    /// The box-tree children it holds, in order (in the view without wrappers).
+    run: std.ArrayListUnmanaged(NodeId),
+
+    pub const Kind = enum(u2) { table, row, cell };
+};
+
+pub const TableWrapperList = struct {
+    parent: NodeId,
+    list: std.ArrayListUnmanaged(NodeId) = .empty,
 };
 
 /// A drop-down box's label (HTML §15.5.16, `zss.select`): the select's only child
@@ -1716,6 +1753,66 @@ pub fn isPseudoElement(env: *const Environment, node: NodeId) bool {
 /// A `details` element's children are its summary (or the default summary) and
 /// its ::details-content, which holds the others (HTML §15.5.4, `zss.details`).
 pub fn boxFirstChild(env: *const Environment, node: NodeId) ?NodeId {
+    if (env.table_wrappers.count() == 0) return env.rawBoxFirstChild(node);
+    if (env.table_wrappers.get(node.value)) |w| return env.childStartingAt(node, w.run.items[0]);
+    return env.liftWrapped(env.rawBoxFirstChild(node));
+}
+
+/// The next sibling of `node` in the box tree's view of the document.
+pub fn boxNextSibling(env: *const Environment, node: NodeId) ?NodeId {
+    if (env.table_wrappers.count() == 0) return env.rawBoxNextSibling(node);
+    if (env.table_wrappers.get(node.value)) |w| {
+        const last = w.run.items[w.run.items.len - 1];
+        // Nested in a wrapper that ends with it.
+        if (env.table_wrappers.get(w.parent.value)) |outer| if (outer.run.items[outer.run.items.len - 1].eql(last)) return null;
+        return env.liftWrapped(env.rawBoxNextSibling(last));
+    }
+    if (env.table_wrapped.get(node.value)) |wrapper| {
+        const run = env.table_wrappers.get(wrapper.value).?.run.items;
+        if (run[run.len - 1].eql(node)) return null;
+    }
+    return env.liftWrapped(env.rawBoxNextSibling(node));
+}
+
+/// The parent of `node` in the box tree's view of the document: a child of a
+/// `details` element other than its summary is in its ::details-content; a box an
+/// anonymous table object holds is in it.
+pub fn boxParent(env: *const Environment, node: NodeId) ?NodeId {
+    if (env.table_wrappers.count() != 0) {
+        if (env.table_wrappers.get(node.value)) |w| return w.parent;
+        if (env.table_wrapped.get(node.value)) |w| return w;
+    }
+    return env.rawBoxParent(node);
+}
+
+/// `child` (a box-tree child in the view without wrappers), or the outermost
+/// wrapper that starts with it.
+fn liftWrapped(env: *const Environment, child: ?NodeId) ?NodeId {
+    const c = child orelse return null;
+    var w = env.table_wrapped.get(c.value) orelse return c;
+    if (!env.table_wrappers.get(w.value).?.run.items[0].eql(c)) return c;
+    while (true) {
+        const outer = env.table_wrappers.get(w.value).?.parent;
+        const o = env.table_wrappers.get(outer.value) orelse return w;
+        if (!o.run.items[0].eql(c)) return w;
+        w = outer;
+    }
+}
+
+/// The child of wrapper `wrapper` that starts with `first`, its first: `first`
+/// itself or a wrapper nested in it.
+fn childStartingAt(env: *const Environment, wrapper: NodeId, first: NodeId) NodeId {
+    var w = env.table_wrapped.get(first.value).?;
+    if (w.eql(wrapper)) return first;
+    while (true) {
+        const outer = env.table_wrappers.get(w.value).?.parent;
+        if (outer.eql(wrapper)) return w;
+        w = outer;
+    }
+}
+
+/// The first child of `node` in the box tree's view without anonymous table objects.
+pub fn rawBoxFirstChild(env: *const Environment, node: NodeId) ?NodeId {
     if (env.getNodeProperty(.replaced, node) != .no) return null;
     if (env.pseudoLink(node)) |link| switch (link.kind) {
         .details_content => return env.slottedAfter(link.parent, null),
@@ -1752,14 +1849,14 @@ fn slottedAfter(env: *const Environment, details: NodeId, after: ?NodeId) ?NodeI
     return null;
 }
 
-/// The next sibling of `node` in the box tree's view of the document.
-pub fn boxNextSibling(env: *const Environment, node: NodeId) ?NodeId {
+/// The next sibling of `node` in the box tree's view without anonymous table objects.
+pub fn rawBoxNextSibling(env: *const Environment, node: NodeId) ?NodeId {
     if (env.pseudoLink(node)) |link| return switch (link.kind) {
         .marker => env.boxChildAfterMarker(link.parent),
         .before => env.flatFirstChild(link.parent) orelse env.pseudo_nodes.get(.{ .node = link.parent, .pseudo = .after }),
         .default_summary => if (env.details.get(link.parent.value)) |d| d.content else null,
         .details_content, .select_label => env.pseudo_nodes.get(.{ .node = link.parent, .pseudo = .after }),
-        .after => null,
+        .after, .table_wrapper => null,
         .text => link.next,
     };
     if (env.details.count() != 0) if (node.parent(env)) |p| if (env.details.get(p.value)) |d| {
@@ -1772,9 +1869,8 @@ pub fn boxNextSibling(env: *const Environment, node: NodeId) ?NodeId {
     return env.pseudo_nodes.get(.{ .node = parent_node, .pseudo = .after });
 }
 
-/// The parent of `node` in the box tree's view of the document: a child of a
-/// `details` element other than its summary is in its ::details-content.
-pub fn boxParent(env: *const Environment, node: NodeId) ?NodeId {
+/// The parent of `node` in the box tree's view without anonymous table objects.
+fn rawBoxParent(env: *const Environment, node: NodeId) ?NodeId {
     const parent = node.parent(env) orelse return null;
     if (env.details.count() == 0 or env.pseudoLink(node) != null) return parent;
     const d = env.details.get(parent.value) orelse return parent;
@@ -1891,6 +1987,10 @@ pub const NodeId = packed struct {
     group: NodeGroup,
     value: usize,
     // TODO: generational nodes?
+
+    pub fn eql(a: NodeId, b: NodeId) bool {
+        return a.value == b.value and a.group == b.group;
+    }
 
     pub fn parent(node: NodeId, env: *const Environment) ?NodeId {
         if (env.pseudoLink(node)) |link| return link.parent;
@@ -2113,6 +2213,15 @@ pub fn resetNodeProperties(env: *Environment, node: NodeId) void {
 /// full cascade over a retained environment; the cascade creates them
 /// anew). Their NodeId values are reused.
 pub fn discardAllPseudoNodes(env: *Environment) void {
+    // The anonymous table objects (`zss.table_fixup` makes them again).
+    roots: while (true) {
+        var it = env.table_wrapper_children.valueIterator();
+        while (it.next()) |l| if (!env.table_wrappers.contains(l.parent.value)) {
+            env.discardTableWrappersOf(l.parent);
+            continue :roots;
+        };
+        break;
+    }
     var it = env.pseudo_nodes.valueIterator();
     while (it.next()) |element| env.freePseudoNode(element.*);
     env.pseudo_nodes.clearRetainingCapacity();
@@ -2125,6 +2234,50 @@ pub fn discardAllPseudoNodes(env: *Environment) void {
     var sit = env.selects.valueIterator();
     while (sit.next()) |s| env.freePseudoNode(s.node);
     env.selects.clearRetainingCapacity();
+}
+
+/// Make an anonymous table object of kind `kind` among the box-tree children of
+/// `parent` (`zss.table_fixup`), holding `run`, with the UA declarations `block`.
+pub fn addTableWrapper(env: *Environment, parent: NodeId, kind: TableWrapper.Kind, run: []const NodeId, block: zss.Declarations.Block) !void {
+    const allocator = env.allocator;
+    const node = try env.createPseudoNode(parent, .table_wrapper, null);
+    const db = &env.cascade_db;
+    try db.node_storage[@intCast(node.value)].applyDeclBlock(db, allocator, &env.decls, block, .normal);
+    var owned: std.ArrayListUnmanaged(NodeId) = .empty;
+    try owned.appendSlice(allocator, run);
+    try env.table_wrappers.put(allocator, node.value, .{ .kind = kind, .parent = parent, .run = owned });
+    for (run) |child| try env.table_wrapped.put(allocator, child.value, node);
+    const entry = try env.table_wrapper_children.getOrPut(allocator, parent.value);
+    if (!entry.found_existing) entry.value_ptr.* = .{ .parent = parent };
+    try entry.value_ptr.list.append(allocator, node);
+}
+
+/// Remove the anonymous table objects made among the children of `parent` (and
+/// those nested in them): its children are its own again.
+pub fn discardTableWrappersOf(env: *Environment, parent: NodeId) void {
+    var kv = env.table_wrapper_children.fetchRemove(parent.value) orelse return;
+    for (kv.value.list.items) |w| env.discardTableWrapper(w);
+    kv.value.list.deinit(env.allocator);
+}
+
+fn discardTableWrapper(env: *Environment, wrapper: NodeId) void {
+    var kv = env.table_wrappers.fetchRemove(wrapper.value) orelse return;
+    env.discardTableWrappersOf(wrapper);
+    const outer = env.table_wrappers.contains(kv.value.parent.value);
+    for (kv.value.run.items) |child| {
+        if (outer) {
+            if (env.table_wrapped.getPtr(child.value)) |w| w.* = kv.value.parent;
+        } else _ = env.table_wrapped.remove(child.value);
+    }
+    kv.value.run.deinit(env.allocator);
+    env.freePseudoNode(wrapper);
+}
+
+/// The element or pseudo node whose children the wrapper `wrapper` was made among.
+fn tableWrapperRoot(env: *const Environment, wrapper: NodeId) NodeId {
+    var w = wrapper;
+    while (env.table_wrappers.get(w.value)) |rec| w = rec.parent;
+    return w;
 }
 
 /// Remove the label node `zss.select` made for `element` (no drop-down box in the
@@ -2253,6 +2406,12 @@ pub fn setPseudoTextRuns(env: *Environment, node: NodeId, runs: []const []const 
 
 fn freePseudoNode(env: *Environment, element: NodeId) void {
     _ = env.markers.remove(element.value);
+    // Anonymous table objects that hold it or are made among its children go:
+    // `zss.table_fixup` makes them again.
+    if (env.table_wrapper_children.count() != 0 and !env.table_wrappers.contains(element.value)) {
+        if (env.table_wrapped.get(element.value)) |w| env.discardTableWrappersOf(env.tableWrapperRoot(w));
+        env.discardTableWrappersOf(element);
+    }
     const link = env.pseudo_links.fetchRemove(element.value) orelse return;
     var next = link.value.child;
     while (next) |text| {
