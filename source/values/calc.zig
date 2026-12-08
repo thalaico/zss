@@ -470,22 +470,44 @@ pub const Formatter = struct {
     }
 
     fn inner(f: Formatter, w: *std.Io.Writer, id: Id) std.Io.Writer.Error!void {
+        return f.node(w, id, false);
+    }
+
+    /// CSS Values 4 §10.12 "serialize a calculation tree", as Chromium writes it: a sum
+    /// or a product below the top level (or below a function argument) in parentheses;
+    /// a product as `k * x`; in a sum, a negated term as ` - x` and nested sums flat.
+    fn node(f: Formatter, w: *std.Io.Writer, id: Id, nested: bool) std.Io.Writer.Error!void {
         switch (f.table.nodes.items[@intFromEnum(id)]) {
-            .linear => |l| try f.linear(w, l),
-            .sum => |r| for (f.table.range(r), 0..) |child, i| {
-                if (i > 0) try w.writeAll(" + ");
-                try f.inner(w, child);
+            .linear => |l| if (nested and f.termCount(l) > 1) {
+                try w.writeAll("(");
+                try f.linear(w, l);
+                try w.writeAll(")");
+            } else try f.linear(w, l),
+            .sum => |r| {
+                if (nested) try w.writeAll("(");
+                // §10.10.1 sorted: the numeric terms (combined) before the others.
+                var numeric: Linear = .{};
+                var any_numeric = false;
+                f.sumLinear(r, &numeric, &any_numeric);
+                var first = true;
+                if (any_numeric and (f.termCount(numeric) > 0)) {
+                    try f.signedLinear(w, numeric, true);
+                    first = false;
+                }
+                try f.sumTerms(w, r, &first);
+                if (nested) try w.writeAll(")");
             },
             .scale => |s| {
-                try w.writeAll("(");
-                try f.inner(w, s.child);
-                try w.print(") * {f}", .{rounded(s.factor)});
+                if (nested) try w.writeAll("(");
+                try w.print("{f} * ", .{rounded(s.factor)});
+                try f.node(w, s.child, true);
+                if (nested) try w.writeAll(")");
             },
             inline .min, .max => |r, tag| {
                 try w.writeAll(@tagName(tag) ++ "(");
                 for (f.table.range(r), 0..) |child, i| {
                     if (i > 0) try w.writeAll(", ");
-                    try f.inner(w, child);
+                    try f.node(w, child, false);
                 }
                 try w.writeAll(")");
             },
@@ -493,10 +515,64 @@ pub const Formatter = struct {
                 try w.writeAll("clamp(");
                 for (c, 0..) |child, i| {
                     if (i > 0) try w.writeAll(", ");
-                    try f.inner(w, child);
+                    try f.node(w, child, false);
                 }
                 try w.writeAll(")");
             },
+        }
+    }
+
+    /// The terms of a sum, after `first` (cleared by the first term written).
+    fn sumTerms(f: Formatter, w: *std.Io.Writer, r: Range, first: *bool) std.Io.Writer.Error!void {
+        for (f.table.range(r)) |child| {
+            switch (f.table.nodes.items[@intFromEnum(child)]) {
+                .sum => |inner_range| try f.sumTerms(w, inner_range, first),
+                // Written first, combined (`sumLinear`).
+                .linear => {},
+                .scale => |s| if (!first.* and s.factor < 0) {
+                    try w.writeAll(" - ");
+                    if (s.factor == -1) try f.node(w, s.child, true) else {
+                        try w.print("({f} * ", .{rounded(-s.factor)});
+                        try f.node(w, s.child, true);
+                        try w.writeAll(")");
+                    }
+                } else {
+                    if (!first.*) try w.writeAll(" + ");
+                    try f.node(w, child, true);
+                    first.* = false;
+                },
+                else => {
+                    if (!first.*) try w.writeAll(" + ");
+                    try f.node(w, child, true);
+                    first.* = false;
+                },
+            }
+        }
+    }
+
+    /// The linear terms of a sum and its nested sums, added.
+    fn sumLinear(f: Formatter, r: Range, out: *Linear, any: *bool) void {
+        for (f.table.range(r)) |child| switch (f.table.nodes.items[@intFromEnum(child)]) {
+            .sum => |inner_range| f.sumLinear(inner_range, out, any),
+            .linear => |l| {
+                out.* = out.add(l);
+                any.* = true;
+            },
+            else => {},
+        };
+    }
+
+    /// A linear term of a sum: its percentage and length, each after ` + ` or ` - `
+    /// unless it opens the sum.
+    fn signedLinear(f: Formatter, w: *std.Io.Writer, l: Linear, first: bool) std.Io.Writer.Error!void {
+        const px = l.lengthPx(f.basis);
+        var opens = first;
+        if (l.percentage != 0) {
+            if (opens) try w.print("{f}%", .{rounded(l.percentage)}) else try w.print(" {s} {f}%", .{ if (l.percentage < 0) "-" else "+", rounded(@abs(l.percentage)) });
+            opens = false;
+        }
+        if (px != 0 or l.percentage == 0) {
+            if (opens) try w.print("{f}px", .{rounded(px)}) else try w.print(" {s} {f}px", .{ if (px < 0) "-" else "+", rounded(@abs(px)) });
         }
     }
 
@@ -792,6 +868,9 @@ const Parser = struct {
     }
 
     fn scaleLength(p: *Parser, v: Value, factor: f32) Error!Typed {
+        // A term added with `+` is scaled by 1: it stays the node it is (a scale node
+        // would print as `(min(…)) * 1`).
+        if (factor == 1) return .{ .length = v };
         return switch (v) {
             .linear => |l| .{ .length = .{ .linear = l.scale(factor) } },
             .node => |id| .{ .length = .{ .node = try p.table.add(p.allocator, .{ .scale = .{ .child = id, .factor = factor } }) } },
@@ -852,9 +931,25 @@ const Parser = struct {
             return .{ .angle = @max(args[0].angle, @min(args[1].angle, args[2].angle)) };
         }
         for (args) |arg| if (arg != .length) return error.Invalid;
-        // clamp(MIN, VAL, MAX) = max(MIN, min(VAL, MAX)); reuse min/max folding.
-        const inner = try p.minMax(.min, &.{ args[1], args[2] });
-        return p.minMax(.max, &.{ args[0], inner });
+        // Comparable without context (all linear in one unit): clamp(MIN, VAL, MAX) =
+        // max(MIN, min(VAL, MAX)) folds. Otherwise it stays a clamp() node, which
+        // serializes as one (CSS Values 4 §10.13, Chromium measured).
+        const comparable = blk: {
+            var unit: ?Linear.SoleUnit = null;
+            for (args) |arg| {
+                if (arg.length != .linear) break :blk false;
+                const u = arg.length.linear.soleUnit() orelse break :blk false;
+                if (arg.length.linear.isZero()) continue;
+                if (unit == null) unit = u else if (unit.? != u) break :blk false;
+            }
+            break :blk true;
+        };
+        if (comparable) {
+            const inner = try p.minMax(.min, &.{ args[1], args[2] });
+            return p.minMax(.max, &.{ args[0], inner });
+        }
+        const ids: [3]Id = .{ try p.node(args[0].length), try p.node(args[1].length), try p.node(args[2].length) };
+        return .{ .length = .{ .node = try p.table.add(p.allocator, .{ .clamp = ids }) } };
     }
 
     fn node(p: *Parser, v: Value) Error!Id {

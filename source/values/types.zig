@@ -1256,8 +1256,11 @@ pub const Gradient = struct {
         /// `to <side-or-corner>`; never both `none`.
         to: struct { x: Horizontal, y: Vertical },
     };
-    /// Along the gradient line; a percentage is a fraction of its length.
-    pub const Offset = union(enum) { px: f32, em: f32, rem: f32, percentage: f32 };
+    /// Along the gradient line; a percentage is a fraction of its length. A math
+    /// function that did not fold keeps its node (`em` / `rem` resolved where the layer
+    /// is painted or serialized; font-metric terms are rejected by the parser: the
+    /// definition is interned and shared, it has no element's metrics).
+    pub const Offset = union(enum) { px: f32, em: f32, rem: f32, percentage: f32, calc: Calc };
     /// A color stop, or a color hint (`color == null`, the position is set).
     pub const Stop = struct { color: ?Color, position: ?Offset };
 

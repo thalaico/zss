@@ -2607,15 +2607,16 @@ fn radialGradientHead(ctx: *Context) ?Head(types.Gradient.Radial) {
                 any = true;
                 continue;
             }
-            if (lengthPercentage(ctx, types.Gradient.Offset)) |first| {
-                if (radialLengthNegative(first)) return null;
-                if (lengthPercentage(ctx, types.Gradient.Offset)) |second| {
-                    if (radialLengthNegative(second)) return null;
+            if (radialLength(ctx)) |first_or_invalid| {
+                const first = first_or_invalid orelse return null;
+                if (radialLength(ctx)) |second_or_invalid| {
+                    const second = second_or_invalid orelse return null;
                     size = .{ .explicit = .{ first, second } };
                     lengths = 2;
                 } else {
                     // One value: a circle's radius, a length only.
                     if (first == .percentage) return null;
+                    if (first == .calc) if (ctx.env) |env| if (env.calc.hasPercentage(first.calc.id)) return null;
                     size = .{ .explicit = .{ first, first } };
                     lengths = 1;
                 }
@@ -2645,10 +2646,36 @@ fn Head(comptime T: type) type {
     return struct { value: T, given: bool };
 }
 
-fn radialLengthNegative(v: types.Gradient.Offset) bool {
-    return switch (v) {
-        inline else => |n| n < 0,
-    };
+/// A radial gradient's explicit size (`<length-percentage [0,∞]>`): null when there is
+/// none; null inside when it is a negative literal (invalid). A math function is clamped
+/// to 0 (CSS Values 4 §10.12): one that folded here at once, the rest where it is
+/// resolved.
+fn radialLength(ctx: *Context) ??types.Gradient.Offset {
+    const start = ctx.next() orelse return null;
+    const math = start.tag == .function;
+    ctx.resetPoint(start.index);
+    const v = gradientOffset(ctx) orelse return null;
+    switch (v) {
+        .calc => return v,
+        inline else => |n, tag| if (n < 0) {
+            if (!math) return @as(?types.Gradient.Offset, null);
+            return @unionInit(types.Gradient.Offset, @tagName(tag), 0);
+        },
+    }
+    return v;
+}
+
+/// A <length-percentage> of a gradient: a stop or hint position, or a radial size.
+/// A math function with font-metric terms (`ex`, `ch`, `cap`, `ic`, `lh`) is rejected:
+/// the interned definition has no element's font metrics to resolve them (not done).
+fn gradientOffset(ctx: *Context) ?types.Gradient.Offset {
+    const start = ctx.savePoint();
+    const v = lengthPercentage(ctx, types.Gradient.Offset) orelse return null;
+    if (v == .calc and v.calc.metrics != .none) {
+        ctx.resetPoint(start);
+        return null;
+    }
+    return v;
 }
 
 /// What comes before the color stops of a linear gradient, without the comma; `given`
@@ -2683,16 +2710,15 @@ fn linearGradientHead(ctx: *Context) ?Head(types.Gradient.Direction) {
 
 /// A <color-stop-list> to the end of the arguments; false when it is not one.
 fn gradientStops(ctx: *Context, allocator: Allocator, stops: *std.ArrayListUnmanaged(types.Gradient.Stop)) !bool {
-    const Gradient = types.Gradient;
     var last_is_hint = false;
     while (true) {
         if (color(ctx)) |stop_color| {
-            const first = lengthPercentage(ctx, Gradient.Offset);
-            const second = if (first != null) lengthPercentage(ctx, Gradient.Offset) else null;
+            const first = gradientOffset(ctx);
+            const second = if (first != null) gradientOffset(ctx) else null;
             try stops.append(allocator, .{ .color = stop_color, .position = first });
             if (second) |pos| try stops.append(allocator, .{ .color = stop_color, .position = pos });
             last_is_hint = false;
-        } else if (lengthPercentage(ctx, Gradient.Offset)) |hint| {
+        } else if (gradientOffset(ctx)) |hint| {
             // A hint stands between two color stops.
             if (stops.items.len == 0 or last_is_hint) return false;
             try stops.append(allocator, .{ .color = null, .position = hint });
