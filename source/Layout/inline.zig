@@ -3411,6 +3411,43 @@ const Lines = struct {
     }
 };
 
+/// The phantom line (CSS Inline 3 §2.3) of an IFC without visible content, placed in
+/// the space [left, right) the floats leave at its block offset (`bfc.zig`, once that
+/// resolves): its start (past `text-indent`) and its `text-align` shift, and with
+/// them the static positions of the out-of-flow boxes on it. It holds no content: its
+/// content ends at its start.
+pub fn placePhantomLine(ifc: *Ifc, subtree: Subtree.View, left: Unit, right: Unit, width: Unit) void {
+    if (ifc.line_boxes.items.len != 1) return;
+    const line = &ifc.line_boxes.items[0];
+    if (!line.phantom) return;
+    const x = left +| (if (ifc.first_formatted_line) ifc.text_indent.units(width) else 0);
+    const remaining = right -| x;
+    const shift: Unit = if (remaining <= 0) 0 else switch (ifc.text_align) {
+        .center, .@"-webkit-center" => @divFloor(remaining, 2),
+        .right, .end, .@"-webkit-right" => remaining,
+        else => 0,
+    };
+    // `finishLineBox`: an out-of-flow box met on the line is at the line's content
+    // end, aligned; a block-level one at the line's start.
+    const in_line = (x +| shift) -| (line.x_offset +| line.align_shift);
+    const next_line = x -| line.x_offset;
+    line.x_offset = x;
+    line.align_shift = shift;
+    if (in_line == 0 and next_line == 0) return;
+    const glyphs = ifc.glyphs.slice();
+    var j = line.elements[0];
+    while (j + 1 < line.elements[1]) : (j += 1) {
+        if (glyphs.items(.index)[j] != 0) continue;
+        j += 1;
+        const special = Ifc.Special.decode(glyphs.items(.index)[j]);
+        switch (@as(std.meta.Tag(BoxTreeManaged.SpecialGlyph), @enumFromInt(@intFromEnum(special.kind)))) {
+            .OutOfFlowInline => subtree.items(.offset)[@as(Subtree.Size, special.data)].x +|= in_line,
+            .OutOfFlowBlock => subtree.items(.offset)[@as(Subtree.Size, special.data)].x +|= next_line,
+            else => {},
+        }
+    }
+}
+
 /// Whether `line` has content for CSS Inline 3 §2.3: text or preserved
 /// white space left after line-start removal, an atomic inline, a tab, or
 /// an inline box with non-zero inline-axis margins, padding, or borders.

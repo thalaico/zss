@@ -57,6 +57,8 @@ const Exclusion = struct {
     right: Unit,
     top: Unit,
     bottom: Unit,
+    /// The float's box.
+    index: Subtree.Size,
 };
 
 const MarginStrut = flow.MarginStrut;
@@ -106,6 +108,11 @@ pub fn layoutBfc(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id,
 
 const Queued = struct { index: Subtree.Size, x0: Unit, width: Unit };
 
+/// An IFC without visible content (§9.2.2.1): its one line is a phantom (CSS Inline 3
+/// §2.3), placed beside the floats once its block offset resolves.
+/// `end`: the end of the block the IFC is in (the floats in it count).
+const Phantom = struct { index: Subtree.Size, ifc_id: BoxTree.InlineFormattingContext.Id, x0: Unit, width: Unit, end: Subtree.Size };
+
 const Pass = struct {
     layout: *Layout,
     subtree: Subtree.View,
@@ -121,6 +128,8 @@ const Pass = struct {
     /// Floats met while the block offset was unresolved (pending margins):
     /// they are placed where it resolves, as in Chromium.
     queued: std.ArrayListUnmanaged(Queued) = .empty,
+    /// IFCs without visible content whose line is not placed yet.
+    phantoms: std.ArrayListUnmanaged(Phantom) = .empty,
     /// The bottom of the last in-flow content.
     y: Unit = 0,
     strut: MarginStrut = .{},
@@ -138,6 +147,7 @@ const Pass = struct {
         pass.pending.deinit(allocator);
         pass.line_floats.deinit(allocator);
         pass.queued.deinit(allocator);
+        pass.phantoms.deinit(allocator);
     }
 
     fn top(pass: *Pass, index: Subtree.Size) *Unit {
@@ -154,6 +164,37 @@ const Pass = struct {
         pass.strut = .{};
         for (pass.queued.items) |q| try pass.placeFloat(q.index, q.x0, q.width);
         pass.queued.clearRetainingCapacity();
+        pass.placePhantoms();
+    }
+
+    /// The phantom lines whose IFC's top is resolved, in the space the floats leave
+    /// there: the floats met while it was unresolved are placed by then, those after
+    /// it in tree order in the block it is in too, not those after that block
+    /// (Chromium measured on fresh layouts: an empty line before a sibling float that
+    /// fills the width is past the float; a float after the block does not move it). Not followed: the static
+    /// position of an out-of-flow box on the line before a float in the same IFC moves
+    /// with the line (Chromium keeps it where the float was not yet placed).
+    fn placePhantoms(pass: *Pass) void {
+        var kept: usize = 0;
+        for (pass.phantoms.items) |ph| {
+            const y = pass.top(ph.index).*;
+            if (y == unresolved) {
+                pass.phantoms.items[kept] = ph;
+                kept += 1;
+                continue;
+            }
+            var left = ph.x0;
+            var right = ph.x0 +| ph.width;
+            for (pass.exclusions.items) |e| {
+                if (e.index >= ph.end or e.bottom <= y or e.top > y) continue;
+                switch (e.side) {
+                    .left => left = @max(left, e.right),
+                    .right => right = @min(right, e.left),
+                }
+            }
+            inline_layout.placePhantomLine(pass.layout.box_tree.ptr.getIfc(ph.ifc_id), pass.subtree, left -| ph.x0, right -| ph.x0, ph.width);
+        }
+        pass.phantoms.shrinkRetainingCapacity(kept);
     }
 
     /// The lowest bottom of the floats `clear` applies to.
@@ -209,7 +250,7 @@ const Pass = struct {
         while (child < end) : (child += skips[child]) {
             if (subtree.items(.out_of_flow)[child]) continue;
             switch (subtree.items(.type)[child]) {
-                .ifc_container => |ifc_id| try pass.inlineContent(child, ifc_id, x0, width),
+                .ifc_container => |ifc_id| try pass.inlineContent(child, ifc_id, x0, width, end),
                 .subtree_proxy => {
                     try pass.resolve();
                     pass.top(child).* = pass.y;
@@ -234,7 +275,7 @@ const Pass = struct {
             subtree.items(.overflow)[index].scrollContainer() or table.isTable(pass.layout, pass.subtree_id, index);
     }
 
-    fn inlineContent(pass: *Pass, index: Subtree.Size, ifc_id: BoxTree.InlineFormattingContext.Id, x0: Unit, width: Unit) !void {
+    fn inlineContent(pass: *Pass, index: Subtree.Size, ifc_id: BoxTree.InlineFormattingContext.Id, x0: Unit, width: Unit, end: Subtree.Size) !void {
         const ifc = pass.layout.box_tree.ptr.getIfc(ifc_id);
         const bo = &pass.subtree.items(.box_offsets)[index];
         if (!ifc.has_visible_content) {
@@ -244,6 +285,7 @@ const Pass = struct {
             // out-of-flow box) — is where they resolve, not the position
             // before them.
             try pass.pending.append(pass.layout.allocator, index);
+            try pass.phantoms.append(pass.layout.allocator, .{ .index = index, .ifc_id = ifc_id, .x0 = x0, .width = width, .end = end });
             // Its floats are placed as floats between blocks are.
             if (ifc.has_floats) {
                 var it = FloatGlyphs{ .ifc = ifc };
@@ -593,7 +635,7 @@ const Pass = struct {
             .left => opp.left,
             .right => opp.right -| outer_w,
         };
-        try pass.exclusions.append(pass.layout.allocator, .{ .side = side, .left = x, .right = x +| outer_w, .top = y, .bottom = y +| outer_h });
+        try pass.exclusions.append(pass.layout.allocator, .{ .side = side, .left = x, .right = x +| outer_w, .top = y, .bottom = y +| outer_h, .index = index });
         pass.float_top = y;
         subtree.items(.offset)[index].x = x - x0;
         pass.top(index).* = y + m[0];
