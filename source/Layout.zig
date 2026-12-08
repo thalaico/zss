@@ -49,6 +49,13 @@ reuse_state: reuse.State = .{},
 /// (`coversAscii`), by font: text such a face covers needs no per-character face
 /// lookup.
 ascii_cover: std.AutoHashMapUnmanaged(*const anyopaque, bool) = .empty,
+/// The intrinsic inline sizes of grid containers computed during the outermost
+/// intrinsic measurement now running (`grid.intrinsicInlineSizes`; emptied when it
+/// ends): a grid's sizes are asked for several times per measurement of its parent
+/// — the min-content and max-content column passes, the contribution and the
+/// content-based minimum —, which nested grids made exponential in their depth.
+grid_intrinsic_cache: std.AutoHashMapUnmanaged(BoxGen.GridContainerKey, @import("Layout/intrinsic.zig").Sizes) = .empty,
+grid_intrinsic_depth: u32 = 0,
 
 /// Whether `font` has a glyph for each of U+0020..U+007E (cached for the layout).
 
@@ -178,6 +185,7 @@ pub fn deinit(layout: *Layout) void {
     layout.node_stack.deinit(layout.allocator);
     layout.contents_levels.deinit(layout.allocator);
     layout.ascii_cover.deinit(layout.allocator);
+    layout.grid_intrinsic_cache.deinit(layout.allocator);
     layout.box_gen.deinit();
 }
 

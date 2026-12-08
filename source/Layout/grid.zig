@@ -491,10 +491,21 @@ pub fn intrinsicInlineSizes(
     skip: Subtree.Size,
     info: *const GridContainerInfo,
 ) intrinsic.Sizes {
+    // Within one outermost measurement nothing is laid out, so a grid's sizes stay
+    // what they were the first time (`Layout.grid_intrinsic_cache`).
+    const key: BoxGen.GridContainerKey = .{ .subtree_id = subtree_id, .block_idx = index };
+    if (layout.grid_intrinsic_cache.get(key)) |sizes| return sizes;
+    layout.grid_intrinsic_depth += 1;
+    defer {
+        layout.grid_intrinsic_depth -= 1;
+        if (layout.grid_intrinsic_depth == 0) layout.grid_intrinsic_cache.clearRetainingCapacity();
+    }
     var arena_state = std.heap.ArenaAllocator.init(layout.allocator);
     defer arena_state.deinit();
     var g: Grid = .{ .layout = layout, .arena = arena_state.allocator(), .subtree = subtree, .subtree_id = subtree_id, .index = index, .info = info };
-    return intrinsicInner(&g, skip) catch .{ .min = 0, .max = 0 };
+    const sizes = intrinsicInner(&g, skip) catch return .{ .min = 0, .max = 0 };
+    layout.grid_intrinsic_cache.put(layout.allocator, key, sizes) catch {};
+    return sizes;
 }
 
 fn intrinsicInner(g: *Grid, skip: Subtree.Size) !intrinsic.Sizes {
