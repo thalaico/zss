@@ -459,6 +459,11 @@ pub const IntrinsicFlags = struct {
         replaced: bool = false,
         /// `margin-top` / `margin-bottom: auto` (a flex item's absorb free space,
         /// CSS Flexbox §8.1; zero elsewhere).
+        /// A padding or margin, in either axis, is a percentage or a math function: of
+        /// the containing block's width, resolved anew when the box is laid out in
+        /// another one (`Layout/relayout.zig` `resolvePercentEdges`), and zero in its
+        /// intrinsic contributions (CSS Sizing 3 §5.2.1c).
+        percent_edges: bool = false,
         margin_top_auto: bool = false,
         margin_bottom_auto: bool = false,
         /// Set when the block size is ratio-dependent (CSS Sizing 4 §4.2).

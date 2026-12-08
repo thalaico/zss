@@ -352,6 +352,9 @@ fn collectItems(f: *Flex, skip: Subtree.Size) !void {
         // An auto margin is zero until alignment gives it free space (§9.5 step 12,
         // §9.6 step 13); an earlier layout may have left its share in it.
         if (item.is_block) {
+            // §4.2: percentage margins and padding of an item are of the container's
+            // content box (the width it was generated in may be another).
+            relayout.resolvePercentEdges(f.layout, subtree, child, f.width);
             const flags = subtree.items(.intrinsic)[child];
             // CSS Sizing 3 §3.2: keywords of `min-width` / `max-width` in the space
             // the item has, the container's content box.

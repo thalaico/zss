@@ -358,7 +358,7 @@ fn layoutGridInner(
                     relayout.resizeItem(layout, subtree, subtree_id, box, relayout.clampBorderInlineSize(subtree, box, item_flags.ratio.inlineSize(height, edges_w, edges_h) +| edges_w));
                     relayout.setContentHeight(subtree, box, height);
                     const column_area = areaExtent(&g, .column, columns, column_positions, item.column);
-                    offsets[box].x = column_area.start +| alignInColumns(subtree, box, column_area.size, inline_align);
+                    offsets[box].x = column_area.start +| alignInColumns(layout, subtree, box, column_area.size, inline_align);
                 }
                 relayout.contentHeightBecameDefinite(layout, subtree, subtree_id, box);
             } else if (limits_changed) {
@@ -428,7 +428,7 @@ fn layoutGridInner(
             relayout.resizeItem(layout, subtree, subtree_id, box, relayout.clampBorderInlineSize(subtree, box, f.ratio.inlineSize(height, edges_w, bo.border_size.h -| bo.content_size.h) +| edges_w));
             relayout.setContentHeight(subtree, box, height);
             const column_area = areaExtent(&g, .column, columns, column_positions, item.column);
-            offsets[box].x = column_area.start +| alignInColumns(subtree, box, column_area.size, selfAlignment(layout, subtree, box, f.justify_self.resolve(info.justify_items), .inline_axis));
+            offsets[box].x = column_area.start +| alignInColumns(layout, subtree, box, column_area.size, selfAlignment(layout, subtree, box, f.justify_self.resolve(info.justify_items), .inline_axis));
             continue;
         }
         // A box with a preferred aspect ratio that `align-self: stretch` stretches
@@ -1126,12 +1126,16 @@ fn contribution(g: *const Grid, item: *const Item, axis: Axis, tracks: []const T
                 const flags = subtree.items(.intrinsic)[box];
                 const margins = subtree.items(.specified_margins)[box];
                 const margin_sum: Unit = margins[0] +| margins[1];
-                const edges = bo.border_size.w -| bo.content_size.w;
+                // A percentage padding is zero here (CSS Sizing 3 §5.2.1c): the item's
+                // area, its containing block, is what the tracks are being sized for.
+                const edges = relayout.contributionInlineEdges(g.layout, subtree, box) orelse bo.border_size.w -| bo.content_size.w;
                 var sizes = intrinsic.blockBorderBoxSizes(g.layout, subtree, g.subtree_id, box);
                 if (flags.width != .fixed) {
                     sizes.min = relayout.clampBorderInlineSize(subtree, box, sizes.min);
                     sizes.max = relayout.clampBorderInlineSize(subtree, box, sizes.max);
                 }
+                // (After the limits, which hold for the used edges.)
+                sizes = intrinsic.withoutPercentPadding(g.layout, subtree, box, sizes);
                 var result: Contribution = .{ .min_content = sizes.min +| margin_sum, .max_content = sizes.max +| margin_sum };
                 result.minimum = if (flags.width == .fixed)
                     // A definite preferred size: the min-content contribution.
@@ -1143,7 +1147,9 @@ fn contribution(g: *const Grid, item: *const Item, axis: Axis, tracks: []const T
                 else blk: {
                     // The content size suggestion, clamped by `max-width` and, where
                     // every spanned track has a fixed max, by what fits the area.
-                    var content = relayout.clampBorderInlineSize(subtree, box, intrinsic.contentBorderBoxSizes(g.layout, subtree, g.subtree_id, box).min);
+                    const content_sizes = intrinsic.contentBorderBoxSizes(g.layout, subtree, g.subtree_id, box);
+                    const clamped = relayout.clampBorderInlineSize(subtree, box, content_sizes.min);
+                    var content = intrinsic.withoutPercentPadding(g.layout, subtree, box, .{ .min = clamped, .max = clamped }).min;
                     if (fixed_max) |sum| {
                         const area = sum +| guttersIn(g, axis, tracks, first, first + spanned.len);
                         content = @min(content, @max(edges, area -| margin_sum));
@@ -1864,15 +1870,14 @@ fn justifyItem(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id, c
         }
         return 0;
     }
-    const specified = subtree.items(.specified_margins)[child];
     const margin_left: Unit = if (flags.margin_start_auto) 0 else subtree.items(.box_offsets)[child].border_pos.x;
-    const margin_right = specified[1];
+    const margin_right = relayout.endMargin(layout, subtree, child, cell_width);
     if (flags.width == .auto) {
         const available = @max(0, cell_width -| margin_left -| margin_right);
         const sizes = intrinsic.blockBorderBoxSizes(layout, subtree, subtree_id, child);
         relayout.resizeItem(layout, subtree, subtree_id, child, relayout.clampBorderInlineSize(subtree, child, @min(@max(sizes.min, available), sizes.max)));
     }
-    return alignInColumns(subtree, child, cell_width, self_align);
+    return alignInColumns(layout, subtree, child, cell_width, self_align);
 }
 
 /// A size of an item that depends on its grid area, the item's containing block
@@ -1935,11 +1940,11 @@ fn resolvePercentInlineLimits(g: *const Grid, box: Subtree.Size, area_width: Uni
 /// The offset of item `child`, at its used width, from the start of its `cell_width`
 /// wide grid area in the inline axis: auto margins take the positive free space
 /// (§10.2, written to the item), else `self_align` places the margin box.
-fn alignInColumns(subtree: Subtree.View, child: Subtree.Size, cell_width: Unit, self_align: SelfAlignment) Unit {
+fn alignInColumns(layout: *Layout, subtree: Subtree.View, child: Subtree.Size, cell_width: Unit, self_align: SelfAlignment) Unit {
     const flags = subtree.items(.intrinsic)[child];
     const auto_margins = flags.margin_start_auto or flags.margin_end_auto;
     const margin_left: Unit = if (flags.margin_start_auto) 0 else subtree.items(.box_offsets)[child].border_pos.x;
-    const margin_right = subtree.items(.specified_margins)[child][1];
+    const margin_right = relayout.endMargin(layout, subtree, child, cell_width);
     const free = cell_width -| margin_left -| subtree.items(.box_offsets)[child].border_size.w -| margin_right;
     if (auto_margins) {
         const positive = @max(0, free);

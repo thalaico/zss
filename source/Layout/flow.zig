@@ -505,6 +505,20 @@ pub fn settleRatioBlockSize(sizes: *BlockUsedSizes) void {
     ));
 }
 
+/// Whether a padding or margin of the box depends on its containing block's width
+/// (a percentage, or a math function, which may hold one).
+fn hasPercentEdges(specified: BlockComputedSizes) bool {
+    const h = specified.horizontal_edges;
+    const v = specified.vertical_edges;
+    inline for (.{ h.padding_left, h.padding_right, v.padding_top, v.padding_bottom }) |p| {
+        if (p == .percentage or p == .calc) return true;
+    }
+    inline for (.{ h.margin_left, h.margin_right, v.margin_top, v.margin_bottom }) |m| {
+        if (m == .percentage or m == .calc) return true;
+    }
+    return false;
+}
+
 /// The block margins that count as zero in a stretch fit (CSS Sizing 3 §4.2).
 pub const StretchMargins = struct { start: bool = false, end: bool = false };
 
@@ -553,6 +567,7 @@ pub fn solveAllSizesIn(
     sizes.was_auto_inline_size = false;
     sizes.scrollbar_gutters = .{ 0, 0 };
     sizes.intrinsic = intrinsicFlags(computer.env, specified_sizes);
+    sizes.intrinsic.percent_edges = hasPercentEdges(specified_sizes);
     setContainment(computer, &sizes.intrinsic);
     setContentAlignment(computer, &sizes.intrinsic);
     sizes.percent_width = percentWidth(computer.env, specified_sizes);

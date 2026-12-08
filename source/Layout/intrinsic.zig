@@ -46,6 +46,7 @@ const Layout = zss.Layout;
 const table = @import("./table.zig");
 const sizing = @import("./sizing.zig");
 const solve = @import("./solve.zig");
+const relayout = @import("./relayout.zig");
 
 /// The min- / max-content inline sizes of the content box of a box with size
 /// containment on the inline axis, whose subtree ends before `end`: its explicit
@@ -74,12 +75,30 @@ pub const Sizes = struct {
 /// containing block: border box (or content-based size) plus non-auto
 /// inline margins.
 pub fn blockContribution(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id, index: Subtree.Size) Sizes {
-    var sizes = blockBorderBoxSizes(layout, subtree, subtree_id, index);
+    var sizes = withoutPercentPadding(layout, subtree, index, blockBorderBoxSizes(layout, subtree, subtree_id, index));
     const margins = subtree.items(.specified_margins)[index];
     const margin_sum: Unit = margins[0] +| margins[1];
     sizes.min +|= margin_sum;
     sizes.max +|= margin_sum;
     return sizes;
+}
+
+/// The border-box `sizes` of block `index` as it contributes them to its container:
+/// a percentage padding counts as zero (CSS Sizing 3 §5.2.1c; it resolves against the
+/// container's width once that is known, `relayout.resolvePercentEdges`). A fixed
+/// `box-sizing: border-box` width is the contribution, unless the borders and the
+/// padding without its percentages are wider.
+pub fn withoutPercentPadding(layout: *Layout, subtree: Subtree.View, index: Subtree.Size, sizes: Sizes) Sizes {
+    if (subtree.items(.type)[index] != .block) return sizes;
+    const edges = relayout.contributionInlineEdges(layout, subtree, index) orelse return sizes;
+    const flags = subtree.items(.intrinsic)[index];
+    if (flags.border_box and flags.width == .fixed and !flags.own_width_auto) {
+        const w = relayout.borderBoxFixedWidth(layout, subtree, index, edges) orelse return sizes;
+        return .{ .min = w, .max = w };
+    }
+    const bo = subtree.items(.box_offsets)[index];
+    const extra = @max(0, (bo.border_size.w -| bo.content_size.w) -| edges);
+    return .{ .min = @max(0, sizes.min -| extra), .max = @max(0, sizes.max -| extra) };
 }
 
 /// Min/max-content border-box inline size of block `index`.
