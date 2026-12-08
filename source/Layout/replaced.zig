@@ -141,6 +141,7 @@ pub fn applyNaturalSize(env: *const zss.Environment, node: NodeId, sizes: *Block
             w = if (ratio) |r| nh * r else default_width_px * upp;
         } else if (ratio) |r| {
             w = if (stretch_width) |sw| @floatFromInt(@max(0, sw)) else default_width_px * upp;
+            sizes.intrinsic.width_fills_cb = stretch_width != null;
             h = w / r;
         } else {
             w = default_width_px * upp;
@@ -205,6 +206,8 @@ pub fn applyNaturalSize(env: *const zss.Environment, node: NodeId, sizes: *Block
     if (width_auto) {
         sizes.setValue(.inline_size, zss.math.unitsFromFloat(@round(w)));
         sizes.was_auto_inline_size = false;
+        // (A content keyword is sized as `auto` here, and is not `auto`.)
+        sizes.intrinsic.own_width_auto = sizes.intrinsic.width == .auto;
         // The width is the element's own, not the containing block's: its
         // intrinsic contributions are that width.
         sizes.intrinsic.width = .fixed;
@@ -212,6 +215,7 @@ pub fn applyNaturalSize(env: *const zss.Environment, node: NodeId, sizes: *Block
     if (height_auto) {
         sizes.setValue(.block_size, zss.math.unitsFromFloat(@round(h)));
         sizes.intrinsic.height_auto = false;
+        sizes.intrinsic.own_height_auto = true;
         sizes.intrinsic.height_percentage = null;
     }
 }

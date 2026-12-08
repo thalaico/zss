@@ -241,12 +241,14 @@ pub fn applyIntrinsicSizes(layout: *Layout, node: NodeId, sizes: *BlockUsedSizes
             const edges = if (border_box) sizes.border_inline_start +| sizes.border_inline_end +| sizes.padding_inline_start +| sizes.padding_inline_end else 0;
             sizes.setValue(.inline_size, @max(0, toggle -| edges));
             sizes.was_auto_inline_size = false;
+            sizes.intrinsic.own_width_auto = sizes.intrinsic.width == .auto;
             sizes.intrinsic.width = .fixed;
         }
         if (sizes.get(.block_size) == null) {
             const edges = if (border_box) sizes.border_block_start +| sizes.border_block_end +| sizes.padding_block_start +| sizes.padding_block_end else 0;
             sizes.setValue(.block_size, @max(0, toggle -| edges));
             sizes.intrinsic.height_auto = false;
+            sizes.intrinsic.own_height_auto = true;
             sizes.intrinsic.height_percentage = null;
         }
         return;
@@ -312,11 +314,17 @@ pub fn applyIntrinsicSizes(layout: *Layout, node: NodeId, sizes: *BlockUsedSizes
     if (sizes.get(.inline_size) == null or sizes.was_auto_inline_size) {
         sizes.setValue(.inline_size, solve.positiveLength(.px, width_px));
         sizes.was_auto_inline_size = false;
+        // (A content keyword is sized as `auto` here, and is not `auto`.)
+        sizes.intrinsic.own_width_auto = sizes.intrinsic.width == .auto;
         sizes.intrinsic.width = .fixed;
+        // As a replaced element's natural width (set before `flow.solveSizes` records
+        // it): the width the box was given, read by flex sizing (§4.5).
+        sizes.intrinsic.specified_inline_size = solve.clampSize(solve.positiveLength(.px, width_px), sizes.min_inline_size, sizes.max_inline_size);
     }
     if (sizes.get(.block_size) == null) {
         sizes.setValue(.block_size, solve.positiveLength(.px, height_px));
         sizes.intrinsic.height_auto = false;
+        sizes.intrinsic.own_height_auto = true;
         sizes.intrinsic.height_percentage = null;
     }
 }

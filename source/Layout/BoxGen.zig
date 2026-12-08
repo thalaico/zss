@@ -834,7 +834,7 @@ pub fn registerFloatLeaf(box_gen: *BoxGen) void {
 fn fitContentWidth(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id, index: Subtree.Size, skip: Subtree.Size, sizes: *BlockUsedSizes, available: math.Unit) void {
     // (The box's flags reach the subtree when it is finished: inline-size
     // containment is read from `sizes`.)
-    const content: intrinsic.Sizes = if (sizes.intrinsic.contain != .normal) intrinsic.containedSizes(layout, subtree, subtree_id, index, index + skip, sizes.intrinsic) else intrinsic.contentBoxSizes(layout, subtree, subtree_id, index, skip);
+    const content: intrinsic.Sizes = if (sizes.intrinsic.contain != .normal) intrinsic.containedSizes(layout, subtree, subtree_id, index, index + skip, sizes.intrinsic) else intrinsic.contentBoxSizesOfHeight(layout, subtree, subtree_id, index, skip, sizes.get(.block_size));
     // CSS Sizing 3 §3.2: `min-content` / `max-content` take that size; `auto` and
     // `fit-content` are the shrink-to-fit width. (`setValue` clamps: the limits
     // that are keywords come with `sizing.settleInline`.)
@@ -965,7 +965,7 @@ pub fn popFlowBlock(
             // are; `aw` is the width its content was generated at. `min-content` /
             // `max-content` take that size (CSS Sizing 3 §3.2).
             const available = block_info.stf_available orelse break :blk flow.solveUsedWidth(aw, block_info.sizes.min_inline_size, block_info.sizes.max_inline_size);
-            const content: intrinsic.Sizes = if (block_info.sizes.intrinsic.contain != .normal) intrinsic.containedSizes(layout, subtree, box_gen.currentSubtree(), block.index, block.index + block.skip, block_info.sizes.intrinsic) else intrinsic.contentBoxSizes(layout, subtree, box_gen.currentSubtree(), block.index, block.skip);
+            const content: intrinsic.Sizes = if (block_info.sizes.intrinsic.contain != .normal) intrinsic.containedSizes(layout, subtree, box_gen.currentSubtree(), block.index, block.index + block.skip, block_info.sizes.intrinsic) else intrinsic.contentBoxSizesOfHeight(layout, subtree, box_gen.currentSubtree(), block.index, block.skip, block_info.sizes.get(.block_size));
             const fit = switch (block_info.sizes.intrinsic.width) {
                 .min_content => content.min,
                 .max_content => content.max,

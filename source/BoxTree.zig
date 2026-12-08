@@ -444,6 +444,16 @@ pub const IntrinsicFlags = struct {
         /// A replaced element whose `auto` height is its used width through its
         /// natural ratio (CSS 2.1 §10.6.2): a new width gives a new height.
         replaced_auto_height: bool = false,
+        /// The computed `width` / `height` is `auto` and box generation filled it in
+        /// with the element's own size (a replaced element, CSS 2.1 §10.3.2 / §10.6.2;
+        /// a form control): `width` / `height_auto` say a fixed size, but as a flex
+        /// item the box is stretched (CSS Flexbox §9.4 step 11, Chromium measured).
+        own_width_auto: bool = false,
+        own_height_auto: bool = false,
+        /// That width is the containing block's less margins, borders and padding: a
+        /// replaced element with a ratio and no natural size (CSS 2.1 §10.3.2's
+        /// suggestion, Chromium's). A new containing block width gives a new one.
+        width_fills_cb: bool = false,
         /// The box of a replaced element: never self-collapsing (CSS 2.1 §8.3.1 is
         /// about block containers; Chromium measured).
         replaced: bool = false,
@@ -568,6 +578,14 @@ pub const IntrinsicFlags = struct {
         /// §10.6.4). A content keyword is sized like `auto` and never stretched.
         pub fn stretchesBlock(self: IntrinsicFlags) bool {
             return self.height_auto and !self.height_keyword.intrinsic();
+        }
+
+        /// `align-self: stretch` applies to the block axis of a flex item: an `auto`
+        /// height, also one box generation gave the element's own size
+        /// (`own_height_auto`). (Not for an absolutely positioned replaced box: CSS
+        /// 2.1 §10.6.5 sizes it by §10.6.2, `stretchesBlock`.)
+        pub fn stretchesBlockAsItem(self: IntrinsicFlags) bool {
+            return (self.height_auto or self.own_height_auto) and !self.height_keyword.intrinsic();
         }
 
         /// Any sizing property of the inline axis holds a `<box-size>` keyword.

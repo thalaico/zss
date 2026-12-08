@@ -408,7 +408,7 @@ fn layoutGridInner(
         // `normal` behaves as `stretch` for a non-replaced item with an auto height:
         // the area's height minus the item's margins.
         // (A content keyword of `height` is sized as `auto` and is not stretched.)
-        if (subtree.items(.type)[box] != .block or !subtree.items(.intrinsic)[box].stretchesBlock()) continue;
+        if (subtree.items(.type)[box] != .block or !subtree.items(.intrinsic)[box].stretchesBlockAsItem()) continue;
         const target = area.size -| bo.border_pos.y -| subtree.items(.margins)[box].bottom -| (bo.border_size.h -| bo.content_size.h);
         const stretched = solve.clampSize(@max(0, target), subtree.items(.min_block_size)[box], subtree.items(.max_block_size)[box]);
         // The stretched height is definite (§6.2): percentage heights in the item
@@ -435,14 +435,19 @@ fn layoutGridInner(
         // (not `normal`) and whose width is automatic with `justify-self: normal`
         // takes its width from the stretched height (CSS Sizing 4 §4.2: the height
         // is definite, the inline axis ratio-dependent), as Chromium does.
+        // (A replaced element's or form control's own width is automatic too, and its
+        // natural ratio counts: Chromium measured, a 40×20 image stretched to 100px is
+        // 200px wide.)
         const item_flags = subtree.items(.intrinsic)[box];
-        if (item_flags.ratio.value != 0 and item_flags.width == .auto and
+        if ((item_flags.width == .auto or (item_flags.width == .fixed and item_flags.own_width_auto)) and
             subtree.items(.align_self)[box].resolve(info.align_items) == .stretch and
             item_flags.justify_self.resolve(info.justify_items) == .normal)
         {
-            const edges_w = bo.border_size.w -| bo.content_size.w;
-            const edges_h = bo.border_size.h -| bo.content_size.h;
-            relayout.resizeItem(layout, subtree, subtree_id, box, item_flags.ratio.inlineSize(@max(0, target), edges_w, edges_h) +| edges_w);
+            const height = box_offsets[box].content_size.h;
+            if (@import("flex.zig").stretchedRatioWidth(layout, subtree, box, box_offsets[box].border_size.h)) |w| {
+                relayout.resizeItem(layout, subtree, subtree_id, box, w);
+                relayout.setContentHeight(subtree, box, height);
+            }
         }
     }
 
@@ -1812,6 +1817,11 @@ const SelfAlignment = enum { stretch, start, center, end };
 /// Grid 2 §6.2). `normal` is `stretch`, except in the block axis for a box whose
 /// height its preferred aspect ratio gives (CSS Sizing 4 §4.2) and for a replaced
 /// element, which behave as `start`. Baseline alignment is not built: `start`.
+fn isReplacedBox(layout: *Layout, subtree: Subtree.View, box: Subtree.Size) bool {
+    const node = subtree.items(.node)[box] orelse return false;
+    return layout.inputs.env.getNodeProperty(.replaced, node) == .object;
+}
+
 fn selfAlignment(layout: *Layout, subtree: Subtree.View, item: Subtree.Size, value: types.AlignItems, axis: enum { inline_axis, block }) SelfAlignment {
     return switch (value) {
         .stretch => .stretch,
@@ -1842,7 +1852,18 @@ fn justifyItem(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id, c
     const auto_margins = flags.margin_start_auto or flags.margin_end_auto;
     const self_align = selfAlignment(layout, subtree, child, flags.justify_self.resolve(justify_items), .inline_axis);
     // Box Alignment 3 §6.1: `stretch` stretches a box only if neither margin is auto.
-    if (self_align == .stretch and !auto_margins) return 0;
+    if (self_align == .stretch and !auto_margins) {
+        // A form control's own width is its `auto` one, and it is not replaced: it
+        // is stretched (Chromium measured: an `input` fills a 400px column). The
+        // used end margin took the space it left: the specified one again.
+        if (flags.own_width_auto and !isReplacedBox(layout, subtree, child)) {
+            const specified = subtree.items(.specified_margins)[child];
+            subtree.items(.margins)[child].right = specified[1];
+            const start = subtree.items(.box_offsets)[child].border_pos.x;
+            relayout.resizeItem(layout, subtree, subtree_id, child, relayout.clampBorderInlineSize(subtree, child, @max(0, cell_width -| start -| specified[1])));
+        }
+        return 0;
+    }
     const specified = subtree.items(.specified_margins)[child];
     const margin_left: Unit = if (flags.margin_start_auto) 0 else subtree.items(.box_offsets)[child].border_pos.x;
     const margin_right = specified[1];

@@ -586,7 +586,10 @@ fn flexBaseSize(f: *Flex, item: *Item) Unit {
             }
         } else switch (flags.width) {
             .auto => {},
-            .fixed => if (flags.specified_inline_size >= 0) {
+            // A width box generation gave a replaced element or a form control is its
+            // `auto` one: the basis is `content` (§9.2 step 3B with a stretched cross
+            // size, else its max-content size, that width).
+            .fixed => if (flags.specified_inline_size >= 0 and !flags.own_width_auto) {
                 item.basis_definite = true;
                 return flags.specified_inline_size +| item.edges -| @min(gutters, flags.specified_inline_size);
             },
@@ -641,16 +644,46 @@ fn contentMainSize(f: *Flex, item: *Item, explicit_content: bool) Unit {
 fn ratioBaseSize(f: *Flex, item: *const Item) ?Unit {
     if (f.column or f.multi_line or !item.is_block) return null;
     const cross = f.height orelse return null;
-    const subtree = f.subtree;
-    const flags = subtree.items(.intrinsic)[item.box];
-    if (flags.ratio.value == 0 or flags.width != .auto or !flags.stretchesBlock()) return null;
     if (item.alignment != .stretch or item.auto_cross[0] or item.auto_cross[1]) return null;
-    const bo = subtree.items(.box_offsets)[item.box];
+    return stretchedRatioWidth(f.layout, f.subtree, item.box, cross -| item.marginsCross());
+}
+
+/// The border-box width of block `box` stretched to the border-box height
+/// `outer_h` (its margins taken off), through its preferred aspect ratio: null
+/// when its width is not `auto`, its height is not stretched or it has no ratio.
+pub fn stretchedRatioWidth(layout: *Layout, subtree: Subtree.View, box: Subtree.Size, outer_h: Unit) ?Unit {
+    const flags = subtree.items(.intrinsic)[box];
+    if (!(flags.width == .auto or (flags.width == .fixed and flags.own_width_auto)) or !flags.stretchesBlockAsItem()) return null;
+    const bo = subtree.items(.box_offsets)[box];
     const edges_w = bo.border_size.w -| bo.content_size.w;
     const edges_h = bo.border_size.h -| bo.content_size.h;
-    const content_h = @max(0, cross -| item.marginsCross() -| edges_h);
-    const clamped = solve.clampSize(content_h, subtree.items(.min_block_size)[item.box], subtree.items(.max_block_size)[item.box]);
-    return flags.ratio.inlineSize(clamped, edges_w, edges_h) +| edges_w;
+    const content_h = @max(0, outer_h -| edges_h);
+    const clamped = solve.clampSize(content_h, subtree.items(.min_block_size)[box], subtree.items(.max_block_size)[box]);
+    if (flags.ratio.value != 0) return flags.ratio.inlineSize(clamped, edges_w, edges_h) +| edges_w;
+    // A replaced element's natural ratio (`flags.ratio` holds only one that differs
+    // from it): of the content box, floored to the layout unit (Blink, measured:
+    // 100px through 16:9 is 177.765625).
+    const node = subtree.items(.node)[box] orelse return null;
+    if (layout.inputs.env.getNodeProperty(.replaced, node) != .object) return null;
+    const r = replaced_layout.natural(layout.inputs.env, node, flags).ratio orelse return null;
+    return zss.math.unitsFromFloat(@floor(@as(f32, @floatFromInt(clamped)) * r)) +| edges_w;
+}
+
+/// §9.9.1 with §9.8: the max-content contribution of item `child` of the
+/// single-line row flex container `container`, whose content height is definite
+/// (`content_h`), when it is stretched to it: that height through the item's
+/// ratio, with its inline margins (Chromium measured: an `inline-flex` 100px high
+/// around a 40×20 image is 200px wide). Null for any other item.
+pub fn stretchedItemContribution(layout: *Layout, subtree: Subtree.View, child: Subtree.Size, info: *const FlexContainerInfo, content_h: Unit) ?Unit {
+    if (info.isColumn() or info.wrap != .nowrap) return null;
+    if (subtree.items(.type)[child] != .block) return null;
+    const flags = subtree.items(.intrinsic)[child];
+    if (flags.margin_top_auto or flags.margin_bottom_auto) return null;
+    if (itemAlignment(subtree.items(.align_self)[child], info.align_items, false) != .stretch) return null;
+    const margins = subtree.items(.specified_margins)[child];
+    const m = subtree.items(.margins)[child];
+    const w = stretchedRatioWidth(layout, subtree, child, content_h -| m.top -| m.bottom) orelse return null;
+    return w +| margins[0] +| margins[1];
 }
 
 /// The border-box height block `box` has with `height: auto`, at its width. The
@@ -666,14 +699,11 @@ fn measureAutoHeight(f: *Flex, box: Subtree.Size) Unit {
 }
 
 /// Whether the computed `width` of block `box` is `auto`. Box generation gives a
-/// replaced element with an `auto` width its natural one, as a fixed width.
+/// replaced element or a form control with an `auto` width its own, as a fixed
+/// width (`own_width_auto`).
 fn autoWidth(f: *const Flex, box: Subtree.Size) bool {
     const flags = f.subtree.items(.intrinsic)[box];
-    if (flags.width == .auto) return true;
-    if (flags.width != .fixed or !isReplaced(f, box)) return false;
-    const node = f.subtree.items(.node)[box] orelse return false;
-    const sizes = f.layout.computer.committedValue(.box_gen, .content_width, node) orelse return false;
-    return sizes.width == .auto;
+    return flags.width == .auto or (flags.width == .fixed and flags.own_width_auto);
 }
 
 fn isReplaced(f: *const Flex, box: Subtree.Size) bool {
@@ -747,6 +777,10 @@ fn mainLimits(f: *Flex, item: *Item) void {
     const max_h = subtree.items(.max_block_size)[box];
     var minimum: Unit = if (replaced)
         replacedMinimum(f, item)
+    else if (flags.own_width_auto and flags.specified_inline_size >= 0)
+        // A form control's content size suggestion is its own width (Chromium
+        // measured: an `input` keeps its 185px in a 50px container).
+        flags.specified_inline_size +| item.edges
     else
         intrinsic.contentBorderBoxSizes(layout, subtree, f.subtree_id, box).min;
     if (flags.ratio.value != 0 and !replaced) {
@@ -764,7 +798,8 @@ fn mainLimits(f: *Flex, item: *Item) void {
     // The specified size suggestion.
     switch (flags.width) {
         .auto => {},
-        .fixed => if (flags.specified_inline_size >= 0) {
+        // (A width box generation filled in is `auto`: no specified size.)
+        .fixed => if (flags.specified_inline_size >= 0 and !flags.own_width_auto) {
             minimum = @min(minimum, flags.specified_inline_size +| item.edges);
         },
         .percentage => minimum = @min(minimum, relayout.usedInlineSize(layout, subtree, f.subtree_id, box, f.width).content_w +| item.edges),
@@ -797,7 +832,12 @@ fn replacedMinimum(f: *Flex, item: *const Item) Unit {
             return zss.math.unitsFromFloat(@round(@as(f32, @floatFromInt(height)) * r));
         }
     }.width;
-    var content: Unit = if (autoWidth(f, box))
+    // Stretched in a single line of definite cross size: the definite cross size
+    // through the ratio (§9.8, the item's min-content size there).
+    const stretched: ?Unit = if (ratioBaseSize(f, item)) |base| base -| (bo.border_size.w -| bo.content_size.w) else null;
+    var content: Unit = if (stretched) |w|
+        w
+    else if (autoWidth(f, box))
         // Box generation gave it that width.
         bo.content_size.w
     else if (height_definite and ratio != null)
@@ -1105,8 +1145,9 @@ fn stretchItem(f: *Flex, item: *Item, line_cross: Unit) void {
         return;
     }
     // A content keyword of `height` is sized as `auto` but is not `auto`: the
-    // item is not stretched (§9.4 step 11, CSS Sizing 3 §3.2).
-    if (!flags.stretchesBlock()) return;
+    // item is not stretched (§9.4 step 11, CSS Sizing 3 §3.2). A replaced element
+    // or a form control with `height: auto` is (Chromium measured).
+    if (!flags.stretchesBlockAsItem()) return;
     const edges = bo.border_size.h -| bo.content_size.h;
     const content = solve.clampSize(@max(0, outer -| edges), subtree.items(.min_block_size)[box], subtree.items(.max_block_size)[box]);
     item.cross = content +| edges;

@@ -87,7 +87,10 @@ pub fn usedInlineSizeIn(layout: *Layout, subtree: Subtree.View, subtree_id: Subt
     var content_w: Unit = switch (flags.width) {
         // (Limits that depend on the containing block or the content limit the
         // specified width anew: the width the box has was limited by the last.)
-        .fixed => if (flags.inlineLimitsVary() and flags.specified_inline_size >= 0) flags.specified_inline_size else bo.content_size.w,
+        // A width that fills the containing block (`width_fills_cb`) fills the new one.
+        .fixed => if (flags.width_fills_cb)
+            @max(0, cb_width -| edges -| margin_left -| margin_right)
+        else if (flags.inlineLimitsVary() and flags.specified_inline_size >= 0) flags.specified_inline_size else bo.content_size.w,
         .percentage => blk: {
             const resolved: Unit = switch (subtree.items(.percent_width)[index]) {
                 .percentage => |p| solve.percentage(p, percent_base),

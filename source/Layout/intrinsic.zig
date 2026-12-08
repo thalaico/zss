@@ -148,17 +148,25 @@ pub fn contentBorderBoxSizes(layout: *Layout, subtree: Subtree.View, subtree_id:
 /// size is `skip` (passed in: box generation writes it to the subtree only
 /// when the block is finished).
 pub fn contentBoxSizes(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id, index: Subtree.Size, skip: Subtree.Size) Sizes {
-    return contentSizesTo(layout, subtree, subtree_id, index, index + skip);
+    return contentSizesTo(layout, subtree, subtree_id, index, index + skip, null);
+}
+
+/// `contentBoxSizes` of a box being finished, whose flags are not in the subtree
+/// yet: `content_h` is its definite content height (null: none).
+pub fn contentBoxSizesOfHeight(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id, index: Subtree.Size, skip: Subtree.Size, content_h: ?Unit) Sizes {
+    return contentSizesTo(layout, subtree, subtree_id, index, index + skip, @as(?Unit, content_h));
 }
 
 /// Min/max-content size of the content box of block `index`: the widest
 /// in-flow child contribution, or for a row flex container the sum of its
 /// items' contributions (CSS Flexbox 1 §9.9.1).
 fn contentSizes(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id, index: Subtree.Size) Sizes {
-    return contentSizesTo(layout, subtree, subtree_id, index, index + subtree.items(.skip)[index]);
+    return contentSizesTo(layout, subtree, subtree_id, index, index + subtree.items(.skip)[index], null);
 }
 
-fn contentSizesTo(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id, index: Subtree.Size, end: Subtree.Size) Sizes {
+/// `own_h`: the box's definite content height when its flags are not in the subtree
+/// yet (null: read them).
+fn contentSizesTo(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id, index: Subtree.Size, end: Subtree.Size, own_h: ??Unit) Sizes {
     const box_tree = layout.box_tree.ptr;
     var result: Sizes = .{};
     // Inline-size containment (CSS Contain 2 §3.1): the intrinsic sizes of a box
@@ -172,11 +180,17 @@ fn contentSizesTo(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id
         return @import("grid.zig").intrinsicInlineSizes(layout, subtree, subtree_id, index, end - index, info);
     }
     const flex_row = if (layout.box_gen.flex_containers.get(.{ .subtree_id = subtree_id, .block_idx = index })) |info| (if (info.isColumn()) null else info) else null;
+    // A fixed height of the container (its content box), for its stretched items.
+    const flex_definite_h: ?Unit = if (flex_row == null) null else if (own_h) |h| h else blk: {
+        const flags = subtree.items(.intrinsic)[index];
+        if (flags.height_auto or flags.specified_block_size < 0 or flags.height_percentage != null) break :blk null;
+        break :blk solve.clampSize(flags.specified_block_size, subtree.items(.min_block_size)[index], subtree.items(.max_block_size)[index]);
+    };
     var items: Unit = 0;
     var child = index + 1;
     while (child < end) : (child += skips[child]) {
         if (subtree.items(.out_of_flow)[child]) continue;
-        const sizes = switch (types[child]) {
+        var sizes = switch (types[child]) {
             .ifc_container => |ifc_id| blk: {
                 const ifc = box_tree.getIfc(ifc_id);
                 // Inter-element white space is not a flex item (§4).
@@ -187,6 +201,11 @@ fn contentSizesTo(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id
             else => blockContribution(layout, subtree, subtree_id, child),
         };
         if (flex_row) |info| {
+            // An item stretched to the container's definite height contributes
+            // that height through its ratio (§9.8).
+            if (flex_definite_h) |h| if (@import("flex.zig").stretchedItemContribution(layout, subtree, child, &info, h)) |w| {
+                sizes.max = w;
+            };
             // §9.9.1: max-content is the sum of the items' max-content
             // contributions; min-content is their sum on a single line and
             // the largest one when lines may wrap. Gaps add between items.
