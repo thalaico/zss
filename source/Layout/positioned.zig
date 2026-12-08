@@ -234,6 +234,9 @@ fn place(
     // height is definite for an absolutely positioned box.
     const stretch_h = sizing.stretchFit(available_h, bo.border_size.h -| bo.content_size.h, mt +| mb);
     const block_limits_stretch = flags.min_height_keyword == .stretch or flags.max_height_keyword == .stretch;
+    // CSS 2.1 §10.7: percentage limits of the containing block's height (its padding
+    // box, definite here).
+    if (flags.relative_height_limits) relayout.resolveHeightLimits(layout, view, index, cb.size.h);
     if (flags.min_height_keyword == .stretch) view.items(.min_block_size)[index] = stretch_h;
     if (flags.max_height_keyword == .stretch) view.items(.max_block_size)[index] = stretch_h;
     if (flags.height_keyword == .stretch and (flags.ratio.value == 0 or width_from_ratio)) {
@@ -278,7 +281,7 @@ fn place(
                 bo.content_size.h = content_h;
                 bo.border_size.h = content_h +| edges;
                 relayout.contentHeightBecameDefinite(layout, view, subtree_id, index);
-            } else if (block_limits_stretch and flags.specified_block_size >= 0) {
+            } else if ((block_limits_stretch or flags.relative_height_limits) and flags.specified_block_size >= 0) {
                 // A specified height within limits that follow the space.
                 relayout.setContentHeight(view, index, solve.clampSize(flags.specified_block_size, view.items(.min_block_size)[index], view.items(.max_block_size)[index]));
             }
@@ -293,7 +296,7 @@ fn place(
         // CSS Position 3 §4.2: the height is definite; a flex or grid container
         // aligns its items in it, percentage heights inside resolve against it.
         relayout.contentHeightBecameDefinite(layout, view, subtree_id, index);
-    } else if (block_limits_stretch and flags.height_auto) {
+    } else if ((block_limits_stretch or flags.relative_height_limits) and flags.height_auto) {
         // The content's height (§10.6.4), within the limits as they are now.
         relayout.relayoutContent(layout, view, subtree_id, index, bo.content_size.w);
     }

@@ -506,6 +506,8 @@ fn resolvePercentageHeights(f: *Flex) void {
         if (!item.is_block) continue;
         const box = item.box;
         const flags = subtree.items(.intrinsic)[box];
+        // CSS 2.1 §10.7: percentage `min-height` / `max-height` likewise.
+        if (flags.relative_height_limits) relayout.resolveHeightLimits(layout, subtree, box, f.height);
         const percentage = flags.height_percentage orelse continue;
         if (f.height) |h| {
             const bo = subtree.items(.box_offsets)[box];

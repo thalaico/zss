@@ -494,6 +494,12 @@ pub const IntrinsicFlags = struct {
         /// — and `relayout.resolvePercentHeights` sets the resolved one when the parent's
         /// content height becomes definite.
         height_percentage: ?values.types.Percentage = null,
+        /// `min-height` or `max-height` is a percentage, or a math function with one
+        /// (CSS 2.1 §10.7): of the containing block's height when that is definite at
+        /// box generation, else 0 / `none` until a height that became definite gives
+        /// them one (`relayout.resolveHeightLimits`: a stretched or flexed flex item,
+        /// Flexbox §9.8; a grid area; an absolutely positioned box's containing block).
+        relative_height_limits: bool = false,
         /// The element has a transform (CSS Transforms 1 §2, 2 §5: `transform`,
         /// `translate`, `rotate` or `scale` other than `none`): it establishes a
         /// containing block for all descendants, fixed-position ones included.

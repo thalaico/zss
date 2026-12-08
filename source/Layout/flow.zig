@@ -442,6 +442,15 @@ pub fn intrinsicFlags(env: *const zss.Environment, specified: BlockComputedSizes
             .percentage => |v| v,
             else => null,
         },
+        .relative_height_limits = switch (specified.content_height.min_height) {
+            .percentage => true,
+            .calc => |c| solve.calcHasPercentage(env, c),
+            else => false,
+        } or switch (specified.content_height.max_height) {
+            .percentage => true,
+            .calc => |c| solve.calcHasPercentage(env, c),
+            else => false,
+        },
         .border_box = specified.content_width.box_sizing == .border_box,
         .min_width_auto = specified.content_width.min_width == .auto,
         .min_height_auto = specified.content_height.min_height == .auto,

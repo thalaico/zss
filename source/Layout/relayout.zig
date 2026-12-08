@@ -538,6 +538,46 @@ fn laysOutItsOwnChildren(layout: *Layout, subtree: Subtree.View, subtree_id: Sub
         subtree.items(.bfc_floats)[index] or table.isTable(layout, subtree_id, index);
 }
 
+/// CSS 2.1 §10.7: the `min-height` / `max-height` of block `index`
+/// (`relative_height_limits`) against the containing block height `base` — 0 / `none`
+/// for a percentage while it is null — as content-box limits.
+pub fn resolveHeightLimits(layout: *Layout, subtree: Subtree.View, index: Subtree.Size, base: ?Unit) void {
+    const node = subtree.items(.node)[index] orelse return;
+    const ch = layout.computer.committedValue(.box_gen, .content_height, node) orelse return;
+    const env = layout.inputs.env;
+    const flags = subtree.items(.intrinsic)[index];
+    const bo = subtree.items(.box_offsets)[index];
+    const edges: Unit = if (flags.border_box) bo.border_size.h -| bo.content_size.h else 0;
+    switch (ch.min_height) {
+        .percentage => |p| subtree.items(.min_block_size)[index] = if (base) |b| @max(0, solve.positivePercentage(p, b) -| edges) else 0,
+        .calc => |c| if (solve.calcHasPercentage(env, c)) {
+            subtree.items(.min_block_size)[index] = if (solve.positiveCalc(env, c, base)) |v| @max(0, v -| edges) else 0;
+        },
+        else => {},
+    }
+    switch (ch.max_height) {
+        .percentage => |p| subtree.items(.max_block_size)[index] = if (base) |b| @max(0, solve.positivePercentage(p, b) -| edges) else std.math.maxInt(Unit),
+        .calc => |c| if (solve.calcHasPercentage(env, c)) {
+            subtree.items(.max_block_size)[index] = if (solve.positiveCalc(env, c, base)) |v| @max(0, v -| edges) else std.math.maxInt(Unit);
+        },
+        else => {},
+    }
+}
+
+/// Block `index`, whose height is not a percentage, got new `min-height` /
+/// `max-height` limits: an `auto` height is its content's within them (a flex or grid
+/// container lays its items out in it), a length is limited by them.
+pub fn limitsChanged(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id, index: Subtree.Size) void {
+    const flags = subtree.items(.intrinsic)[index];
+    const w = subtree.items(.box_offsets)[index].content_size.w;
+    if (flags.height_auto) return relayoutContentAuto(layout, subtree, subtree_id, index, w);
+    if (flags.specified_block_size < 0) return;
+    const h = solve.clampSize(flags.specified_block_size, subtree.items(.min_block_size)[index], subtree.items(.max_block_size)[index]);
+    if (h == subtree.items(.box_offsets)[index].content_size.h) return;
+    setContentHeight(subtree, index, h);
+    contentHeightBecameDefinite(layout, subtree, subtree_id, index);
+}
+
 /// The content height of block `index` has become definite (a flexed or stretched
 /// flex item, CSS Flexbox §9.8 and §9.4 step 11): its in-flow block children's
 /// percentage heights resolve against it (CSS 2.1 §10.5) and the children are
@@ -553,6 +593,15 @@ pub fn resolvePercentHeights(layout: *Layout, subtree: Subtree.View, subtree_id:
     while (child < index + skip) : (child += subtree.items(.skip)[child]) {
         if (subtree.items(.out_of_flow)[child] or subtree.items(.type)[child] != .block) continue;
         const flags = subtree.items(.intrinsic)[child];
+        if (flags.relative_height_limits) {
+            // CSS 2.1 §10.7: percentage limits of the height that is definite now.
+            resolveHeightLimits(layout, subtree, child, bo.content_size.h);
+            if (flags.height_percentage == null) {
+                any = true;
+                limitsChanged(layout, subtree, subtree_id, child);
+                continue;
+            }
+        }
         const percentage = flags.height_percentage orelse continue;
         any = true;
         const cbo = subtree.items(.box_offsets)[child];
@@ -684,7 +733,15 @@ pub fn unresolvePercentHeights(layout: *Layout, subtree: Subtree.View, subtree_i
     var child = index + 1;
     while (child < index + skip) : (child += subtree.items(.skip)[child]) {
         if (subtree.items(.out_of_flow)[child] or subtree.items(.type)[child] != .block) continue;
-        if (subtree.items(.intrinsic)[child].height_percentage == null) continue;
+        const flags = subtree.items(.intrinsic)[child];
+        if (flags.relative_height_limits) {
+            resolveHeightLimits(layout, subtree, child, null);
+            if (flags.height_percentage == null) {
+                limitsChanged(layout, subtree, subtree_id, child);
+                continue;
+            }
+        }
+        if (flags.height_percentage == null) continue;
         unresolvePercentHeights(layout, subtree, subtree_id, child);
         // `relayoutContentAuto` takes the content's height only for an `auto` one.
         subtree.items(.intrinsic)[child].height_auto = true;
