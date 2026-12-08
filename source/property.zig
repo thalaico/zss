@@ -857,7 +857,8 @@ fn parseCustomProperty(
     }
     if (name_len == 0) return; // Invalid custom property
     
-    const value_slice = declarationValueText(ctx, declaration_index) orelse return;
+    // CSS Variables 1 §2: an empty value is valid (`--x:;` substitutes nothing).
+    const value_slice = declarationValueText(ctx, declaration_index) orelse "";
 
     // Add to current declaration block
     try env.decls.addCustomProperty(

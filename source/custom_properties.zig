@@ -46,6 +46,9 @@ const Storage = zss.cascade.Database.Storage;
 const Declarations = zss.Declarations;
 const registered = zss.registered_properties;
 const StyleComputer = zss.Layout.StyleComputer;
+const tokenize = @import("syntax/tokenize.zig");
+const Token = zss.syntax.Token;
+const TokenLocation = std.meta.Tag(zss.syntax.SourceCode.Location);
 
 pub const Map = std.StringHashMapUnmanaged([]const u8);
 
@@ -545,15 +548,88 @@ const Resolver = struct {
             const name = std.mem.trim(u8, text[args_start .. comma orelse j], " \t\r\n");
             if (name.len < 3 or !std.mem.startsWith(u8, name, "--")) return null;
             if (try lookup.get(r, name[2..])) |value| {
-                try out.appendSlice(allocator, value);
+                try appendSeparated(allocator, &out, std.mem.trim(u8, value, " \t\r\n"));
             } else if (comma) |c| {
                 const fallback = std.mem.trim(u8, text[c + 1 .. j], " \t\r\n");
                 const substituted = (try r.substitute(fallback, lookup)) orelse return null;
-                try out.appendSlice(allocator, substituted);
+                try appendSeparated(allocator, &out, substituted);
             } else return null;
             i = j + 1;
+            // The tokens after the reference stay apart from its value (a next
+            // reference separates itself).
+            const rest = text[i..];
+            const next_is_reference = rest.len >= 4 and std.ascii.eqlIgnoreCase(rest[0..4], "var(");
+            if (!next_is_reference and out.items.len > 0) if (lastToken(out.items)) |a| if (firstToken(rest)) |b| if (needsComment(a, b))
+                try out.appendSlice(allocator, "/**/");
         }
         return out.items;
+    }
+
+    /// CSS Variables 1 §3.1 substitutes tokens, not text: a reference's value
+    /// sits between the tokens around the var() without merging with them
+    /// (`var(--size)/var(--lh)var(--family)` is `1.65` then `system-ui`, not
+    /// the dimension `1.65system-ui`). Text that is tokenized again keeps those
+    /// tokens apart with an empty comment where CSS Syntax 3 §9.1
+    /// ("Serialization") requires one between the two tokens — as Blink
+    /// serializes a substituted value (`NeedsInsertedComment`; measured:
+    /// `--c: var(--a)var(--b)` with 1 and px computes to `1/**/px`, with 1 and
+    /// `-` to `1-`).
+    fn appendSeparated(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), value: []const u8) !void {
+        if (value.len == 0) return;
+        if (out.items.len > 0) if (lastToken(out.items)) |a| if (firstToken(value)) |b| if (needsComment(a, b))
+            try out.appendSlice(allocator, "/**/");
+        try out.appendSlice(allocator, value);
+    }
+
+    /// The last token of `text` (null at a tokenizer error or for no token).
+    fn lastToken(text: []const u8) ?Token {
+        var location: TokenLocation = 0;
+        var last: ?Token = null;
+        while (true) {
+            const token = tokenize.nextToken(text, &location) catch return null;
+            if (token == .token_eof) return last;
+            last = token;
+        }
+    }
+
+    fn firstToken(text: []const u8) ?Token {
+        var location: TokenLocation = 0;
+        const token = tokenize.nextToken(text, &location) catch return null;
+        return if (token == .token_eof) null else token;
+    }
+
+    /// CSS Syntax 3 §9.1: the pairs of adjacent tokens that need a comment
+    /// between them to tokenize as two.
+    fn needsComment(a: Token, b: Token) bool {
+        const b_ident_like = switch (b) {
+            .token_ident, .token_function, .token_url, .token_bad_url => true,
+            else => false,
+        };
+        const b_numeric = switch (b) {
+            .token_integer, .token_number, .token_percentage, .token_dimension => true,
+            else => false,
+        };
+        const b_minus = isDelim(b, '-');
+        return switch (a) {
+            .token_ident => b_ident_like or b_minus or b_numeric or b == .token_cdc or b == .token_left_paren,
+            .token_at_keyword, .token_hash_unrestricted, .token_hash_id, .token_dimension => b_ident_like or b_minus or b_numeric or b == .token_cdc,
+            .token_delim => |c| switch (c) {
+                '#', '-' => b_ident_like or b_minus or b_numeric,
+                '@' => b_ident_like or b_minus,
+                '.', '+' => b_numeric,
+                '/' => isDelim(b, '*'),
+                else => false,
+            },
+            .token_integer, .token_number => b_ident_like or b_numeric or isDelim(b, '%'),
+            else => false,
+        };
+    }
+
+    fn isDelim(token: Token, codepoint: u21) bool {
+        return switch (token) {
+            .token_delim => |c| c == codepoint,
+            else => false,
+        };
     }
 
     fn isNameChar(ch: u8) bool {
