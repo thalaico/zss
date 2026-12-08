@@ -2018,7 +2018,9 @@ pub fn classifyChange(env: *const Environment, change: *const Change) ChangeKind
             // Text decorations are drawn over the text (CSS Text Decoration 3 §2:
             // no effect on layout); the painter reads them from computed values.
             // Outlines take no space (CSS UI 4 §5) and are painted from computed values.
-            .background_color, .background_clip, .background, .animation, .opacity, .box_shadow, .mask, .text_decoration, .outline => {},
+            // `object-fit` / `object-position` place a replaced element's content in
+            // its content box (CSS Images 3 §5.5: the box's size does not depend on it).
+            .background_color, .background_clip, .background, .animation, .opacity, .box_shadow, .mask, .text_decoration, .outline, .object => {},
             else => return .layout,
         };
     }
@@ -2034,7 +2036,7 @@ pub fn layoutChangeName(env: *const Environment, change: *const Change) ?[]const
     if (!eqlCustomProperties(&previous.custom_properties, &storage.custom_properties)) return "custom properties";
     inline for (comptime std.enums.values(zss.values.groups.Tag)) |tag| {
         if (!groupEql(tag, previous.group_map, storage.group_map)) switch (tag) {
-            .color, .border_colors, .background_color, .background_clip, .background, .animation, .opacity, .box_shadow, .mask, .transform, .svg_paint, .text_decoration, .outline, .text_shadow => {},
+            .color, .border_colors, .background_color, .background_clip, .background, .animation, .opacity, .box_shadow, .mask, .transform, .svg_paint, .text_decoration, .outline, .text_shadow, .object => {},
             else => return @tagName(tag),
         };
     }

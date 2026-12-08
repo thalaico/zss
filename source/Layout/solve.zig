@@ -448,6 +448,22 @@ pub fn inlineBoxBackground(col: types.Color, clip: types.BackgroundClip, current
     };
 }
 
+/// One axis of a `<position>` that places a box of `available` less space than its
+/// area (`object-position`, CSS Images 3 §5.6; a background layer's, CSS Backgrounds 3
+/// §3.6): the offset from the area's start edge.
+pub fn positionOffset(env: ?*const zss.Environment, basis: types.FontBasis, v: types.BackgroundPosition.SideOffset, available: Unit) Unit {
+    return switch (v.side) {
+        .start, .end => switch (v.offset) {
+            .percentage => |p| percentage(if (v.side == .start) p else .{ .number = 100 - p.number }, available),
+            else => blk: {
+                const offset = layerLength(env, basis, v.offset, available);
+                break :blk if (v.side == .start) offset else available -| offset;
+            },
+        },
+        .center => percentage(.{ .number = 50 }, available),
+    };
+}
+
 pub fn backgroundImage(
     handle: ?zss.Images.Handle,
     /// The image's natural dimensions; null for an image without any (a gradient).

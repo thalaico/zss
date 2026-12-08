@@ -2172,5 +2172,8 @@ pub const TransformOrigin = struct {
     z: LengthPercentage = .{ .px = 0 },
 };
 
+/// The `object-fit` property (CSS Images 3 §5.5).
+pub const ObjectFit = enum { fill, contain, cover, none, scale_down };
+
 /// The `transform-box` property (Transforms 1 §5).
 pub const TransformBox = enum { content_box, border_box, fill_box, stroke_box, view_box };

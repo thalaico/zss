@@ -3550,6 +3550,28 @@ pub fn @"transform-origin"(ctx: *Context, declaration_index: Ast.Index) ?ReturnT
     return .{ .transform = .{ .origin = .{ .declared = value } } };
 }
 
+/// CSS Images 3 §5.5: `fill | contain | cover | none | scale-down`.
+pub fn @"object-fit"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"object-fit") {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.keyword(ctx, types.ObjectFit, &.{
+        .{ "fill", .fill },
+        .{ "contain", .contain },
+        .{ "cover", .cover },
+        .{ "none", .none },
+        .{ "scale-down", .scale_down },
+    }) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .object = .{ .fit = .{ .declared = value } } };
+}
+
+/// CSS Images 3 §5.6: `<position>` (CSS Values 4 §8.3, no three-value form).
+pub fn @"object-position"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"object-position") {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.background.maskPosition(ctx) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .object = .{ .position_x = .{ .declared = value.x }, .position_y = .{ .declared = value.y } } };
+}
+
 pub fn @"transform-box"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"transform-box") {
     ctx.initDecl(declaration_index);
     const value = values.parse.transformBox(ctx) orelse return null;

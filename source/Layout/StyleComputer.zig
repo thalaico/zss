@@ -99,6 +99,8 @@ const BoxGenComputedValues = struct {
     opacity: ?ComputedValues(.opacity) = null,
     /// CSS Masking 1 §7 (read by the painter, `paint_order` and getComputedStyle).
     mask: ?ComputedValues(.mask) = null,
+    /// CSS Images 3 §5.5, §5.6 (read by the painter and getComputedStyle).
+    object: ?ComputedValues(.object) = null,
 };
 
 const Current = struct {
@@ -251,6 +253,7 @@ pub fn refreshPaintValues(sc: *StyleComputer, comptime stage: Stage, node: NodeI
     entry.background = sc.getSpecifiedValueForElement(stage, .background, node, cascaded);
     entry.opacity = sc.getSpecifiedValueForElement(stage, .opacity, node, cascaded);
     entry.mask = sc.getSpecifiedValueForElement(stage, .mask, node, cascaded);
+    entry.object = sc.getSpecifiedValueForElement(stage, .object, node, cascaded);
     const font_px: f32 = if (entry.font) |f| f.font_size.px_val() else 16;
     const box_shadow = sc.getSpecifiedValueForElement(stage, .box_shadow, node, cascaded);
     entry.box_shadow = computeBoxShadow(box_shadow, sc.shadowBasis(stage, node, entry.font, box_shadow.box_shadow));
@@ -403,6 +406,8 @@ fn completeComputedValues(sc: *StyleComputer, comptime stage: Stage) void {
     // The layers keep `em` / `rem` and math functions: the painter resolves them
     // against the element's font (as a background's are, `solve.backgroundImage`).
     if (cur.mask == null) cur.mask = sc.getSpecifiedValue(stage, .mask);
+    // As a mask's position, the object position is resolved by the painter.
+    if (cur.object == null) cur.object = sc.getSpecifiedValue(stage, .object);
     if (cur.box_shadow == null) cur.box_shadow = computeBoxShadow(sc.getSpecifiedValue(stage, .box_shadow), basis);
     if (cur.svg_paint == null) cur.svg_paint = computeSvgPaint(sc.getSpecifiedValue(stage, .svg_paint), font_px, root_px);
     if (cur.text_decoration == null) cur.text_decoration = computeTextDecoration(sc.getSpecifiedValue(stage, .text_decoration), .of(font_px, root_px));

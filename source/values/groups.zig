@@ -41,6 +41,7 @@ pub const Tag = enum {
     text_decoration,
     outline,
     text_shadow,
+    object,
 
     fn Value(comptime tag: Tag) type {
         return switch (tag) {
@@ -71,6 +72,7 @@ pub const Tag = enum {
             .text_decoration => TextDecoration,
             .outline => Outline,
             .text_shadow => TextShadow,
+            .object => Object,
         };
     }
 
@@ -101,6 +103,7 @@ pub const Tag = enum {
             .counters,
             .text_decoration,
             .outline,
+            .object,
             => .not_inherited,
 
             .color,
@@ -139,6 +142,7 @@ pub const Tag = enum {
             .outline,
             .svg_paint,
             .text_shadow,
+            .object,
             => .single,
 
             .background_clip,
@@ -837,6 +841,23 @@ pub const TextShadow = struct {
 
     pub const initial_values = TextShadow{
         .text_shadow = .none,
+    };
+};
+
+/// How a replaced element's content is fitted into its content box (CSS Images 3 §5.5,
+/// §5.6). The position keeps `em` / `rem` and math functions: the painter resolves it.
+/// fit -> object-fit
+/// position_x -> object-position
+/// position_y -> object-position
+pub const Object = struct {
+    fit: types.ObjectFit,
+    position_x: types.BackgroundPosition.SideOffset,
+    position_y: types.BackgroundPosition.SideOffset,
+
+    pub const initial_values = Object{
+        .fit = .fill,
+        .position_x = .{ .side = .start, .offset = .{ .percentage = .{ .number = 50 } } },
+        .position_y = .{ .side = .start, .offset = .{ .percentage = .{ .number = 50 } } },
     };
 };
 
