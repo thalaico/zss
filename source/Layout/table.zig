@@ -313,7 +313,7 @@ pub fn layoutTable(box_gen: *BoxGen, subtree: Subtree.View, subtree_id: Subtree.
         sizes.padding_block_end = 0;
         if (!t.specified_width) available +|= old_h -| (t.outer[0] +| t.outer[1]);
     }
-    const result = layoutGrid(layout, subtree, t, available);
+    const result = layoutGrid(layout, subtree, t, available, sizes.min_inline_size);
     sizes.setValue(.inline_size, result.width);
 
     // CSS 2.1 §10.3.3 for the table's used width: auto margins share the
@@ -361,7 +361,7 @@ pub fn relayoutTable(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree
     const t = layout.box_gen.table_context.finished.get(.{ .subtree_id = subtree_id, .block = index }) orelse return null;
     if (t.collapse) prepareCollapsed(layout, subtree, t);
     const available = if (t.specified_width) subtree.items(.box_offsets)[index].content_size.w else keywordAvailable(subtree.items(.intrinsic)[index].width, content_w);
-    const result = layoutGrid(layout, subtree, t, available);
+    const result = layoutGrid(layout, subtree, t, available, subtree.items(.min_inline_size)[index]);
     const bo = &subtree.items(.box_offsets)[index];
     const edges = bo.border_size.w -| bo.content_size.w;
     bo.content_size.w = result.width;
@@ -382,7 +382,9 @@ pub fn intrinsicSizes(layout: *Layout, subtree: Subtree.View, subtree_id: Subtre
     defer measured.deinit();
     const bo = subtree.items(.box_offsets)[index];
     const edges = bo.border_size.w -| bo.content_size.w;
-    if (t.specified_width) {
+    // A percentage width behaves as `auto` for the contributions (CSS Sizing 3
+    // §5.2.1): the width it resolved to is the containing block's of the last layout.
+    if (t.specified_width and subtree.items(.intrinsic)[index].width != .percentage) {
         const w = @max(bo.content_size.w, measured.table_min) +| edges;
         return .{ .min = @max(measured.table_min +| edges, w), .max = w };
     }
@@ -444,11 +446,18 @@ fn measure(layout: *Layout, subtree: Subtree.View, t: *Table) !Measured {
         var m = intrinsic.blockBorderBoxSizes(layout, subtree, t.subtree_id, cell.block);
         const flags = subtree.items(.intrinsic)[cell.block];
         if (flags.width == .fixed) {
-            // A specified cell width is a minimum and the preferred width
-            // (CSS Tables 3 §3.9.2); content still sets the floor.
+            // CSS Tables 3 §3.9.2: the outer min-content width of a cell is
+            // max(min-width, min-content width) — its `width` is no minimum; the
+            // max-content width of a cell in a constrained column is
+            // max(min-width, width, min-content width). The width still wins
+            // where there is room, through the min-content-specified guess.
             const content = intrinsic.contentBorderBoxSizes(layout, subtree, t.subtree_id, cell.block);
-            m.min = @max(content.min, box_offsets[cell.block].border_size.w);
-            m.max = m.min;
+            // (The specified width, not the one the cell was last laid out at.)
+            const bo = box_offsets[cell.block];
+            const edges = bo.border_size.w -| bo.content_size.w;
+            const width = if (flags.specified_inline_size >= 0) flags.specified_inline_size +| edges else bo.border_size.w;
+            m.min = @max(content.min, subtree.items(.min_inline_size)[cell.block] +| edges);
+            m.max = @max(m.min, width);
         }
         measures[ci] = m;
         if (cell.colspan == 1) {
@@ -509,7 +518,10 @@ fn measure(layout: *Layout, subtree: Subtree.View, t: *Table) !Measured {
     return result;
 }
 
-fn layoutGrid(layout: *Layout, subtree: Subtree.View, t: *Table, available: Unit) GridResult {
+/// `min_width`: the table's used `min-width` (content box). CSS Tables 3 §3.9.3:
+/// the used min-width of a table is the greater of it, CAPMIN and GRIDMIN; an
+/// `auto` table's used width the greater of min(GRIDMAX, the available width) and that.
+fn layoutGrid(layout: *Layout, subtree: Subtree.View, t: *Table, available: Unit, min_width: Unit) GridResult {
     const allocator = layout.allocator;
     const box_offsets = subtree.items(.box_offsets);
     var measured = measure(layout, subtree, t) catch return .{ .width = available, .height = 0 };
@@ -520,10 +532,11 @@ fn layoutGrid(layout: *Layout, subtree: Subtree.View, t: *Table, available: Unit
     const nrows = measured.nrows;
     const ncols = measured.ncols;
     const spacing_total = measured.spacing_total;
+    const used_min = @max(measured.table_min, min_width);
     const width: Unit = if (t.specified_width)
-        @max(available, measured.table_min)
+        @max(available, used_min)
     else
-        @max(measured.table_min, @min(measured.table_max, available));
+        @max(used_min, @min(measured.table_max, available));
 
     // 5. Distribute to columns.
     distributeWidth(cols, width -| spacing_total);

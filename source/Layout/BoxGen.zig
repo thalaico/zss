@@ -941,7 +941,7 @@ pub fn popFlowBlock(
             block_info.sizes.margin_block_end = result.trailing.with(block_info.sizes.margin_block_end).sum();
             break :blk result.content_end;
         }
-        break :blk @max(result.auto_height, marker_floor);
+        break :blk @max(flow.autoHeight(bfc_root, block_info.sizes.get(.block_size) == null, end_edges, result), marker_floor);
     };
     const width = switch (auto_width) {
         .normal => block_info.sizes.get(.inline_size).?,

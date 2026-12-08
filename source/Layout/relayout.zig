@@ -60,8 +60,15 @@ pub const InlineSize = struct {
 /// containing block, and the width is then not `auto`: the auto margins take the
 /// rest. Keywords of `min-width` / `max-width` become lengths first.
 pub fn usedInlineSize(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id, index: Subtree.Size, cb_width: Unit) InlineSize {
+    return usedInlineSizeIn(layout, subtree, subtree_id, index, cb_width, cb_width);
+}
+
+/// `usedInlineSize` in `cb_width` of space, with percentages of the inline size
+/// resolved against `percent_base`: the containing block's width when the space
+/// is less (a box beside floats, `bfc.zig`).
+pub fn usedInlineSizeIn(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id, index: Subtree.Size, cb_width: Unit, percent_base: Unit) InlineSize {
     const env = layout.inputs.env;
-    sizing.resolvePercentLimits(subtree, index, cb_width);
+    sizing.resolvePercentLimits(subtree, index, percent_base);
     const keyword_w = sizing.keywordInlineSize(layout, subtree, subtree_id, index, cb_width);
     const bo = subtree.items(.box_offsets)[index];
     const margins = subtree.items(.margins)[index];
@@ -73,15 +80,18 @@ pub fn usedInlineSize(layout: *Layout, subtree: Subtree.View, subtree_id: Subtre
     // margins (stored as 0) keep their used value.
     const specified = subtree.items(.specified_margins)[index];
     var margin_left: Unit = if (flags.margin_start_auto) 0 else if (specified[0] != 0) specified[0] else margins.left;
-    var margin_right: Unit = if (flags.margin_end_auto) 0 else if (specified[1] != 0) specified[1] else if (flags.width == .auto) margins.right else 0;
+    // (A table's used end margin took the space its columns left: not kept. Not
+    // done: a percentage end margin on a table, which is lost here.)
+    const keep_end = flags.width == .auto and !table.isTable(layout, subtree_id, index);
+    var margin_right: Unit = if (flags.margin_end_auto) 0 else if (specified[1] != 0) specified[1] else if (keep_end) margins.right else 0;
     var content_w: Unit = switch (flags.width) {
         // (Limits that depend on the containing block or the content limit the
         // specified width anew: the width the box has was limited by the last.)
         .fixed => if (flags.inlineLimitsVary() and flags.specified_inline_size >= 0) flags.specified_inline_size else bo.content_size.w,
         .percentage => blk: {
             const resolved: Unit = switch (subtree.items(.percent_width)[index]) {
-                .percentage => |p| solve.percentage(p, cb_width),
-                .calc => |c| solve.positiveCalc(env, c, cb_width).?,
+                .percentage => |p| solve.percentage(p, percent_base),
+                .calc => |c| solve.positiveCalc(env, c, percent_base).?,
             };
             break :blk @max(0, if (flags.border_box) resolved -| edges else resolved);
         },
@@ -114,7 +124,13 @@ pub fn usedInlineSize(layout: *Layout, subtree: Subtree.View, subtree_id: Subtre
 /// out again when the content box width changed (it depends on nothing
 /// else that a relayout can change).
 pub fn relayoutBlock(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id, index: Subtree.Size, cb_width: Unit) void {
-    const used = usedInlineSize(layout, subtree, subtree_id, index, cb_width);
+    relayoutBlockIn(layout, subtree, subtree_id, index, cb_width, cb_width);
+}
+
+/// `relayoutBlock` in `cb_width` of space, percentages against `percent_base`
+/// (`usedInlineSizeIn`).
+pub fn relayoutBlockIn(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id, index: Subtree.Size, cb_width: Unit, percent_base: Unit) void {
+    const used = usedInlineSizeIn(layout, subtree, subtree_id, index, cb_width, percent_base);
     const bo = &subtree.items(.box_offsets)[index];
     const margins = &subtree.items(.margins)[index];
     const edges = bo.border_size.w -| bo.content_size.w;
@@ -126,6 +142,23 @@ pub fn relayoutBlock(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree
     bo.content_size.w = used.content_w;
 
     if (changed) relayoutContent(layout, subtree, subtree_id, index, used.content_w);
+    // A table's width is its columns' (`table.relayoutTable`), not the one solved
+    // above for an `auto` width: §10.3.3 is solved again with it (as
+    // `table.layoutTable` does at generation; not done: legacy `text-align`
+    // alignment, which no relayout redoes).
+    if (bo.content_size.w != used.content_w and table.isTable(layout, subtree_id, index)) {
+        const flags = subtree.items(.intrinsic)[index];
+        const remaining = cb_width -| bo.border_size.w;
+        if (flags.margin_start_auto and flags.margin_end_auto) {
+            margins.left = @max(0, @divFloor(remaining, 2));
+            margins.right = remaining -| margins.left;
+        } else if (flags.margin_start_auto) {
+            margins.left = remaining -| margins.right;
+        } else {
+            margins.right = remaining -| margins.left;
+        }
+        bo.border_pos.x = margins.left;
+    }
 }
 
 /// Relayout in-flow child `index` (a block, an anonymous inline formatting
@@ -286,12 +319,12 @@ fn relayoutContentAuto(layout: *Layout, subtree: Subtree.View, subtree_id: Subtr
     const result = flow.offsetChildBlocks(subtree, index, skip, content_w, parent_edge, box_tree);
     // An outside list marker (CSS Lists 3 §3.5), against the new first line.
     const marker_floor = markers.place(layout, subtree, index, skip, subtree.items(.box_offsets)[index].content_pos.x);
-    const auto_height = @max(result.auto_height, marker_floor);
+    const end_edges = bo.border_size.h -| bo.content_pos.y -| bo.content_size.h;
+    const auto_height = @max(flow.autoHeight(bfc_root, subtree.items(.intrinsic)[index].height_auto, end_edges, result), marker_floor);
     contentLaidOut(subtree, index, auto_height);
     flow.setContentExtent(subtree, index, auto_height);
     if (!subtree.items(.intrinsic)[index].height_auto) return;
     // The last child's bottom margin collapses with this block's (§8.3.1).
-    const end_edges = bo.border_size.h -| bo.content_pos.y -| bo.content_size.h;
     if (marker_floor == 0 and flow.collapsesBottomMargin(bfc_root, subtree.items(.intrinsic)[index].ratio.value == 0, end_edges, result, subtree.items(.min_block_size)[index], subtree.items(.max_block_size)[index])) {
         setContentHeight(subtree, index, result.content_end);
         subtree.items(.margins)[index].bottom = result.trailing.with(subtree.items(.block_margins)[index][1]).sum();

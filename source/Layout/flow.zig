@@ -1637,8 +1637,21 @@ pub const OffsetResult = struct {
 /// padding, it has in-flow content, and min/max-height leave that content's
 /// height as the used height.
 pub fn collapsesBottomMargin(is_bfc: bool, height_auto: bool, block_end_edges: Unit, result: OffsetResult, min_height: Unit, max_height: Unit) bool {
-    if (is_bfc or !height_auto or block_end_edges != 0 or result.content_end <= 0) return false;
+    if (is_bfc or !height_auto or block_end_edges != 0) return false;
+    // No in-flow content and no margins kept inside: nothing to collapse.
+    if (result.content_end <= 0 and result.trailing.positive == 0 and result.trailing.negative == 0) return false;
     return solve.clampSize(result.content_end, min_height, max_height) == result.content_end;
+}
+
+/// The auto height when `collapsesBottomMargin` is false. Margins of self-collapsing
+/// children kept inside a block (`OffsetResult.trailing` with no content) count only
+/// where they cannot adjoin its bottom margin — a formatting context root, a bottom
+/// border or padding, a set height. A block whose bottom margin they adjoin but
+/// whose `min-height` keeps them from collapsing with it has them nowhere: its
+/// content height is 0 (§8.3.1 adjoins by the `auto` height; Chromium measured).
+pub fn autoHeight(is_bfc: bool, height_auto: bool, block_end_edges: Unit, result: OffsetResult) Unit {
+    if (result.content_end <= 0 and !is_bfc and height_auto and block_end_edges == 0) return result.content_end;
+    return result.auto_height;
 }
 
 /// The floats beside one inline formatting context, for line-box
@@ -1800,17 +1813,23 @@ pub fn offsetChildBlocks(
     // escape (the parent itself may still collapse through).
     if (at_top_edge and can_escape) escaped_top = strut;
 
-    // Include the last normal-flow child's bottom margin in auto height,
-    // but only if at least one child contributed non-zero height. When all
-    // children are self-collapsing (cursor == 0), their collapsed margins
-    // do not contribute to the parent's content height (CSS 2.1 §10.6.3).
+    // The auto height (CSS 2.1 §10.6.3 / §10.6.7) when the last child's bottom
+    // margin does not collapse with the parent's: the bottom edge of that
+    // (collapsed) margin. When every child is self-collapsing their margins either
+    // escaped through the parent's top edge (they are outside it) or stayed in
+    // (a border or padding on top, a formatting context root): then they are the
+    // content — a flow-root over an empty `margin: 24px 0` div is 24 px tall — or,
+    // where the parent's bottom margin can take them, they collapse with it
+    // (`collapsesBottomMargin`, `trailing`).
     const has_content = cursor > 0;
-    contentOffsetsSet(subtree, index, if (has_content) cursor +| strut.sum() else cursor);
+    const margins_inside = has_content or !(at_top_edge and can_escape);
+    const auto_height = if (has_content) cursor +| strut.sum() else if (margins_inside) @max(0, strut.sum()) else cursor;
+    contentOffsetsSet(subtree, index, auto_height);
     return .{
-        .auto_height = if (has_content) cursor +| strut.sum() else cursor,
+        .auto_height = auto_height,
         .escaped_top = escaped_top,
         .content_end = cursor,
-        .trailing = if (has_content) strut else .{},
+        .trailing = if (margins_inside) strut else .{},
     };
 }
 

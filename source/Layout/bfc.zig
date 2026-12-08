@@ -372,7 +372,11 @@ const Pass = struct {
                 return;
             }
         }
-        const inner_end = pass.y +| pass.strut.sum();
+        // Margins of self-collapsing children that adjoin this box's bottom margin but
+        // stay apart from it (a `min-height`) are nowhere: no content height (as
+        // `flow.autoHeight`).
+        const no_content = height_auto and edges_bottom == 0 and pass.y <= content_top;
+        const inner_end = if (no_content) content_top else pass.y +| pass.strut.sum();
         pass.strut = .{};
         const h = if (height_auto) std.math.clamp(inner_end -| content_top, min_h, @max(min_h, max_h)) else bo.content_size.h;
         setHeight(bo, h);
@@ -397,7 +401,13 @@ const Pass = struct {
         if (!try pass.clearance(index, strut_before, m[0])) try pass.resolve();
         var y = pass.y;
         const is_table = table.isTable(pass.layout, pass.subtree_id, index);
-        const auto_width = subtree.items(.intrinsic)[index].width == .auto and !is_table;
+        // An `auto` table is placed as an `auto` block: in the space beside the floats
+        // if its min-content width fits there, laid out in it (its columns then size
+        // in that space, and its auto margins take what they leave). Any other table
+        // keeps its width, its percentage resolved against the containing block, not
+        // the space beside the floats (Chromium measured).
+        const auto_width = subtree.items(.intrinsic)[index].width == .auto;
+        if (is_table and !auto_width) relayout.relayoutBlock(pass.layout, subtree, pass.subtree_id, index, width);
         const specified = subtree.items(.specified_margins)[index];
         const flags = subtree.items(.intrinsic)[index];
         // The inline margins that are lengths; an `auto` one is what is left.
@@ -410,7 +420,9 @@ const Pass = struct {
             const bo = subtree.items(.box_offsets)[index];
             const opp = pass.opportunity(y, bo.border_size.h, x0, width);
             if (!opp.constrained or attempts > pass.exclusions.items.len) {
-                if (!is_table) relayout.relayoutBlock(pass.layout, subtree, pass.subtree_id, index, width);
+                // A table too (`relayoutBlock` reruns its algorithm): its width may
+                // follow the containing block's, which the pass may have changed.
+                relayout.relayoutBlock(pass.layout, subtree, pass.subtree_id, index, width);
                 left = x0;
                 break;
             }
@@ -428,12 +440,25 @@ const Pass = struct {
             else
                 bo.border_size.w <= available;
             if (fits) {
-                if (!is_table) relayout.relayoutBlock(pass.layout, subtree, pass.subtree_id, index, available +| margin_left +| margin_right);
+                if (!is_table) {
+                    relayout.relayoutBlock(pass.layout, subtree, pass.subtree_id, index, available +| margin_left +| margin_right);
+                } else if (auto_width) {
+                    // (Its `min-width` / `max-width` percentages: of the containing block.)
+                    relayout.relayoutBlockIn(pass.layout, subtree, pass.subtree_id, index, available +| margin_left +| margin_right, width);
+                } else {
+                    // A table of a specified width: §10.3.3 in that space, for its
+                    // auto margins (its width stays).
+                    const remaining = available -| bo.border_size.w;
+                    const margins = &subtree.items(.margins)[index];
+                    margins.left = if (flags.margin_start_auto and flags.margin_end_auto) @max(0, @divFloor(remaining, 2)) else if (flags.margin_start_auto) remaining else margin_left;
+                    margins.right = (available +| margin_left +| margin_right) -| margins.left -| bo.border_size.w;
+                    subtree.items(.box_offsets)[index].border_pos.x = margins.left;
+                }
                 // The relaid box may be taller: it must still fit there.
                 const again = pass.opportunity(y, subtree.items(.box_offsets)[index].border_size.h, x0, width);
                 if (again.right -| again.left >= opp.right -| opp.left or again.left == opp.left and again.right == opp.right) {
                     left = band_left -| margin_left;
-                    beside_floats = !is_table;
+                    beside_floats = true;
                     break;
                 }
             }
