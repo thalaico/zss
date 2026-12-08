@@ -759,11 +759,11 @@ fonts: [4]?FontEntry = .{ null, null, null, null },
 /// Handles 5..5+MAX_CUSTOM-1 map to custom_entries[0..MAX_CUSTOM-1].
 custom_entries: [MAX_CUSTOM]?FontEntry = .{null} ** MAX_CUSTOM,
 custom_count: u8 = 0,
-/// The composite faces of the @font-face families (CSS Fonts 4 §4.5: the faces of a
-/// family whose descriptors differ only in `unicode-range`), by custom index and
-/// variant (regular, bold, italic, bold italic). Empty: no composite (an installed
-/// family, or a variant no rule serves). The host owns the slices.
-composites: [MAX_CUSTOM][4][]const SubFace = .{.{ &.{}, &.{}, &.{}, &.{} }} ** MAX_CUSTOM,
+/// The faces of the @font-face families, by custom index: one group per set of
+/// descriptors (CSS Fonts 4 §5.2), each a composite face (§4.5: the faces whose
+/// descriptors differ only in `unicode-range`). Empty: an installed family. The host
+/// owns the slices.
+composites: [MAX_CUSTOM][]const FaceGroup = .{&.{}} ** MAX_CUSTOM,
 /// CSS Fonts 4 §5.3 step 7, system font fallback: the host's face for a character
 /// no family of a chain covers (null: no installed font has it). Set by the host;
 /// null: no system fallback.
@@ -860,31 +860,89 @@ pub const Choice = struct {
     pub const Pending = struct { family: u8, face: u16 };
 };
 
-/// Set the composite face of custom family `custom_index` for `variant` (0 regular,
-/// 1 bold, 2 italic, 3 bold italic), its faces in the order they are tried (CSS Fonts 4
-/// §4.5: the rule defined last first).
-pub fn setComposite(fonts: *Fonts, custom_index: u8, variant: usize, faces: []const SubFace) void {
+/// The faces of one @font-face family that share their descriptors (CSS Fonts 4 §5.2
+/// "the set of faces"): a composite face (§4.5), its faces in the order they are tried
+/// (the rule defined last first).
+pub const FaceGroup = struct {
+    italic: bool = false,
+    /// The `font-weight` descriptor's range (a single weight: both ends equal).
+    weight_min: f32 = 400,
+    weight_max: f32 = 400,
+    faces: []const SubFace = &.{},
+    /// The group's first available font (§5.2: the first face in hand covering
+    /// U+0020): the line metrics of its text. Null: none in hand yet.
+    first: ?FontEntry.Variant = null,
+};
+
+/// Set the faces of custom family `custom_index`.
+pub fn setComposites(fonts: *Fonts, custom_index: u8, groups: []const FaceGroup) void {
     if (custom_index >= MAX_CUSTOM) return;
-    fonts.composites[custom_index][variant] = faces;
+    fonts.composites[custom_index] = groups;
 }
 
-/// The composite of a custom family for a weight and style, falling back as
-/// `FontEntry.variantFor` does; null: the family has none.
+/// CSS Fonts 4 §5.2 step 4, the face of `groups` for text of `weight` and `style`
+/// (`font-stretch` is not a descriptor here: every face is `normal`):
+/// - b. `font-style`: italic or oblique text takes the italic faces, then the normal
+///   ones (an oblique face is an italic one here); normal text the normal faces, then
+///   the italic ones;
+/// - c. `font-weight`, among those: a face whose range holds the weight; else, for a
+///   weight from 400 to 500, the heavier faces up to 500 in ascending order, then the
+///   lighter ones in descending order, then those above 500 in ascending order; below
+///   400, the lighter faces in descending order, then the heavier ones ascending;
+///   above 500, the heavier faces in ascending order, then the lighter descending.
+/// Null: no groups.
+pub fn matchGroup(groups: []const FaceGroup, weight: types.FontWeight, style: types.FontStyle) ?*const FaceGroup {
+    const want_italic = style != .normal;
+    const any_style = for (groups) |g| {
+        if (g.italic == want_italic) break true;
+    } else false;
+    const italic = if (any_style) want_italic else !want_italic;
+    const w: f32 = @floatFromInt(@intFromEnum(weight));
+    var best: ?*const FaceGroup = null;
+    var best_key: [2]f32 = .{ std.math.inf(f32), std.math.inf(f32) };
+    for (groups) |*g| {
+        if (g.italic != italic) continue;
+        const key = weightKey(w, g.weight_min, g.weight_max);
+        if (key[0] < best_key[0] or (key[0] == best_key[0] and key[1] < best_key[1])) {
+            best = g;
+            best_key = key;
+        }
+    }
+    return best;
+}
+
+/// The order of step 4c as (tier, distance): the lower, the earlier the face is checked.
+fn weightKey(w: f32, min: f32, max: f32) [2]f32 {
+    if (w >= min and w <= max) return .{ 0, 0 };
+    if (w >= 400 and w <= 500) {
+        if (min > w and min <= 500) return .{ 1, min - w };
+        if (max < w) return .{ 2, w - max };
+        return .{ 3, min - w };
+    }
+    if (w < 400) {
+        if (max < w) return .{ 1, w - max };
+        return .{ 2, min - w };
+    }
+    if (min > w) return .{ 1, min - w };
+    return .{ 2, w - max };
+}
+
+/// The composite face of a custom family for a weight and style (`matchGroup`); null:
+/// the family has none.
 fn compositeFor(fonts: *const Fonts, custom_index: u8, weight: types.FontWeight, style: types.FontStyle) ?[]const SubFace {
     if (custom_index >= MAX_CUSTOM) return null;
-    const c = fonts.composites[custom_index];
-    const wants_bold = weight.isBold();
-    const wants_italic = style != .normal;
-    const order: []const usize = if (wants_bold and wants_italic)
-        &.{ 3, 1, 2, 0 }
-    else if (wants_bold)
-        &.{ 1, 0, 3, 2 }
-    else if (wants_italic)
-        &.{ 2, 0, 3, 1 }
-    else
-        &.{ 0, 1, 2, 3 };
-    for (order) |v| if (c[v].len > 0) return c[v];
-    return null;
+    const group = matchGroup(fonts.composites[custom_index], weight, style) orelse return null;
+    return if (group.faces.len > 0) group.faces else null;
+}
+
+/// The face of family `handle` for a weight and style: an @font-face family's matched
+/// group's first available font (`matchGroup`), else `FontEntry.variantFor`.
+fn variantOf(fonts: *const Fonts, entry: FontEntry, handle: Handle, weight: types.FontWeight, style: types.FontStyle) FontEntry.Variant {
+    const raw = @intFromEnum(handle);
+    if (raw >= 5 and raw - 5 < MAX_CUSTOM) {
+        if (matchGroup(fonts.composites[raw - 5], weight, style)) |group| if (group.first) |v| return v;
+    }
+    return entry.variantFor(weight, style);
 }
 
 /// Whether a font serves `cp` followed by `next`: an emoji presentation selector
@@ -932,13 +990,13 @@ pub fn faceFor(fonts: *const Fonts, chain: []const types.FontFamily, primary: Ha
             }
         }
         const entry = fonts.entryFor(familyToHandle(family)) orelse continue;
-        const v = entry.variantFor(weight, style);
+        const v = fonts.variantOf(entry, familyToHandle(family), weight, style);
         if (!hasGlyph(v.hb_font, cp) or !servesSequence(v.hb_font, cp, next)) continue;
         return .{ .hb_font = v.hb_font, .ft_face = v.ft_face, .pending = pending, .family = if (family == .custom) family.custom else null };
     }
     if (fonts.systemFallbackFor(chain, weight, style, cp, emojiPresentation(cp, next))) |v| return .{ .hb_font = v.hb_font, .ft_face = v.ft_face, .pending = pending };
     const entry = fonts.entryFor(primary) orelse return null;
-    const v = entry.variantFor(weight, style);
+    const v = fonts.variantOf(entry, primary, weight, style);
     return .{ .hb_font = v.hb_font, .ft_face = v.ft_face, .pending = pending };
 }
 
@@ -1039,20 +1097,20 @@ fn entryFor(fonts: *const Fonts, handle: Handle) ?FontEntry {
 /// The family's face for a weight and style (`FontEntry.variantFor`).
 pub fn entryVariant(fonts: *const Fonts, handle: Handle, weight: types.FontWeight, style: types.FontStyle) ?FontEntry.Variant {
     const entry = fonts.entryFor(handle) orelse return null;
-    return entry.variantFor(weight, style);
+    return fonts.variantOf(entry, handle, weight, style);
 }
 
 /// The HarfBuzz font to shape a run with: the family's face matching the
 /// run's weight and style, or its regular face.
 pub fn getVariant(fonts: *const Fonts, handle: Handle, weight: types.FontWeight, style: types.FontStyle) ?*hb.hb_font_t {
     const entry = fonts.entryFor(handle) orelse return null;
-    return entry.variantFor(weight, style).hb_font;
+    return fonts.variantOf(entry, handle, weight, style).hb_font;
 }
 
 /// `setFontSize` for the face `getVariant` would return.
 pub fn setFontSizeVariant(fonts: *const Fonts, handle: Handle, weight: types.FontWeight, style: types.FontStyle, size_px: f32) void {
     const entry = fonts.entryFor(handle) orelse return;
-    const v = entry.variantFor(weight, style);
+    const v = fonts.variantOf(entry, handle, weight, style);
     setFaceSize(v.ft_face, v.hb_font, size_px);
 }
 

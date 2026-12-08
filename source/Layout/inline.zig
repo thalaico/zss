@@ -954,7 +954,7 @@ fn addTextByFace(layout: *Layout, ifc: *Ifc, box: Ifc.Size, text: []const u8, fo
     // The first family is the primary one and not a composite face: a character it
     // has is its own (cluster matching takes the first family that has it).
     const first_simple = chain.len > 0 and Fonts.handleOf(chain[0]) == primary and switch (chain[0]) {
-        .custom => |idx| fonts.composites[idx][0].len + fonts.composites[idx][1].len + fonts.composites[idx][2].len + fonts.composites[idx][3].len == 0,
+        .custom => |idx| fonts.composites[idx].len == 0,
         else => true,
     };
     const primary_choice: Fonts.Choice = .{ .hb_font = primary_font, .ft_face = primary_variant.ft_face };
