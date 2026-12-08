@@ -929,7 +929,7 @@ pub const InlineFormattingContext = struct {
         pub const max_glyphs = 8;
         /// What shaped it (`inline.zig` `joinKey`): text is shaped together only with
         /// text of an equal key.
-        key: [7]i64,
+        key: [6]i64,
         /// Its last typographic character units (at most two), as shaped.
         text: [32]u8,
         text_len: u8,

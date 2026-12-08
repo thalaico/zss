@@ -829,6 +829,9 @@ pub const SubFace = struct {
     weight_min: f32 = 400,
     weight_max: f32 = 400,
     wght_axis: bool = false,
+    /// The rule's `font-feature-settings` descriptor (CSS Fonts 4 §4.7), applied before
+    /// the properties' features (§7.2).
+    features: []const types.Feature = &.{},
 
     pub fn inRange(sub: SubFace, cp: u21) bool {
         if (sub.ranges.len == 0) return true;
@@ -847,6 +850,12 @@ pub const Choice = struct {
     pending: ?Pending = null,
     /// The `wght` axis value to shape and draw with (a variable face); 0: none set.
     wght: f32 = 0,
+    /// The family of the font chain the face is of, a custom index (an @font-face or an
+    /// installed family by name: `Environment.custom_font_names`); null: a generic
+    /// family, the system fallback face. `@font-feature-values` names resolve per family.
+    family: ?u8 = null,
+    /// The `font-feature-settings` descriptor of the face's @font-face rule.
+    features: []const types.Feature = &.{},
 
     pub const Pending = struct { family: u8, face: u16 };
 };
@@ -917,7 +926,7 @@ pub fn faceFor(fonts: *const Fonts, chain: []const types.FontFamily, primary: Ha
                     // descriptor's range, on its `wght` axis (Blink: the selection request's
                     // weight clamped to the face's capabilities).
                     const wght: f32 = if (sub.wght_axis) std.math.clamp(@as(f32, @floatFromInt(@intFromEnum(weight))), sub.weight_min, sub.weight_max) else 0;
-                    return .{ .hb_font = hb_font, .ft_face = sub.ft_face.?, .pending = pending, .wght = wght };
+                    return .{ .hb_font = hb_font, .ft_face = sub.ft_face.?, .pending = pending, .wght = wght, .family = family.custom, .features = sub.features };
                 }
                 continue;
             }
@@ -925,13 +934,34 @@ pub fn faceFor(fonts: *const Fonts, chain: []const types.FontFamily, primary: Ha
         const entry = fonts.entryFor(familyToHandle(family)) orelse continue;
         const v = entry.variantFor(weight, style);
         if (!hasGlyph(v.hb_font, cp) or !servesSequence(v.hb_font, cp, next)) continue;
-        return .{ .hb_font = v.hb_font, .ft_face = v.ft_face, .pending = pending };
+        return .{ .hb_font = v.hb_font, .ft_face = v.ft_face, .pending = pending, .family = if (family == .custom) family.custom else null };
     }
     if (fonts.systemFallbackFor(chain, weight, style, cp, emojiPresentation(cp, next))) |v| return .{ .hb_font = v.hb_font, .ft_face = v.ft_face, .pending = pending };
     const entry = fonts.entryFor(primary) orelse return null;
     const v = entry.variantFor(weight, style);
     return .{ .hb_font = v.hb_font, .ft_face = v.ft_face, .pending = pending };
 }
+
+/// Whether `font`'s GSUB table has the feature `tag` for `script`'s OpenType script (or
+/// the one HarfBuzz falls back to), default language system: Blink's
+/// `OpenTypeCapsSupport::SupportsOpenTypeFeature`, which decides whether small capitals
+/// are synthesized (CSS Fonts 4 §6.6). AAT fonts (morx without GSUB) are not looked into.
+pub fn supportsFeature(font: *hb.hb_font_t, script: hb.hb_script_t, tag: [4]u8) bool {
+    const face = hb.hb_font_get_face(font);
+    if (hb_ot_layout_has_substitution(face) == 0) return false;
+    var script_tags: [2]hb.hb_tag_t = .{ 0, 0 };
+    var count: c_uint = script_tags.len;
+    hb_ot_tags_from_script_and_language(script, null, &count, &script_tags, null, null);
+    const gsub = hb.hb_tag_from_string("GSUB", 4);
+    var script_index: c_uint = 0;
+    _ = hb_ot_layout_table_select_script(face, gsub, count, &script_tags, &script_index, null);
+    // HB_OT_LAYOUT_DEFAULT_LANGUAGE_INDEX
+    return hb_ot_layout_language_find_feature(face, gsub, script_index, 0xFFFF, hb.hb_tag_from_string(&tag, 4), null) != 0;
+}
+extern fn hb_ot_layout_has_substitution(face: ?*hb.hb_face_t) hb.hb_bool_t;
+extern fn hb_ot_tags_from_script_and_language(script: hb.hb_script_t, language: hb.hb_language_t, script_count: *c_uint, script_tags: [*]hb.hb_tag_t, language_count: ?*c_uint, language_tags: ?[*]hb.hb_tag_t) void;
+extern fn hb_ot_layout_table_select_script(face: ?*hb.hb_face_t, table_tag: hb.hb_tag_t, script_count: c_uint, script_tags: [*]const hb.hb_tag_t, script_index: ?*c_uint, chosen_script: ?*hb.hb_tag_t) hb.hb_bool_t;
+extern fn hb_ot_layout_language_find_feature(face: ?*hb.hb_face_t, table_tag: hb.hb_tag_t, script_index: c_uint, language_index: c_uint, feature_tag: hb.hb_tag_t, feature_index: ?*c_uint) hb.hb_bool_t;
 
 pub fn init() Fonts {
     return .{};

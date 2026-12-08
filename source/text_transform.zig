@@ -189,3 +189,38 @@ test "full case mappings" {
         try std.testing.expectEqualStrings(cs[2], out);
     }
 }
+
+/// Blink's SmallCapsIterator behaviour of a code point (CSS Fonts 4 §6.6 synthesis):
+/// whether it changes when uppercased (`UCHAR_CHANGES_WHEN_UPPERCASED`); null for a
+/// code point with a non-zero canonical combining class (a mark), which keeps the
+/// behaviour of the character before it.
+pub fn smallCapsUppercaseNeeded(cp: u21) ?bool {
+    if (func("u_getCombiningClass")(cp) != 0) return null;
+    return func("u_hasBinaryProperty")(cp, icu.UCHAR_CHANGES_WHEN_UPPERCASED) != 0;
+}
+
+pub const CaseChange = enum { upper, lower };
+
+/// `text` case-mapped a code point at a time (Blink's
+/// CaseMappingHarfBuzzBufferFiller slow path: each character maps to its full mapping,
+/// which keeps the character's cluster), appended to `out`, with the offset in `text`
+/// of every byte appended in `sources` (offset by `base`).
+pub fn mapByCodePoint(allocator: std.mem.Allocator, text: []const u8, change: CaseChange, base: u32, out: *std.ArrayListUnmanaged(u8), sources: *std.ArrayListUnmanaged(u32)) error{OutOfMemory}!void {
+    const kind: Kind = switch (change) {
+        .upper => .upper,
+        .lower => .lower,
+    };
+    const m = mapFor(kind) orelse return error.OutOfMemory;
+    var i: usize = 0;
+    while (i < text.len) {
+        const d = decodeAt(text, i);
+        const src = text[i..][0..d.len];
+        var buf: [32]u8 = undefined;
+        var status: icu.UErrorCode = icu.U_ZERO_ERROR;
+        const needed = call(kind, m, &buf, buf.len, src, &status);
+        const mapped: []const u8 = if (status > icu.U_ZERO_ERROR or needed < 0 or needed > buf.len) src else buf[0..@intCast(needed)];
+        try out.appendSlice(allocator, mapped);
+        try sources.appendNTimes(allocator, base + @as(u32, @intCast(i)), mapped.len);
+        i += d.len;
+    }
+}

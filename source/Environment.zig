@@ -109,6 +109,14 @@ shadow_lists: std.StringHashMapUnmanaged(*const zss.values.types.ShadowList) = .
 variation_lists: std.StringHashMapUnmanaged(*const zss.values.types.VariationList) = .empty,
 /// `font-feature-settings` lists (`internFeatureList`).
 feature_lists: std.StringHashMapUnmanaged(*const zss.values.types.FeatureList) = .empty,
+/// `font-variant-alternates` values (`internAlternates`), by their serialization; the
+/// values and their names live in `alternates_arena`.
+alternates: std.StringHashMapUnmanaged(*const zss.values.types.Alternates) = .empty,
+alternates_arena: std.heap.ArenaAllocator.State = .{},
+/// The `@font-feature-values` rules of the document's style sheets (CSS Fonts 4 §6.9),
+/// set by the host from `Stylesheet.font_feature_values` before layout; text shaping
+/// resolves `font-variant-alternates` names with it.
+font_feature_values: ?*const zss.font_feature_values.Table = null,
 /// `stroke-dasharray` lists (`internDashList`).
 dash_lists: std.StringHashMapUnmanaged(*const zss.values.types.DashList) = .empty,
 /// Names of counters and counter styles (<custom-ident>s, case-sensitive) that
@@ -396,6 +404,8 @@ pub fn deinit(env: *Environment) void {
         }
         env.feature_lists.deinit(env.allocator);
     }
+    env.alternates.deinit(env.allocator);
+    env.alternates_arena.promote(env.allocator).deinit();
     {
         var it = env.dash_lists.iterator();
         while (it.next()) |entry| {
@@ -1179,6 +1189,42 @@ pub fn internFeatureList(env: *Environment, features: []const zss.values.types.F
     copy.* = .{ .features = copy_features };
     entry.key_ptr.* = owned_key;
     entry.value_ptr.* = copy;
+    return copy;
+}
+
+/// The environment's copy of the `font-variant-alternates` value `value` (its names
+/// copied), one per serialization.
+pub fn internAlternates(env: *Environment, value: zss.values.types.Alternates) !*const zss.values.types.Alternates {
+    var key: std.ArrayListUnmanaged(u8) = .empty;
+    defer key.deinit(env.allocator);
+    try value.write(key.writer(env.allocator));
+    if (env.alternates.get(key.items)) |found| return found;
+    var arena = env.alternates_arena.promote(env.allocator);
+    defer env.alternates_arena = arena.state;
+    const a = arena.allocator();
+    const dupeName = struct {
+        fn f(al: std.mem.Allocator, n: ?[]const u8) !?[]const u8 {
+            return if (n) |x| try al.dupe(u8, x) else null;
+        }
+    }.f;
+    const dupeNames = struct {
+        fn f(al: std.mem.Allocator, names: []const []const u8) ![]const []const u8 {
+            const out = try al.alloc([]const u8, names.len);
+            for (names, out) |n, *o| o.* = try al.dupe(u8, n);
+            return out;
+        }
+    }.f;
+    const copy = try a.create(zss.values.types.Alternates);
+    copy.* = .{
+        .stylistic = try dupeName(a, value.stylistic),
+        .historical_forms = value.historical_forms,
+        .styleset = try dupeNames(a, value.styleset),
+        .character_variant = try dupeNames(a, value.character_variant),
+        .swash = try dupeName(a, value.swash),
+        .ornaments = try dupeName(a, value.ornaments),
+        .annotation = try dupeName(a, value.annotation),
+    };
+    try env.alternates.put(env.allocator, try a.dupe(u8, key.items), copy);
     return copy;
 }
 

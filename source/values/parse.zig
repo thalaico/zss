@@ -364,6 +364,7 @@ pub const Urls = struct {
 };
 
 pub const background = @import("parse/background.zig");
+pub const font_variant = @import("parse/font_variant.zig");
 
 pub fn cssWideKeyword(ctx: *Context) ?types.CssWideKeyword {
     return keyword(ctx, types.CssWideKeyword, &.{

@@ -1040,18 +1040,305 @@ fn uniteUsedFont(ifc: *Ifc, box: Ifc.Size, face: Fonts.FT_Face, size: f32) void 
     slice.items(.below)[box] = @max(slice.items(.below)[box], below);
 }
 
-/// Shape `text[begin..stop]` with one face and record its font run (extending the
-/// last run when nothing about the font changes).
+/// Shape `text[begin..stop]` with one face. `font-variant-caps` the face does not
+/// have is synthesized as Blink does (CSS Fonts 4 §6.6: "user agents must simulate a
+/// small-caps font"; `OpenTypeCapsSupport`, `SmallCapsIterator`): the text is split
+/// into runs of characters that change when uppercased and the rest, and a run that
+/// needs it is case-mapped and drawn at 70% of the size (Blink's
+/// `kSmallCapsFontSizeMultiplier`, rounded to a whole size).
 fn addFaceText(layout: *Layout, ifc: *Ifc, box: Ifc.Size, primary_face: ?Fonts.FT_Face, text: []const u8, begin: usize, stop: usize, font: zss.values.groups.Tag.ComputedValues(.font), choice: Fonts.Choice, item: *ItemAdvance) !void {
     const size = font.font_size.px_val();
+    if (font.font_variant_caps == .normal or begin >= stop)
+        return addFaceRun(layout, ifc, box, primary_face, text, begin, stop, null, font, choice, size, .normal, item);
+    Fonts.setFaceSize(choice.ft_face, choice.hb_font, size);
+    const caps: CapsSupport = .determine(choice.hb_font, runScript(text[begin..stop]), font.font_variant_caps, font.font_synthesis_small_caps == .auto);
+    if (!caps.needsRunCaseSplitting())
+        return addFaceRun(layout, ifc, box, primary_face, text, begin, stop, null, font, choice, size, caps.featureToUse(.same_case), item);
+    const allocator = layout.allocator;
+    var mapped: std.ArrayListUnmanaged(u8) = .empty;
+    defer mapped.deinit(allocator);
+    var sources: std.ArrayListUnmanaged(u32) = .empty;
+    defer sources.deinit(allocator);
+    var run_begin = begin;
+    var current: ?RunCase = null;
+    var i = begin;
+    while (true) {
+        const at_end = i >= stop;
+        var len: usize = 0;
+        var behaviour: ?RunCase = current;
+        if (!at_end) {
+            len = @min(stop - i, std.unicode.utf8ByteSequenceLength(text[i]) catch 1);
+            const cp: u21 = std.unicode.utf8Decode(text[i..][0..len]) catch std.unicode.replacement_character;
+            if (zss.text_transform.smallCapsUppercaseNeeded(cp)) |upper| behaviour = if (upper) .uppercase_needed else .same_case;
+        }
+        if (at_end or (current != null and behaviour != current and i > run_begin)) {
+            const run_case = current orelse .same_case;
+            // Blink shapes each case run apart (`HarfBuzzShaper::ShapeSegment`): no
+            // kerning or context across the boundary.
+            if (run_begin != begin) ifc.shape_tail = null;
+            const run_size: f32 = if (caps.needsSyntheticFont(run_case)) @round(size * 0.7) else size;
+            const feature = caps.featureToUse(run_case);
+            if (caps.caseChange(run_case)) |change| {
+                mapped.clearRetainingCapacity();
+                sources.clearRetainingCapacity();
+                try zss.text_transform.mapByCodePoint(allocator, text[run_begin..i], change, @intCast(run_begin), &mapped, &sources);
+                try addFaceRun(layout, ifc, box, primary_face, mapped.items, 0, mapped.items.len, sources.items, font, choice, run_size, feature, item);
+            } else {
+                try addFaceRun(layout, ifc, box, primary_face, text, run_begin, i, null, font, choice, run_size, feature, item);
+            }
+            if (at_end) break;
+            run_begin = i;
+        }
+        current = behaviour;
+        i += len;
+    }
+}
+
+/// Blink `SmallCapsIterator::SmallCapsBehavior`.
+const RunCase = enum { same_case, uppercase_needed };
+
+/// Blink `OpenTypeCapsSupport`: what of `font-variant-caps` the face has (its GSUB
+/// features for the run's script) and what is synthesized. AAT faces are read as
+/// having nothing (not done: Blink reads their morx feature selectors).
+const CapsSupport = struct {
+    requested: zss.values.types.FontVariantCaps,
+    support: enum { full, fallback, none } = .full,
+    synthesis: enum { none, lower_to_small_caps, upper_to_small_caps, both_to_small_caps } = .none,
+    /// `font-synthesis-small-caps: auto`.
+    allowed: bool,
+
+    fn determine(font: *hb.hb_font_t, script: hb.hb_script_t, requested: zss.values.types.FontVariantCaps, allowed: bool) CapsSupport {
+        var s: CapsSupport = .{ .requested = requested, .allowed = allowed };
+        const has = struct {
+            fn f(fo: *hb.hb_font_t, sc: hb.hb_script_t, comptime tag: *const [4]u8) bool {
+                return Fonts.supportsFeature(fo, sc, tag.*);
+            }
+        }.f;
+        switch (requested) {
+            .normal => {},
+            .small_caps => if (!has(font, script, "smcp")) {
+                s.support = .none;
+                s.synthesis = .lower_to_small_caps;
+            },
+            .all_small_caps => if (!(has(font, script, "smcp") and has(font, script, "c2sc"))) {
+                s.support = .none;
+                s.synthesis = .both_to_small_caps;
+            },
+            .petite_caps => if (!has(font, script, "pcap")) {
+                if (has(font, script, "smcp")) s.support = .fallback else {
+                    s.support = .none;
+                    s.synthesis = .lower_to_small_caps;
+                }
+            },
+            .all_petite_caps => if (!(has(font, script, "pcap") and has(font, script, "c2pc"))) {
+                if (has(font, script, "smcp") and has(font, script, "c2sc")) s.support = .fallback else {
+                    s.support = .none;
+                    s.synthesis = .both_to_small_caps;
+                }
+            },
+            .unicase => if (!has(font, script, "unic")) {
+                s.synthesis = .upper_to_small_caps;
+                s.support = if (has(font, script, "smcp")) .fallback else .none;
+            },
+            .titling_caps => if (!has(font, script, "titl")) {
+                s.support = .none;
+            },
+        }
+        return s;
+    }
+
+    fn featureToUse(s: CapsSupport, run: RunCase) zss.values.types.FontVariantCaps {
+        if (s.support == .full) return s.requested;
+        if (s.support == .fallback) {
+            if (s.requested == .all_petite_caps) return .all_small_caps;
+            if (s.requested == .petite_caps or (s.requested == .unicase and run == .same_case)) return .small_caps;
+        }
+        return .normal;
+    }
+
+    fn needsRunCaseSplitting(s: CapsSupport) bool {
+        return s.support != .full and s.requested != .titling_caps and s.allowed;
+    }
+
+    fn needsSyntheticFont(s: CapsSupport, run: RunCase) bool {
+        if (s.support != .none or s.requested == .titling_caps or !s.allowed) return false;
+        return switch (run) {
+            .uppercase_needed => s.synthesis == .lower_to_small_caps or s.synthesis == .both_to_small_caps,
+            .same_case => s.synthesis == .upper_to_small_caps or s.synthesis == .both_to_small_caps,
+        };
+    }
+
+    fn caseChange(s: CapsSupport, run: RunCase) ?zss.text_transform.CaseChange {
+        if (s.support == .full or !s.allowed) return null;
+        return switch (run) {
+            .same_case => if (s.support == .fallback and (s.synthesis == .both_to_small_caps or s.synthesis == .upper_to_small_caps)) .lower else null,
+            .uppercase_needed => if (s.support != .fallback and (s.synthesis == .lower_to_small_caps or s.synthesis == .both_to_small_caps)) .upper else null,
+        };
+    }
+};
+
+/// The script of a run of text for feature lookups: its first character of a script
+/// other than Common and Inherited (Common when there is none).
+fn runScript(text: []const u8) hb.hb_script_t {
+    const funcs = hb.hb_unicode_funcs_get_default();
+    var it = std.unicode.Utf8View.initUnchecked(text).iterator();
+    while (it.nextCodepoint()) |cp| {
+        const script = hb.hb_unicode_script(funcs, cp);
+        if (script != hb.HB_SCRIPT_COMMON and script != hb.HB_SCRIPT_INHERITED and script != hb.HB_SCRIPT_UNKNOWN) return script;
+    }
+    return hb.HB_SCRIPT_COMMON;
+}
+
+/// The OpenType features `text` is shaped with (CSS Fonts 4 §7.2, "Feature and
+/// variation precedence"): the face's @font-face `font-feature-settings` descriptor;
+/// the features `font-variant` and `font-kerning` ask for (Blink's order:
+/// `font-variant-alternates` resolved for the face's family, `caps` — what the face
+/// supports of `font-variant-caps` —, kerning, the ligatures, east asian, numeric,
+/// position); the optional ligatures off for a non-zero `letter-spacing` (CSS Text 3
+/// §7.2); `font-feature-settings` last. A later feature of a tag overrides an earlier
+/// one (HarfBuzz). Lists are interned per layout (`internFeatures`); with nothing but
+/// `font-feature-settings` the property's own list is used.
+/// Spec over Chromium: Blink appends `font-variant-position` after
+/// `font-feature-settings`, so `"subs" 0` does not turn `sub` off there.
+fn shapingFeatures(env: *const zss.Environment, font: zss.values.groups.Tag.ComputedValues(.font), choice: Fonts.Choice, caps: zss.values.types.FontVariantCaps) !zss.values.types.FontFeatureSettings {
+    const types = zss.values.types;
+    const letter_spacing = TextSpacing.of(font).letter != 0;
+    if (choice.features.len == 0 and caps == .normal and font.font_kerning != .none and !letter_spacing and
+        font.font_variant_ligatures.isNormal() and font.font_variant_position == .normal and font.font_variant_numeric.isNormal() and
+        font.font_variant_east_asian.isNormal() and font.font_variant_alternates == .normal)
+        return font.font_feature_settings;
+    const arena = shape_arena.allocator();
+    var list: std.ArrayListUnmanaged(types.Feature) = .empty;
+    const add = struct {
+        fn f(l: *std.ArrayListUnmanaged(types.Feature), a: Allocator, comptime tag: *const [4]u8, value: u32) !void {
+            try l.append(a, .{ .tag = tag.*, .value = value });
+        }
+    }.f;
+    try list.appendSlice(arena, choice.features);
+    switch (font.font_variant_alternates) {
+        .normal => {},
+        .list => |alternates| {
+            const family: ?[]const u8 = if (choice.family) |idx| (if (idx < env.custom_font_names.len) env.custom_font_names[idx] else null) else null;
+            try zss.font_feature_values.resolve(env.font_feature_values, alternates, family, &list, arena);
+        },
+    }
+    switch (caps) {
+        .normal => {},
+        .small_caps => try add(&list, arena, "smcp", 1),
+        .all_small_caps => {
+            try add(&list, arena, "c2sc", 1);
+            try add(&list, arena, "smcp", 1);
+        },
+        .petite_caps => try add(&list, arena, "pcap", 1),
+        .all_petite_caps => {
+            try add(&list, arena, "c2pc", 1);
+            try add(&list, arena, "pcap", 1);
+        },
+        .unicase => try add(&list, arena, "unic", 1),
+        .titling_caps => try add(&list, arena, "titl", 1),
+    }
+    if (font.font_kerning == .none) try add(&list, arena, "kern", 0);
+    const lig = font.font_variant_ligatures;
+    if (lig.none) {
+        inline for (.{ "liga", "clig", "dlig", "hlig", "calt" }) |tag| try add(&list, arena, tag, 0);
+    } else {
+        if (lig.common == .off) {
+            try add(&list, arena, "liga", 0);
+            try add(&list, arena, "clig", 0);
+        }
+        if (lig.discretionary == .on) try add(&list, arena, "dlig", 1);
+        if (lig.historical == .on) try add(&list, arena, "hlig", 1);
+        if (lig.contextual == .off) try add(&list, arena, "calt", 0);
+    }
+    const ea = font.font_variant_east_asian;
+    switch (ea.variant) {
+        .normal => {},
+        .jis78 => try add(&list, arena, "jp78", 1),
+        .jis83 => try add(&list, arena, "jp83", 1),
+        .jis90 => try add(&list, arena, "jp90", 1),
+        .jis04 => try add(&list, arena, "jp04", 1),
+        .simplified => try add(&list, arena, "smpl", 1),
+        .traditional => try add(&list, arena, "trad", 1),
+    }
+    switch (ea.width) {
+        .normal => {},
+        .full_width => try add(&list, arena, "fwid", 1),
+        .proportional_width => try add(&list, arena, "pwid", 1),
+    }
+    if (ea.ruby) try add(&list, arena, "ruby", 1);
+    const num = font.font_variant_numeric;
+    switch (num.figure) {
+        .normal => {},
+        .lining => try add(&list, arena, "lnum", 1),
+        .oldstyle => try add(&list, arena, "onum", 1),
+    }
+    switch (num.spacing) {
+        .normal => {},
+        .proportional => try add(&list, arena, "pnum", 1),
+        .tabular => try add(&list, arena, "tnum", 1),
+    }
+    switch (num.fraction) {
+        .normal => {},
+        .stacked => try add(&list, arena, "afrc", 1),
+        .diagonal => try add(&list, arena, "frac", 1),
+    }
+    if (num.ordinal) try add(&list, arena, "ordn", 1);
+    if (num.slashed_zero) try add(&list, arena, "zero", 1);
+    switch (font.font_variant_position) {
+        .normal => {},
+        .sub => try add(&list, arena, "subs", 1),
+        .super => try add(&list, arena, "sups", 1),
+    }
+    // CSS Text 3 §7.2: optional ligatures off with letter-spacing (Blink: liga, clig
+    // and calt off; dlig and hlig not turned on).
+    if (letter_spacing) {
+        inline for (.{ "liga", "clig", "calt", "dlig", "hlig" }) |tag| try add(&list, arena, tag, 0);
+    }
+    const ffs: []const types.Feature = switch (font.font_feature_settings) {
+        .normal => &.{},
+        .list => |l| l.features,
+    };
+    if (list.items.len == 0) return font.font_feature_settings;
+    try list.appendSlice(arena, ffs);
+    return .{ .list = try internFeatures(list.items) };
+}
+
+/// The per-layout copy of the feature list `features`: one pointer per list, which
+/// shaping caches and joins compare (`ShapeKey`, `joinKey`). Freed with the shape cache.
+fn internFeatures(features: []const zss.values.types.Feature) !*const zss.values.types.FeatureList {
+    const arena = shape_arena.allocator();
+    const key = std.mem.sliceAsBytes(features);
+    const entry = try feature_lists.getOrPut(arena, key);
+    if (entry.found_existing) return entry.value_ptr.*;
+    const copy = try arena.create(zss.values.types.FeatureList);
+    copy.* = .{ .features = try arena.dupe(zss.values.types.Feature, features) };
+    entry.key_ptr.* = std.mem.sliceAsBytes(copy.features);
+    entry.value_ptr.* = copy;
+    return copy;
+}
+threadlocal var feature_lists: std.StringHashMapUnmanaged(*const zss.values.types.FeatureList) = .{};
+
+/// Shape `text[begin..stop]` with one face at `size` and record its font run
+/// (extending the last run when nothing about the font changes). `sources`: `text` is
+/// a case-mapped copy, and `sources[i]` is the offset in the text node of its byte `i`.
+fn addFaceRun(layout: *Layout, ifc: *Ifc, box: Ifc.Size, primary_face: ?Fonts.FT_Face, text: []const u8, begin: usize, stop: usize, sources: ?[]const u32, font: zss.values.groups.Tag.ComputedValues(.font), choice: Fonts.Choice, size: f32, caps: zss.values.types.FontVariantCaps, item: *ItemAdvance) !void {
     if (font.line_height == .normal and primary_face != null and choice.ft_face != primary_face.? and begin < stop)
         uniteUsedFont(ifc, box, choice.ft_face, size);
     Fonts.setFaceSize(choice.ft_face, choice.hb_font, size);
-    const variation: Fonts.Variation = .of(choice, size, .of(font));
+    // The variation is the font size's also in a synthesized small-caps run (Blink
+    // `CreateScaledFontData` copies the platform data, its variation coordinates
+    // included — measured: Inter small-caps "ello" at 32px is 53px, 22px "ELLO" 52px).
+    const variation: Fonts.Variation = .of(choice, font.font_size.px_val(), .of(font));
     Fonts.setVariations(choice.hb_font, variation);
+    const features = try shapingFeatures(layout.computer.env, font, choice, caps);
     const glyph_start: u32 = @intCast(ifc.glyphs.len);
-    try ifcAddText(layout.box_tree, ifc, text, begin, stop, choice.hb_font, .of(font), .of(font), font.font_feature_settings, font.font_kerning != .none, item);
+    try ifcAddText(layout.box_tree, ifc, text, begin, stop, choice.hb_font, .of(font), .of(font), features, item);
     const glyph_end: u32 = @intCast(ifc.glyphs.len);
+    if (sources) |map| {
+        for (ifc.glyphs.items(.src)[glyph_start..glyph_end]) |*src| {
+            src.* = if (src.* < map.len) map[src.*] else if (map.len > 0) map[map.len - 1] + 1 else 0;
+        }
+    }
     if (glyph_end == glyph_start) return;
     const pending_family: zss.values.types.FontFamilyPending = if (choice.pending) |p| @enumFromInt(p.family) else .none;
     const pending_face: u16 = if (choice.pending) |p| p.face else 0;
@@ -1091,7 +1378,7 @@ fn addFaceText(layout: *Layout, ifc: *Ifc, box: Ifc.Size, primary_face: ?Fonts.F
 
 /// Shape `text[begin..stop]` (a text node's text, or the part of it one face draws)
 /// with `font` and append its glyphs; source offsets are into `text`.
-fn ifcAddText(box_tree: BoxTreeManaged, ifc: *Ifc, text: []const u8, begin: usize, stop: usize, font: *hb.hb_font_t, white_space: zss.values.types.WhiteSpace, spacing: TextSpacing, features: zss.values.types.FontFeatureSettings, kerning: bool, item: *ItemAdvance) !void {
+fn ifcAddText(box_tree: BoxTreeManaged, ifc: *Ifc, text: []const u8, begin: usize, stop: usize, font: *hb.hb_font_t, white_space: zss.values.types.WhiteSpace, spacing: TextSpacing, features: zss.values.types.FontFeatureSettings, item: *ItemAdvance) !void {
     const buffer = hb.hb_buffer_create() orelse unreachable;
     defer hb.hb_buffer_destroy(buffer);
     // TODO: Need to put a limit on the length of text
@@ -1110,7 +1397,7 @@ fn ifcAddText(box_tree: BoxTreeManaged, ifc: *Ifc, text: []const u8, begin: usiz
     // time (Blink shapes a text item whole: kerning and ligatures see the spaces —
     // Liberation Sans kerns " T" by 18/64 px). A segment ends at a tab or a forced
     // break, which are not shaped.
-    var seg: Segment = .{ .pre_wrap = white_space.preWrap(), .spacing = spacing, .features = features, .kerning = kerning };
+    var seg: Segment = .{ .pre_wrap = white_space.preWrap(), .spacing = spacing, .features = features };
     defer seg.deinit(allocator);
     // The text item the runs belong to (Blink: one item per text node, split at
     // forced breaks); its width is rounded up as a whole (`ItemAdvance`).
@@ -1151,7 +1438,7 @@ fn ifcAddText(box_tree: BoxTreeManaged, ifc: *Ifc, text: []const u8, begin: usiz
         } else if (ch == '\t') {
             if (try seg.addText(allocator, text, run_begin, i)) ifc.ends_in_collapsible_space = false;
             try seg.flush(box_tree, ifc, buffer, font, item, wrap);
-            const space = try shapeRun(buffer, font, " ", .{ .kerning = seg.kerning }, seg.features);
+            const space = try shapeRun(buffer, font, " ", seg.features);
             const space_advance: u16 = if (space.len > 0) @intCast(std.math.clamp(unitsCeil(space[0].advance), 0, std.math.maxInt(u16))) else 0;
             try box_tree.appendSpecialGlyph(ifc, .Tab, space_advance);
             setSrc(ifc, 2, i);
@@ -1182,10 +1469,8 @@ const Segment = struct {
     pre_wrap: bool = false,
     /// `letter-spacing` / `word-spacing` of the text (CSS Text 3 §7).
     spacing: TextSpacing = .{},
-    /// `font-feature-settings` of the text (CSS Fonts 4 §6.12).
+    /// The OpenType features the text is shaped with (`shapingFeatures`).
     features: zss.values.types.FontFeatureSettings = .normal,
-    /// `font-kerning` is not `none` (CSS Fonts 4 §6.4).
-    kerning: bool = true,
 
     const Piece = struct {
         kind: enum { text, collapsed_space, preserved_spaces },
@@ -1230,17 +1515,16 @@ const Segment = struct {
         }
         if (seg.pieces.items.len == 0) return;
         const allocator = box_tree.ptr.allocator;
-        const toggles: Toggles = .{ .ligatures = seg.spacing.letter == 0, .kerning = seg.kerning };
-        const key = joinKey(font, toggles, seg.features, seg.spacing);
+        const key = joinKey(font, seg.features, seg.spacing);
         // CSS Text 3 §7.3: shaped with the text before it, across the inline box
         // boundaries between them that do not break shaping (Blink shapes the items of
         // a run of one font as one text): its glyphs, and the last advance of the text
         // before as shaped with it.
         const joined: ?Joined = if (ifc.shape_tail) |*tail|
-            (if (std.meta.eql(tail.key, key)) try shapeJoined(buffer, font, tail, seg.text.items, toggles, seg.features) else null)
+            (if (std.meta.eql(tail.key, key)) try shapeJoined(buffer, font, tail, seg.text.items, seg.features) else null)
         else
             null;
-        const shaped = if (joined) |j| j.glyphs else try shapeRun(buffer, font, seg.text.items, toggles, seg.features);
+        const shaped = if (joined) |j| j.glyphs else try shapeRun(buffer, font, seg.text.items, seg.features);
         if (joined) |j| patchTail(ifc, &ifc.shape_tail.?, j.tail_advance);
         ifc.shape_tail = null;
         const t_glyphs = Layout.now();
@@ -1302,14 +1586,14 @@ const Segment = struct {
 /// What a text is shaped with: two texts are shaped as one only when it is equal
 /// (Blink breaks shaping where the font differs: its description holds the spacing
 /// and the features too).
-fn joinKey(font: *hb.hb_font_t, toggles: Toggles, features: zss.values.types.FontFeatureSettings, spacing: TextSpacing) [7]i64 {
+fn joinKey(font: *hb.hb_font_t, features: zss.values.types.FontFeatureSettings, spacing: TextSpacing) [6]i64 {
     const k = fontKey(font);
     const features_ptr: usize = switch (features) {
         .normal => 0,
         .list => |l| @intFromPtr(l),
     };
     return .{
-        @bitCast(@as(u64, k.ptr)),                                       k.x_scale, k.y_scale, @bitCast(k.coords), @as(u2, @bitCast(toggles)),
+        @bitCast(@as(u64, k.ptr)),        k.x_scale,                                                                         k.y_scale, @bitCast(k.coords),
         @bitCast(@as(u64, features_ptr)), (@as(i64, spacing.letter) << 32) | @as(i64, @as(u32, @bitCast(spacing.word))),
     };
 }
@@ -1321,13 +1605,13 @@ const Joined = struct { glyphs: []const ShapedGlyph, tail_advance: i32 };
 /// shaping them together changes more than that advance — a glyph of the tail, one
 /// formed across the boundary (a ligature), or an advance shaped with less context
 /// than the tail had —: the texts are then shaped apart, as before.
-fn shapeJoined(buffer: *hb.hb_buffer_t, font: *hb.hb_font_t, tail: *const Ifc.ShapeTail, text: []const u8, toggles: Toggles, features: zss.values.types.FontFeatureSettings) !?Joined {
+fn shapeJoined(buffer: *hb.hb_buffer_t, font: *hb.hb_font_t, tail: *const Ifc.ShapeTail, text: []const u8, features: zss.values.types.FontFeatureSettings) !?Joined {
     const arena = shape_arena.allocator();
     const tail_text = tail.text[0..tail.text_len];
     const both = try arena.alloc(u8, tail_text.len + text.len);
     @memcpy(both[0..tail_text.len], tail_text);
     @memcpy(both[tail_text.len..], text);
-    const joint = try shapeRun(buffer, font, both, toggles, features);
+    const joint = try shapeRun(buffer, font, both, features);
     const n = tail.count;
     if (joint.len <= n) return null;
     for (joint[0..n], tail.ids[0..n], tail.advances[0..n], 0..) |g, id, advance, j| {
@@ -1353,7 +1637,7 @@ fn patchTail(ifc: *Ifc, tail: *const Ifc.ShapeTail, advance: i32) void {
 
 /// The tail of the segment just shaped (its last two typographic character units),
 /// for the text after it; null when it is too long or has a glyph the font lacks.
-fn tailOf(ifc: *const Ifc, key: [7]i64, text: []const u8, shaped: []const ShapedGlyph, item: ItemAdvance) ?Ifc.ShapeTail {
+fn tailOf(ifc: *const Ifc, key: [6]i64, text: []const u8, shaped: []const ShapedGlyph, item: ItemAdvance) ?Ifc.ShapeTail {
     if (shaped.len == 0) return null;
     // The first glyph of the next-to-last cluster.
     var start = shaped.len - 1;
@@ -1505,14 +1789,14 @@ fn fontKey(font: *hb.hb_font_t) FontKey {
 }
 /// `features` is the interned feature list's address (0 for `normal`): equal lists are
 /// one pointer (`Environment.internFeatureList`).
-const ShapeKey = struct { font: FontKey, toggles: Toggles, features: usize, text: []const u8 };
+const ShapeKey = struct { font: FontKey, features: usize, text: []const u8 };
 const ShapeKeyContext = struct {
     pub fn hash(_: ShapeKeyContext, key: ShapeKey) u64 {
-        const seed = std.hash.Wyhash.hash(@as(u2, @bitCast(key.toggles)) ^ key.features, std.mem.asBytes(&key.font));
+        const seed = std.hash.Wyhash.hash(key.features, std.mem.asBytes(&key.font));
         return std.hash.Wyhash.hash(seed, key.text);
     }
     pub fn eql(_: ShapeKeyContext, a: ShapeKey, b: ShapeKey) bool {
-        return std.meta.eql(a.font, b.font) and a.toggles == b.toggles and a.features == b.features and std.mem.eql(u8, a.text, b.text);
+        return std.meta.eql(a.font, b.font) and a.features == b.features and std.mem.eql(u8, a.text, b.text);
     }
 };
 threadlocal var shape_arena: std.heap.ArenaAllocator = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -1526,25 +1810,18 @@ threadlocal var extents_cache: std.AutoHashMapUnmanaged(ExtentsKey, struct { Uni
 pub fn resetShapeCache() void {
     shape_cache = .{};
     extents_cache = .{};
+    feature_lists = .{};
     _ = shape_arena.reset(.retain_capacity);
 }
 
-/// Features the text's style turns off: the optional ligatures, kerning.
-const Toggles = packed struct(u2) { ligatures: bool = true, kerning: bool = true };
-
-/// Shape `text` with `font`. Without `ligatures` the optional (common) ligatures
-/// are off: CSS Text 3 §7.2, "When the effective spacing between two characters
-/// is not zero ... user agents should not apply optional ligatures" (Blink turns
-/// off `liga` and `clig` for a non-zero letter-spacing). `features` are
-/// `font-feature-settings`, applied after that (CSS Fonts 4 §7.2: the property has the
-/// last word). Without `kerning` (`font-kerning: none`, CSS Fonts 4 §6.4) the `kern`
-/// feature is off (Blink).
-fn shapeRun(buffer: *hb.hb_buffer_t, font: *hb.hb_font_t, text: []const u8, toggles: Toggles, features: zss.values.types.FontFeatureSettings) ![]const ShapedGlyph {
+/// Shape `text` with `font` and the OpenType features `features` (all of them:
+/// `shapingFeatures`).
+fn shapeRun(buffer: *hb.hb_buffer_t, font: *hb.hb_font_t, text: []const u8, features: zss.values.types.FontFeatureSettings) ![]const ShapedGlyph {
     const feature_list: []const zss.values.types.Feature = switch (features) {
         .normal => &.{},
         .list => |l| l.features,
     };
-    const key: ShapeKey = .{ .font = fontKey(font), .toggles = toggles, .features = switch (features) {
+    const key: ShapeKey = .{ .font = fontKey(font), .features = switch (features) {
         .normal => 0,
         .list => |l| @intFromPtr(l),
     }, .text = text };
@@ -1556,28 +1833,12 @@ fn shapeRun(buffer: *hb.hb_buffer_t, font: *hb.hb_font_t, text: []const u8, togg
     hb.hb_buffer_add_utf8(buffer, text.ptr, @intCast(text.len), 0, @intCast(text.len));
     if (hb.hb_buffer_allocation_successful(buffer) == 0) return error.OutOfMemory;
     const all: c_uint = std.math.maxInt(c_uint);
-    const no_ligatures = [_]hb.hb_feature_t{
-        .{ .tag = hb.hb_tag_from_string("liga", 4), .value = 0, .start = 0, .end = all },
-        .{ .tag = hb.hb_tag_from_string("clig", 4), .value = 0, .start = 0, .end = all },
-    };
-    if (toggles.ligatures and toggles.kerning and feature_list.len == 0) {
+    if (feature_list.len == 0) {
         hb.hb_shape(font, buffer, null, 0);
     } else {
-        var all_features: [67]hb.hb_feature_t = undefined;
-        var n: usize = 0;
-        if (!toggles.ligatures) {
-            all_features[0..2].* = no_ligatures;
-            n = 2;
-        }
-        if (!toggles.kerning) {
-            all_features[n] = .{ .tag = hb.hb_tag_from_string("kern", 4), .value = 0, .start = 0, .end = all };
-            n += 1;
-        }
-        for (feature_list[0..@min(feature_list.len, all_features.len - n)]) |f| {
-            all_features[n] = .{ .tag = hb.hb_tag_from_string(&f.tag, 4), .value = f.value, .start = 0, .end = all };
-            n += 1;
-        }
-        hb.hb_shape(font, buffer, &all_features, @intCast(n));
+        const hb_features = try arena.alloc(hb.hb_feature_t, feature_list.len);
+        for (feature_list, hb_features) |f, *h| h.* = .{ .tag = hb.hb_tag_from_string(&f.tag, 4), .value = f.value, .start = 0, .end = all };
+        hb.hb_shape(font, buffer, hb_features.ptr, @intCast(hb_features.len));
     }
     Layout.profile.shape_ns +|= Layout.now() -| t_shape;
     Layout.profile.shape_calls +|= 1;
@@ -1601,7 +1862,7 @@ fn shapeRun(buffer: *hb.hb_buffer_t, font: *hb.hb_font_t, text: []const u8, togg
         }
         g.* = .{ .index = glyph_infos[i].codepoint, .advance = advance, .cluster = glyph_infos[i].cluster };
     }
-    try shape_cache.put(arena, .{ .font = key.font, .toggles = toggles, .features = key.features, .text = try arena.dupe(u8, text) }, glyphs);
+    try shape_cache.put(arena, .{ .font = key.font, .features = key.features, .text = try arena.dupe(u8, text) }, glyphs);
     return glyphs;
 }
 

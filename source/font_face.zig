@@ -253,6 +253,42 @@ pub fn parseWeight(allocator: Allocator, text: []const u8) Allocator.Error!?Rang
     return weightRange(parsed);
 }
 
+/// The `font-feature-settings` descriptor (CSS Fonts 4 §4.7, the property's grammar,
+/// §6.12) as features in the order written, allocated with `allocator`; null for
+/// `normal` and for invalid text (no features).
+pub fn parseFeatureSettings(allocator: Allocator, text: []const u8) Allocator.Error!?[]zss.values.types.Feature {
+    var t = (try Tokens.init(allocator, text)) orelse return null;
+    defer t.deinit(allocator);
+    if (t.acceptIdent("normal")) return null;
+    var list: std.ArrayListUnmanaged(zss.values.types.Feature) = .empty;
+    errdefer list.deinit(allocator);
+    while (true) {
+        const tag = (try acceptTag(&t, allocator)) orelse {
+            list.deinit(allocator);
+            return null;
+        };
+        defer allocator.free(tag);
+        var value: i32 = 1;
+        if (t.acceptIdent("on")) {
+            value = 1;
+        } else if (t.acceptIdent("off")) {
+            value = 0;
+        } else if (t.acceptInteger()) |n| {
+            value = n;
+        }
+        if (value < 0) {
+            list.deinit(allocator);
+            return null;
+        }
+        try list.append(allocator, .{ .tag = tag[0..4].*, .value = @intCast(value) });
+        if (t.done()) return try list.toOwnedSlice(allocator);
+        if (!t.accept(.token_comma)) {
+            list.deinit(allocator);
+            return null;
+        }
+    }
+}
+
 /// The `size-adjust` descriptor (CSS Fonts 5 §4.4, `<percentage [0,∞]>`) as a
 /// multiplier; null when the text is invalid (the initial 100% applies).
 pub fn parseSizeAdjust(allocator: Allocator, text: []const u8) Allocator.Error!?f32 {

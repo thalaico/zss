@@ -9,6 +9,8 @@ cascade_source: cascade.Source,
 /// order of appearance). Its strings are in `property_arena`.
 registrations: std.StringArrayHashMapUnmanaged(zss.registered_properties.Registration) = .empty,
 property_arena: std.heap.ArenaAllocator.State = .{},
+/// The `@font-feature-values` rules (CSS Fonts 4 §6.9), in document order.
+font_feature_values: zss.font_feature_values.Table = .{},
 /// The valid `@property` rules while the sheets are processed, in order.
 property_rules: std.ArrayListUnmanaged(PropertyRule) = .empty,
 
@@ -59,6 +61,7 @@ pub fn deinit(stylesheet: *Stylesheet, allocator: Allocator) void {
     stylesheet.registrations.deinit(allocator);
     stylesheet.property_rules.deinit(allocator);
     stylesheet.property_arena.promote(allocator).deinit();
+    stylesheet.font_feature_values.deinit(allocator);
 }
 
 /// `registrations` from the `@property` rules collected (`property_rules`).
@@ -733,6 +736,13 @@ const RuleProcessor = struct {
             .property => {
                 if (ctx.font_faces != null) return;
                 try ctx.handlePropertyRule(at_rule_index);
+            },
+            .@"font-feature-values" => {
+                if (ctx.font_faces != null) return;
+                // Not inside a style rule (Chromium, measured; CSS Nesting 1 §3 lists the
+                // rules allowed there).
+                if (ctx.parents.items.len != 0) return error.InvalidAtRule;
+                try zss.font_feature_values.addRule(&ctx.stylesheet.font_feature_values, ctx.allocator, ctx.ast, ctx.source_code, ctx.env, at_rule_index);
             },
         }
     }

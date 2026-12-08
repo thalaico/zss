@@ -323,6 +323,15 @@ pub const Font = struct {
     /// CSS Fonts 4 §6.11.
     font_optical_sizing: types.FontOpticalSizing,
     font_kerning: types.FontKerning,
+    /// CSS Fonts 4 §6.4–§6.10 (the `font-variant` longhands, inherited).
+    font_variant_ligatures: types.FontVariantLigatures,
+    font_variant_position: types.FontVariantPosition,
+    font_variant_caps: types.FontVariantCaps,
+    font_variant_numeric: types.FontVariantNumeric,
+    font_variant_alternates: types.FontVariantAlternates,
+    font_variant_east_asian: types.FontVariantEastAsian,
+    /// CSS Fonts 4 §3.5.
+    font_synthesis_small_caps: types.FontSynthesisSmallCaps,
     /// CSS Fonts 4 §6.13.
     font_variation_settings: types.FontVariationSettings,
     /// CSS Text Decoration 4 §2.6, §2.7, §2.9 (inherited; the lines are the
@@ -365,6 +374,13 @@ pub const Font = struct {
         .font_feature_settings = .normal,
         .font_optical_sizing = .auto,
         .font_kerning = .auto,
+        .font_variant_ligatures = .normal,
+        .font_variant_position = .normal,
+        .font_variant_caps = .normal,
+        .font_variant_numeric = .normal,
+        .font_variant_alternates = .normal,
+        .font_variant_east_asian = .normal,
+        .font_synthesis_small_caps = .auto,
         .font_variation_settings = .normal,
         .text_underline_offset = .auto,
         .text_underline_position = .{},

@@ -1975,6 +1975,120 @@ pub const FontOpticalSizing = enum { auto, none };
 /// `font-kerning` (CSS Fonts 4 §6.4).
 pub const FontKerning = enum { auto, normal, none };
 
+/// `font-variant-ligatures` (CSS Fonts 4 §6.4): `normal` (every group `unset`), `none`,
+/// or a state per group. Computed value: as specified.
+pub const FontVariantLigatures = struct {
+    none: bool = false,
+    common: Toggle = .unset,
+    discretionary: Toggle = .unset,
+    historical: Toggle = .unset,
+    contextual: Toggle = .unset,
+
+    pub const Toggle = enum(u2) { unset, on, off };
+    pub const normal: FontVariantLigatures = .{};
+
+    pub fn isNormal(v: FontVariantLigatures) bool {
+        return !v.none and v.common == .unset and v.discretionary == .unset and v.historical == .unset and v.contextual == .unset;
+    }
+};
+
+/// `font-variant-position` (CSS Fonts 4 §6.5).
+pub const FontVariantPosition = enum { normal, sub, super };
+
+/// `font-variant-caps` (CSS Fonts 4 §6.6).
+pub const FontVariantCaps = enum { normal, small_caps, all_small_caps, petite_caps, all_petite_caps, unicase, titling_caps };
+
+/// `font-variant-numeric` (CSS Fonts 4 §6.7): `normal` is every field at its default.
+pub const FontVariantNumeric = struct {
+    figure: enum(u2) { normal, lining, oldstyle } = .normal,
+    spacing: enum(u2) { normal, proportional, tabular } = .normal,
+    fraction: enum(u2) { normal, diagonal, stacked } = .normal,
+    ordinal: bool = false,
+    slashed_zero: bool = false,
+
+    pub const normal: FontVariantNumeric = .{};
+
+    pub fn isNormal(v: FontVariantNumeric) bool {
+        return v.figure == .normal and v.spacing == .normal and v.fraction == .normal and !v.ordinal and !v.slashed_zero;
+    }
+};
+
+/// `font-variant-east-asian` (CSS Fonts 4 §6.10): `normal` is every field at its default.
+pub const FontVariantEastAsian = struct {
+    variant: enum(u3) { normal, jis78, jis83, jis90, jis04, simplified, traditional } = .normal,
+    width: enum(u2) { normal, full_width, proportional_width } = .normal,
+    ruby: bool = false,
+
+    pub const normal: FontVariantEastAsian = .{};
+
+    pub fn isNormal(v: FontVariantEastAsian) bool {
+        return v.variant == .normal and v.width == .normal and !v.ruby;
+    }
+};
+
+/// `font-variant-alternates` (CSS Fonts 4 §6.8): `normal`, or the functions and
+/// keyword given, interned by the environment (`Environment.internAlternates`). The
+/// <font-feature-value-name>s are resolved against `@font-feature-values` (§6.9) per
+/// font family when text is shaped (`FontFeatureValues`).
+pub const FontVariantAlternates = union(enum) {
+    normal,
+    list: *const Alternates,
+};
+
+pub const Alternates = struct {
+    stylistic: ?[]const u8 = null,
+    historical_forms: bool = false,
+    styleset: []const []const u8 = &.{},
+    character_variant: []const []const u8 = &.{},
+    swash: ?[]const u8 = null,
+    ornaments: ?[]const u8 = null,
+    annotation: ?[]const u8 = null,
+
+    /// The serialization in the grammar's order (§6.8 "Canonical order: per grammar";
+    /// Chromium writes swash, ornaments and annotation before styleset). The names are
+    /// identifiers as written: escaping is the CSSOM serializer's (`writeIdent`).
+    pub fn write(a: Alternates, writer: anytype) !void {
+        var first = true;
+        const Sep = struct {
+            fn sep(w: anytype, f: *bool) !void {
+                if (!f.*) try w.writeByte(' ');
+                f.* = false;
+            }
+        };
+        if (a.stylistic) |n| {
+            try Sep.sep(writer, &first);
+            try writer.print("stylistic({s})", .{n});
+        }
+        if (a.historical_forms) {
+            try Sep.sep(writer, &first);
+            try writer.writeAll("historical-forms");
+        }
+        inline for (.{ .{ "styleset", a.styleset }, .{ "character-variant", a.character_variant } }) |entry| {
+            if (entry[1].len != 0) {
+                try Sep.sep(writer, &first);
+                try writer.print("{s}(", .{entry[0]});
+                for (entry[1], 0..) |n, i| {
+                    if (i != 0) try writer.writeAll(", ");
+                    try writer.writeAll(n);
+                }
+                try writer.writeByte(')');
+            }
+        }
+        inline for (.{ .{ "swash", a.swash }, .{ "ornaments", a.ornaments }, .{ "annotation", a.annotation } }) |entry| {
+            if (entry[1]) |n| {
+                try Sep.sep(writer, &first);
+                try writer.print("{s}({s})", .{ entry[0], n });
+            }
+        }
+    }
+};
+
+/// `font-synthesis-small-caps` (CSS Fonts 4 §3.5).
+pub const FontSynthesisSmallCaps = enum { auto, none };
+
+/// The feature value blocks of `@font-feature-values` (CSS Fonts 4 §6.9).
+pub const FeatureValueType = enum(u3) { stylistic, styleset, character_variant, swash, ornaments, annotation };
+
 /// `font-variation-settings` (CSS Fonts 4 §6.13): `normal` or axis values, interned by
 /// the environment; one entry per tag (the last given wins), sorted by tag (Chromium's
 /// computed value).

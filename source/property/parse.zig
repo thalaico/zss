@@ -1921,9 +1921,9 @@ pub fn @"-webkit-mask"(ctx: *Context, declaration_index: Ast.Index, fba: *Fba, u
 /// Every longhand is reset: those not given take their initial values
 /// (line-height `normal`). `normal` before the size stands for any of the
 /// four optional parts not otherwise given, and each part appears at most
-/// once. `bolder`/`lighter` are accepted as in Chrome and Firefox. `small-caps` (font-variant) and the font-width keywords are
-/// parse-only: zss has no font-variant or font-width (font-stretch)
-/// properties, so they reset nothing it tracks. The angle of
+/// once. `bolder`/`lighter` are accepted as in Chrome and Firefox. `small-caps` sets
+/// `font-variant-caps` (the other `font-variant` longhands reset); the font-width
+/// keywords are parse-only: zss has no font-width (font-stretch) property. The angle of
 /// `oblique <angle>` is parse-only too (zss slants by a fixed amount). The
 /// system family names (caption, icon, ...) are not supported: the
 /// declaration is invalid here.
@@ -2012,6 +2012,13 @@ pub fn font(ctx: *Context, declaration_index: Ast.Index, env: *Environment) !?Re
         .font_optical_sizing = .{ .declared = .auto },
         .font_variation_settings = .{ .declared = .normal },
         .font_kerning = .{ .declared = .auto },
+        .font_variant_ligatures = .{ .declared = .normal },
+        .font_variant_position = .{ .declared = .normal },
+        // <font-variant-css2> = normal | small-caps (§2.9): `font-variant-caps`.
+        .font_variant_caps = .{ .declared = if (variant_given) .small_caps else .normal },
+        .font_variant_numeric = .{ .declared = .normal },
+        .font_variant_alternates = .{ .declared = .normal },
+        .font_variant_east_asian = .{ .declared = .normal },
     } };
 }
 
@@ -2612,6 +2619,109 @@ pub fn @"font-kerning"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(
     const value = values.parse.keyword(ctx, types.FontKerning, &.{ .{ "auto", .auto }, .{ "normal", .normal }, .{ "none", .none } }) orelse return null;
     if (!ctx.empty()) return null;
     return .{ .font = .{ .font_kerning = .{ .declared = value } } };
+}
+
+const font_variant = values.parse.font_variant;
+
+/// The parts of one `font-variant` longhand (CSS Fonts 4 §6.4–§6.10) after `normal`
+/// (and, for the ligatures, `none`) were ruled out; null: invalid.
+fn fontVariantParts(ctx: *Context, declaration_index: Ast.Index, group: font_variant.Group, env: *Environment) !?font_variant.State {
+    ctx.initDecl(declaration_index);
+    var state: font_variant.State = .{};
+    errdefer state.deinit(env.allocator);
+    if (values.parse.keyword(ctx, void, &.{.{ "normal", {} }}) != null) {
+        if (!ctx.empty()) {
+            state.deinit(env.allocator);
+            return null;
+        }
+        return state;
+    }
+    if (!try font_variant.parts(ctx, &state, .initOne(group), env.allocator)) {
+        state.deinit(env.allocator);
+        return null;
+    }
+    return state;
+}
+
+/// `normal | none | [ <common-lig-values> || <discretionary-lig-values> ||
+/// <historical-lig-values> || <contextual-alt-values> ]` (CSS Fonts 4 §6.4).
+pub fn @"font-variant-ligatures"(ctx: *Context, declaration_index: Ast.Index, env: *Environment) !?ReturnType(.@"font-variant-ligatures") {
+    ctx.initDecl(declaration_index);
+    if (values.parse.keyword(ctx, void, &.{.{ "none", {} }}) != null) {
+        if (!ctx.empty()) return null;
+        return .{ .font = .{ .font_variant_ligatures = .{ .declared = .{ .none = true } } } };
+    }
+    var state = (try fontVariantParts(ctx, declaration_index, .ligatures, env)) orelse return null;
+    defer state.deinit(env.allocator);
+    return .{ .font = .{ .font_variant_ligatures = .{ .declared = state.ligatures } } };
+}
+
+/// `normal | sub | super` (CSS Fonts 4 §6.5).
+pub fn @"font-variant-position"(ctx: *Context, declaration_index: Ast.Index, env: *Environment) !?ReturnType(.@"font-variant-position") {
+    var state = (try fontVariantParts(ctx, declaration_index, .position, env)) orelse return null;
+    defer state.deinit(env.allocator);
+    return .{ .font = .{ .font_variant_position = .{ .declared = state.position orelse .normal } } };
+}
+
+/// `normal | small-caps | all-small-caps | petite-caps | all-petite-caps | unicase |
+/// titling-caps` (CSS Fonts 4 §6.6).
+pub fn @"font-variant-caps"(ctx: *Context, declaration_index: Ast.Index, env: *Environment) !?ReturnType(.@"font-variant-caps") {
+    var state = (try fontVariantParts(ctx, declaration_index, .caps, env)) orelse return null;
+    defer state.deinit(env.allocator);
+    return .{ .font = .{ .font_variant_caps = .{ .declared = state.caps orelse .normal } } };
+}
+
+/// `normal | [ <numeric-figure-values> || <numeric-spacing-values> ||
+/// <numeric-fraction-values> || ordinal || slashed-zero ]` (CSS Fonts 4 §6.7).
+pub fn @"font-variant-numeric"(ctx: *Context, declaration_index: Ast.Index, env: *Environment) !?ReturnType(.@"font-variant-numeric") {
+    var state = (try fontVariantParts(ctx, declaration_index, .numeric, env)) orelse return null;
+    defer state.deinit(env.allocator);
+    return .{ .font = .{ .font_variant_numeric = .{ .declared = state.numeric } } };
+}
+
+/// `normal | [ stylistic() || historical-forms || styleset() || character-variant() ||
+/// swash() || ornaments() || annotation() ]` (CSS Fonts 4 §6.8).
+pub fn @"font-variant-alternates"(ctx: *Context, declaration_index: Ast.Index, env: *Environment) !?ReturnType(.@"font-variant-alternates") {
+    var state = (try fontVariantParts(ctx, declaration_index, .alternates, env)) orelse return null;
+    defer state.deinit(env.allocator);
+    return .{ .font = .{ .font_variant_alternates = .{ .declared = try state.alternatesValue(env) } } };
+}
+
+/// `normal | [ <east-asian-variant-values> || <east-asian-width-values> || ruby ]` (CSS
+/// Fonts 4 §6.10).
+pub fn @"font-variant-east-asian"(ctx: *Context, declaration_index: Ast.Index, env: *Environment) !?ReturnType(.@"font-variant-east-asian") {
+    var state = (try fontVariantParts(ctx, declaration_index, .east_asian, env)) orelse return null;
+    defer state.deinit(env.allocator);
+    return .{ .font = .{ .font_variant_east_asian = .{ .declared = state.east_asian } } };
+}
+
+/// The `font-variant` shorthand (CSS Fonts 4 §6.11): `normal` resets every longhand,
+/// `none` sets the ligatures to `none` and resets the others; otherwise the parts of
+/// every longhand, in any order, the longhands not given reset.
+pub fn @"font-variant"(ctx: *Context, declaration_index: Ast.Index, env: *Environment) !?ReturnType(.@"font-variant") {
+    ctx.initDecl(declaration_index);
+    var state: font_variant.State = .{};
+    defer state.deinit(env.allocator);
+    if (values.parse.keyword(ctx, bool, &.{ .{ "normal", false }, .{ "none", true } })) |none| {
+        if (!ctx.empty()) return null;
+        state.ligatures.none = none;
+    } else if (!try font_variant.parts(ctx, &state, .initFull(), env.allocator)) return null;
+    return .{ .font = .{
+        .font_variant_ligatures = .{ .declared = state.ligatures },
+        .font_variant_position = .{ .declared = state.position orelse .normal },
+        .font_variant_caps = .{ .declared = state.caps orelse .normal },
+        .font_variant_numeric = .{ .declared = state.numeric },
+        .font_variant_alternates = .{ .declared = try state.alternatesValue(env) },
+        .font_variant_east_asian = .{ .declared = state.east_asian },
+    } };
+}
+
+/// `auto | none` (CSS Fonts 4 §3.5).
+pub fn @"font-synthesis-small-caps"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"font-synthesis-small-caps") {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.keyword(ctx, types.FontSynthesisSmallCaps, &.{ .{ "auto", .auto }, .{ "none", .none } }) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .font = .{ .font_synthesis_small_caps = .{ .declared = value } } };
 }
 
 /// `normal | [ <opentype-tag> <number> ]#` (CSS Fonts 4 §6.13). The computed list keeps

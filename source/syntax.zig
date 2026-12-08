@@ -114,6 +114,8 @@ pub const Token = union(enum) {
         /// Container queries (CSS Conditional 5 §5).
         container,
         @"font-face",
+        /// CSS Fonts 4 §6.9.
+        @"font-feature-values",
         keyframes,
         /// CSS Properties and Values API 1 §3.
         property,
