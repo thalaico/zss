@@ -905,14 +905,18 @@ fn computeFont(comptime stage: Stage, specified: SpecifiedValues(.font), sc: *co
         break :blk inherited.get(sc, stage);
     } else root_parent_font;
     const size_root_px: f32 = switch (specified.font_size) {
-        .rem => fontRootFontSizePx(stage, sc, node),
+        .rem, .calc => fontRootFontSizePx(stage, sc, node),
         else => 16,
+    };
+    const calc_px: f32 = switch (specified.font_size) {
+        .calc => |c| sc.fontSizeCalcPx(stage, node, parent, c, size_root_px),
+        else => 0,
     };
     const facts = computedFontSize(specified.font_size, specified.font_size_info, specified.generic_monospace, .{
         .px = parent.font_size.px_val(),
         .info = parent.font_size_info,
         .mono = parent.generic_monospace,
-    }, size_root_px);
+    }, size_root_px, calc_px);
     const size = facts.px;
     const info = facts.info;
     var result = specified;
@@ -970,6 +974,27 @@ fn computeFont(comptime stage: Stage, specified: SpecifiedValues(.font), sc: *co
     return result;
 }
 
+/// A math-function or `Metric` font size of `node`, before the family rescale: CSS
+/// Values 4 §6.1.1, font-relative lengths in `font-size` are of the parent element's
+/// font (`em`, `ex`, `ch`, `cap`, `ic`; `lh` its `line-height`), the root variants of
+/// the root's, and on the root element of the initial font; percentages are of the
+/// parent's font size (CSS Fonts 4 §2.5).
+fn fontSizeCalcPx(sc: *const StyleComputer, comptime stage: Stage, node: NodeId, parent: ComputedValues(.font), c: types.FontSizeCalc, root_px: f32) f32 {
+    const parent_px = parent.font_size.px_val();
+    const metrics: ?zss.values.calc.Metrics = if (sc.env.calc.hasMetrics(c.id)) blk: {
+        const store = sc.env.calc.metrics_store orelse break :blk null;
+        const fonts = sc.fonts orelse break :blk null;
+        const ref = if (node.parent(sc.env)) |p|
+            sc.metricsRecord(stage, p, parent)
+        else ref: {
+            const initial = fontUnits(sc, store, fonts, parent);
+            break :ref store.record(initial, initial);
+        };
+        break :blk sc.env.calc.metricsOf(ref);
+    } else null;
+    return sc.env.calc.eval(c.id, .{ .font_size = parent_px, .root_font_size = root_px, .metrics = metrics }, parent_px) orelse 0;
+}
+
 /// The parent facts of the root element: the initial `medium`.
 const root_parent_font: ComputedValues(.font) = blk: {
     var font = groups.Tag.font.initialValues();
@@ -994,7 +1019,9 @@ pub const initial_font_size_facts: FontSizeFacts = .{ .px = 16, .info = .{}, .mo
 /// `mono`), the parent's facts and the root element's size (for `rem`), plus Blink's
 /// generic family rule (`computeFont`). Shared with the custom property pass, which
 /// computes registered lengths against it (zss `custom_properties`).
-pub fn computedFontSize(size: zss.values.types.FontSize, info_in: zss.values.types.FontSizeInfo, mono: bool, parent: FontSizeFacts, root_px: f32) FontSizeFacts {
+/// `calc_px` is the value of a `.calc` size, evaluated against the parent's font
+/// (`fontSizeCalcPx`).
+pub fn computedFontSize(size: zss.values.types.FontSize, info_in: zss.values.types.FontSizeInfo, mono: bool, parent: FontSizeFacts, root_px: f32, calc_px: f32) FontSizeFacts {
     var info = info_in;
     var px: f32 = switch (size) {
         // Declared absolute, or inherited with the parent's facts.
@@ -1005,10 +1032,18 @@ pub fn computedFontSize(size: zss.values.types.FontSize, info_in: zss.values.typ
         // CSS Fonts 4 §2.5: Chrome scales by 1.2.
         .larger => parent.px * 1.2,
         .smaller => parent.px / 1.2,
+        // CSS Values 4 §10.12: a negative result clamps to the property's range.
+        .calc => @max(calc_px, 0),
     };
+    // Which sizes follow a change of the generic family to or from `monospace`
+    // (Chromium measured): `rem` and math functions other than percentages are
+    // absolute; `em`, `%`, `larger`, `smaller` and the other font-relative units are
+    // as absolute as the parent's size.
     switch (size) {
         .px, .keyword => {},
-        else => info = .{ .keyword = 0, .absolute = parent.info.absolute },
+        .rem => info = .{ .keyword = 0, .absolute = true },
+        .calc => |c| info = .{ .keyword = 0, .absolute = !c.relative or parent.info.absolute },
+        .em, .larger, .smaller => info = .{ .keyword = 0, .absolute = parent.info.absolute },
     }
     if (!info.absolute and mono != parent.mono) {
         px = if (info.keyword != 0)

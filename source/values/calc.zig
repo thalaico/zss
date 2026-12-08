@@ -321,6 +321,19 @@ pub const Table = struct {
         }
     }
 
+    /// Whether the value's only terms are percentages (its type is <percentage>).
+    pub fn percentageOnly(table: *const Table, id: Id) bool {
+        switch (table.nodes.items[@intFromEnum(id)]) {
+            .linear => |l| return l.px == 0 and l.em == 0 and l.rem == 0 and !l.hasMetrics(),
+            .scale => |s| return table.percentageOnly(s.child),
+            .sum, .min, .max => |r| {
+                for (table.range(r)) |child| if (!table.percentageOnly(child)) return false;
+                return true;
+            },
+            .clamp => |c| return table.percentageOnly(c[0]) and table.percentageOnly(c[1]) and table.percentageOnly(c[2]),
+        }
+    }
+
     fn add(table: *Table, allocator: Allocator, node: Node) !Id {
         try table.nodes.append(allocator, node);
         return @enumFromInt(table.nodes.items.len - 1);

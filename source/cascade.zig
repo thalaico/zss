@@ -70,8 +70,32 @@ pub const Source = struct {
     /// `Environment.nodeScope`). `any_scope` (UA sheets, and every document
     /// without shadow trees) applies to nodes of any scope.
     scope: u32 = any_scope,
+    /// The last author source of a document with shadow trees: the source holding
+    /// the document's presentational hints, which this one applies after its rules.
+    hints_from: ?*const Source = null,
+    /// The source holding the hints leaves them to the last author source.
+    hints_elsewhere: bool = false,
 
     pub const any_scope = std.math.maxInt(u32);
+
+    /// The presentational hints of `node` this source applies. They are in the author
+    /// presentational hint origin (CSS Cascade 5 §6.2), below every author declaration
+    /// of every tree: so they come after the rules of the last author source (Chromium
+    /// measured: a shadow tree's `svg { width: 1.25em }` beats its `<svg width=24>`,
+    /// an inner `:host` or `::slotted()` rule beats the hint of the host or the
+    /// slotted element).
+    pub fn hintsFor(source: *const Source, node: Environment.NodeId) ?Block {
+        if (source.hints_from) |holder| return holder.presentational_attrs_normal.get(node);
+        if (source.hints_elsewhere) return null;
+        return source.presentational_attrs_normal.get(node);
+    }
+
+    /// Whether the source has presentational hints to apply.
+    fn hasHints(source: *const Source) bool {
+        if (source.hints_elsewhere) return false;
+        const holder = source.hints_from orelse source;
+        return holder.presentational_attrs_normal.count() != 0;
+    }
 
     pub const SelectorBlock = struct {
         selector: selectors.Data.ListIndex,
@@ -2187,7 +2211,7 @@ pub fn restyle(indexes: *const RestyleIndexes, env: *Environment, requested: []c
                 };
                 for (phase.importances) |importance| {
                     if (importance != .normal) continue;
-                    if (source.presentational_attrs_normal.get(node)) |block| try ctx.appendDeclBlock(node, block, importance);
+                    if (source.hintsFor(node)) |block| try ctx.appendDeclBlock(node, block, importance);
                 }
             }
         }
@@ -2391,7 +2415,7 @@ fn applySource(ctx: *RunContext, source: *const Source, env: *const Environment,
         .normal => source.style_attrs_normal,
     };
     if (selector_list.len == 0 and style_attrs.count() == 0 and
-        (importance != .normal or source.presentational_attrs_normal.count() == 0))
+        (importance != .normal or !source.hasHints()))
         return;
     const importances: []const Importance = &.{importance};
     try applySourceImpl(ctx, source, env, importances);
@@ -2853,14 +2877,15 @@ fn applySourceImpl(ctx: *RunContext, source: *const Source, env: *const Environm
 
     for (importances) |importance| {
         if (importance == .normal) {
-            var it = source.presentational_attrs_normal.iterator();
+            const holder = source.hints_from orelse source;
+            var it = holder.presentational_attrs_normal.iterator();
             while (it.next()) |entry| {
                 const node = entry.key_ptr.*;
                 switch (env.getNodeProperty(.category, node)) {
                     .text => unreachable,
                     .element => {},
                 }
-                const block = entry.value_ptr.*;
+                const block = source.hintsFor(node) orelse continue;
                 try ctx.appendDeclBlock(node, block, importance);
             }
         }

@@ -456,8 +456,14 @@ const Resolver = struct {
                 }
             }
         }
-        const root_px: f32 = if (size == .rem and parent != null) try r.rootFontPx() else 16;
-        return StyleComputer.computedFontSize(size, info, mono, parent_facts, root_px);
+        const root_px: f32 = if ((size == .rem or size == .calc) and parent != null) try r.rootFontPx() else 16;
+        // A math-function size here has no font metrics (they need the fonts, which
+        // this resolver runs without): its `ex`, `ch`, `cap`, `ic` and `lh` terms count 0.
+        const calc_px: f32 = switch (size) {
+            .calc => |c| r.env.calc.eval(c.id, .{ .font_size = parent_facts.px, .root_font_size = root_px }, parent_facts.px) orelse 0,
+            else => 0,
+        };
+        return StyleComputer.computedFontSize(size, info, mono, parent_facts, root_px, calc_px);
     }
 
     fn nodeFontFacts(r: *Resolver, node: NodeId) error{OutOfMemory}!StyleComputer.FontSizeFacts {

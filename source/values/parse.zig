@@ -1631,13 +1631,16 @@ pub fn fontSize(ctx: *Context) ?types.FontSize {
             const unit_index = children.nextSkipSpaces(ctx.ast).?;
             const number = index.extra(ctx.ast).number orelse break :blk null;
             const unit = unit_index.extra(ctx.ast).unit orelse break :blk null;
+            // <length-percentage [0,∞]>: a negative length is invalid at parse time.
+            if (number < 0) break :blk null;
             break :blk switch (unit) {
                 .px => .{ .px = number },
                 .em => .{ .em = number },
                 .rem => .{ .rem = number },
-                else => .{ .px = absLength(ctx, unit, number) orelse break :blk null },
+                else => if (zss.values.calc.Metric.ofUnit(unit)) |m| fontSizeMetric(ctx, m, number) else .{ .px = absLength(ctx, unit, number) orelse break :blk null },
             };
         },
+        .function => fontSizeMath(ctx, item.index),
         .token_integer => blk: {
             // The extra payload for `.token_integer` is `.integer`, not
             // `.number` — accessing the wrong variant trips a Zig union
@@ -1650,6 +1653,45 @@ pub fn fontSize(ctx: *Context) ?types.FontSize {
         },
         else => null,
     };
+}
+
+/// A `font-size` in a `Metric` unit: one term of a math-function value, computed
+/// against the parent's font.
+fn fontSizeMetric(ctx: *const Context, metric: zss.values.calc.Metric, number: f32) ?types.FontSize {
+    const env = ctx.env orelse return null;
+    var linear: zss.values.calc.Linear = .{};
+    linear.metric[@intFromEnum(metric)] = number;
+    env.calc.ensureMetricsStore(env.allocator) catch return null;
+    const id = env.calc.addLinear(env.allocator, linear) catch return null;
+    return .{ .calc = .{ .id = id, .relative = true } };
+}
+
+/// A math function as a `font-size` (CSS Values 4 §10: <length-percentage>; a negative
+/// result is clamped when computed, §10.12). One of a px, or of a rem, folds to it (both
+/// absolute); one of percentages only to `em` (derived from the parent's size as `%`).
+/// `calc(0.8em)` does not fold to `em`: Chromium takes it as an absolute size.
+fn fontSizeMath(ctx: *Context, index: Ast.Index) ?types.FontSize {
+    if (!zss.values.calc.isMathFunction(ctx.source_code, ctx.ast, index)) return null;
+    const env = ctx.env orelse return null;
+    const value = (zss.values.calc.parseLength(ctx.ast, ctx.source_code, &env.calc, env.allocator, index, .{
+        .percentages = true,
+        .viewport_width_px = ctx.viewport_width_px,
+        .viewport_height_px = ctx.viewport_height_px,
+    }) catch return null) orelse return null;
+    switch (value) {
+        .linear => |l| if (!l.hasMetrics()) {
+            if (l.em == 0 and l.rem == 0 and l.percentage == 0) return .{ .px = @max(zss.values.calc.clampPx(l.px), 0) };
+            if (l.px == 0 and l.em == 0 and l.percentage == 0) return .{ .rem = @max(l.rem, 0) };
+            if (l.px == 0 and l.em == 0 and l.rem == 0) return .{ .em = @max(l.percentage / 100, 0) };
+        },
+        .node => {},
+    }
+    const id = switch (value) {
+        .node => |id| id,
+        .linear => |l| env.calc.addLinear(env.allocator, l) catch return null,
+    };
+    if (env.calc.hasMetrics(id)) env.calc.ensureMetricsStore(env.allocator) catch return null;
+    return .{ .calc = .{ .id = id, .relative = env.calc.percentageOnly(id) } };
 }
 
 /// The declared derivation facts of a font-size value; relative sizes get

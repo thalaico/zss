@@ -1382,6 +1382,10 @@ pub const FontSize = union(enum) {
     keyword: u3,
     larger,
     smaller,
+    /// A math function, or a length in a `calc.Metric` unit (`ex`, `ch`, `cap`, `ic`,
+    /// `lh` and their root variants): resolved against the parent's font when
+    /// computed (CSS Values 4 §6.1.1), percentages of the parent's font size.
+    calc: FontSizeCalc,
 
     /// Extract the px value of a computed font size.
     pub fn px_val(self: FontSize) f32 {
@@ -1392,6 +1396,15 @@ pub const FontSize = union(enum) {
     }
 };
 
+pub const FontSizeCalc = struct {
+    id: @import("calc.zig").Id,
+    /// Derived from the parent's size as `em` is: a lone `Metric` unit, or a math
+    /// function of percentages only. Any other math function gives an absolute size
+    /// (Chromium measured: `calc(0.8em)` keeps its size under `font-family:
+    /// monospace`, `0.8em`, `2ex` and `calc(80%)` take 13/16 of it).
+    relative: bool,
+};
+
 /// What a computed font size was derived from, needed to recompute it when
 /// the generic family switches to or from `monospace` (Blink's
 /// FontBuilder::CheckForGenericFamilyChange; Chrome's default fixed-pitch
@@ -1400,7 +1413,8 @@ pub const FontSizeInfo = struct {
     /// 1 + the <absolute-size> keyword it came from, 0 for none.
     keyword: u4 = 4,
     /// Derived from an absolute length (directly or through `em`/`%` of
-    /// an absolute size); such sizes never change with the family.
+    /// an absolute size), from `rem` or from a math function that is not
+    /// percentages only; such sizes never change with the family.
     absolute: bool = false,
 };
 
