@@ -518,6 +518,18 @@ fn resolvePercentageHeights(f: *Flex) void {
     }
 }
 
+/// Whether block item `box`'s `flex-basis` resolves against the container's main
+/// size (§7.2.3): a percentage, a math function with one, or `stretch`.
+pub fn basisDependsOnMainSize(layout: *Layout, subtree: Subtree.View, box: Subtree.Size) bool {
+    const node = subtree.items(.node)[box] orelse return false;
+    const style = layout.computer.committedValue(.box_gen, .box_style, node) orelse return false;
+    return switch (style.flex_basis) {
+        .percentage, .stretch => true,
+        .calc => |c| solve.calcHasPercentage(layout.inputs.env, c),
+        else => false,
+    };
+}
+
 /// §9.2 step 3: the flex base size (border box). Sets `basis_definite`.
 fn flexBaseSize(f: *Flex, item: *Item) Unit {
     const layout = f.layout;
@@ -960,7 +972,7 @@ fn applyMainSize(f: *Flex, item: *Item) void {
         if (subtree.items(.intrinsic)[box].height_auto) subtree.items(.intrinsic)[box].flexed_block = true;
     }
     if (f.height != null or item.basis_definite) {
-        if (flexed) relayout.contentHeightBecameDefinite(layout, subtree, f.subtree_id, box) else relayout.resolvePercentHeights(layout, subtree, f.subtree_id, box);
+        if (flexed) relayout.contentHeightBecameDefinite(layout, subtree, f.subtree_id, box) else relayout.contentHeightNowDefinite(layout, subtree, f.subtree_id, box);
     }
 }
 
@@ -1049,7 +1061,7 @@ fn crossStretch(f: *Flex, item: *Item, available: ?Unit) void {
         if (height != bo.content_size.h) {
             relayout.setContentHeight(subtree, box, height);
             relayout.contentHeightBecameDefinite(layout, subtree, f.subtree_id, box);
-        } else relayout.resolvePercentHeights(layout, subtree, f.subtree_id, box);
+        } else relayout.contentHeightNowDefinite(layout, subtree, f.subtree_id, box);
     } else if (!flags.height_auto and flags.specified_block_size >= 0) {
         const height = solve.clampSize(flags.specified_block_size, min, max);
         if (height != bo.content_size.h) {
@@ -1101,7 +1113,7 @@ fn stretchItem(f: *Flex, item: *Item, line_cross: Unit) void {
     subtree.items(.intrinsic)[box].flexed_block = true;
     if (content == bo.content_size.h) {
         // The size is the content's own, but definite now (§9.8).
-        relayout.resolvePercentHeights(layout, subtree, f.subtree_id, box);
+        relayout.contentHeightNowDefinite(layout, subtree, f.subtree_id, box);
         return;
     }
     relayout.setContentHeight(subtree, box, content);

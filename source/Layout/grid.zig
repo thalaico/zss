@@ -410,11 +410,17 @@ fn layoutGridInner(
         // (A content keyword of `height` is sized as `auto` and is not stretched.)
         if (subtree.items(.type)[box] != .block or !subtree.items(.intrinsic)[box].stretchesBlock()) continue;
         const target = area.size -| bo.border_pos.y -| subtree.items(.margins)[box].bottom -| (bo.border_size.h -| bo.content_size.h);
-        relayout.setContentHeight(subtree, box, solve.clampSize(@max(0, target), subtree.items(.min_block_size)[box], subtree.items(.max_block_size)[box]));
+        const stretched = solve.clampSize(@max(0, target), subtree.items(.min_block_size)[box], subtree.items(.max_block_size)[box]);
         // The stretched height is definite (§6.2): percentage heights in the item
         // resolve against it, and an item that is a flex or grid container lays its
-        // own items out in it.
-        relayout.contentHeightBecameDefinite(layout, subtree, subtree_id, box);
+        // own items out in it — again only if that changes anything when the height
+        // is the one it has.
+        if (stretched == bo.content_size.h and relayout.isFlexOrGridContainer(layout, subtree_id, box)) {
+            relayout.contentHeightNowDefinite(layout, subtree, subtree_id, box);
+        } else {
+            relayout.setContentHeight(subtree, box, stretched);
+            relayout.contentHeightBecameDefinite(layout, subtree, subtree_id, box);
+        }
         if (ratio_from_height) {
             const f = subtree.items(.intrinsic)[box];
             const height = box_offsets[box].content_size.h;
@@ -556,6 +562,23 @@ fn collectItems(g: *Grid, skip: Subtree.Size) !void {
 // ---------------------------------------------------------------------------
 // The explicit grid (§7)
 // ---------------------------------------------------------------------------
+
+/// Whether the rows of a grid with an `auto` height come out differently once that
+/// height, the rows' own extent, is taken as definite: percentage rows (§7.2.1),
+/// flexible ones (§12.7.1 finds the fr size from the free space then), an automatic
+/// repetition (§7.2.3.2) and a percentage row gap.
+pub fn rowsDependOnHeight(info: *const GridContainerInfo) bool {
+    if (info.row_gap == .percentage or info.row_gap == .calc) return true;
+    for ([_]?*const types.GridTrackList{ info.rows, info.auto_rows }) |list| {
+        if (listHasPercentage(list)) return true;
+        const l = list orelse continue;
+        if (l.auto_repeat != .none) return true;
+        for ([_][]const types.GridTrackSize{ l.leading, l.repeated, l.trailing }) |section| {
+            for (section) |track| if (track.max == .fr or track.min == .fr) return true;
+        }
+    }
+    return false;
+}
 
 fn listHasPercentage(list: ?*const types.GridTrackList) bool {
     const l = list orelse return false;

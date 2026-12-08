@@ -390,21 +390,93 @@ pub fn resolvePercentHeights(layout: *Layout, subtree: Subtree.View, subtree_id:
 /// lays its items out again in the definite height; any other block resolves its
 /// children's percentage heights.
 pub fn contentHeightBecameDefinite(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id, index: Subtree.Size) void {
-    if (layout.box_gen.grid_containers.contains(.{ .subtree_id = subtree_id, .block_idx = index }) or
-        layout.box_gen.flex_containers.contains(.{ .subtree_id = subtree_id, .block_idx = index }))
-    {
-        // `relayoutContentAuto` gives a container its definite height only when the
-        // height is not `auto`.
-        const height = subtree.items(.box_offsets)[index].content_size.h;
-        const was_auto = subtree.items(.intrinsic)[index].height_auto;
-        subtree.items(.intrinsic)[index].height_auto = false;
-        relayoutContentAuto(layout, subtree, subtree_id, index, subtree.items(.box_offsets)[index].content_size.w);
-        subtree.items(.intrinsic)[index].height_auto = was_auto;
-        setContentHeight(subtree, index, height);
+    if (isFlexOrGridContainer(layout, subtree_id, index)) return layOutInDefiniteHeight(layout, subtree, subtree_id, index);
+    resolvePercentHeights(layout, subtree, subtree_id, index);
+    flow.alignBlockContent(subtree, index);
+}
+
+/// Block `index` keeps the content height it has, which is definite now (a flex
+/// item whose flexed or stretched size equals its content's, CSS Flexbox §9.8 and
+/// §9.4 step 11): its children's percentage heights resolve against it, and a flex
+/// or grid container lays its items out in it — its own flexed items' sizes and
+/// stretched items' sizes become definite in turn (measured against Chromium:
+/// `height: 100%` in a `flex: 1 0 0%` item of a column flex container that is a
+/// stretched grid item resolves).
+///
+/// A container is laid out again only when that can change something
+/// (`definiteHeightMatters`): every nested container laid out twice per layout of
+/// its parent made a chain of them exponential in its depth.
+pub fn contentHeightNowDefinite(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id, index: Subtree.Size) void {
+    if (isFlexOrGridContainer(layout, subtree_id, index)) {
+        if (definiteHeightMatters(layout, subtree, subtree_id, index)) layOutInDefiniteHeight(layout, subtree, subtree_id, index);
         return;
     }
     resolvePercentHeights(layout, subtree, subtree_id, index);
-    flow.alignBlockContent(subtree, index);
+}
+
+/// Whether flex or grid container `index`, laid out with an indefinite height,
+/// lays its items out differently in the same height taken as definite. With the
+/// height equal to its content's there is no free space to distribute, so only
+/// what resolves against the height changes:
+/// - a grid: percentage or flexible rows, `repeat(auto-fill | auto-fit)` rows and a
+///   percentage row gap (its items are sized in their grid areas, which are
+///   definite either way — CSS Grid 2 §6.2, §7.2.1);
+/// - a row flex container: an item's percentage height, or a percentage gap (its
+///   stretched items are definite either way, CSS Flexbox §9.8 rule 3);
+/// - a column flex container: also a percentage flex basis, and what the items'
+///   post-flexing sizes — definite now (§9.8 rule 2) — resolve: a percentage height
+///   of an item's child, or the same question for an item that is a container.
+pub fn definiteHeightMatters(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id, index: Subtree.Size) bool {
+    const key: BoxGen.GridContainerKey = .{ .subtree_id = subtree_id, .block_idx = index };
+    if (layout.box_gen.grid_containers.getPtr(key)) |info| return grid.rowsDependOnHeight(info);
+    const info = layout.box_gen.flex_containers.getPtr(.{ .subtree_id = subtree_id, .block_idx = index }) orelse return false;
+    if (gapIsPercentage(info.row_gap) or gapIsPercentage(info.column_gap)) return true;
+    const column = info.isColumn();
+    const skip = subtree.items(.skip)[index];
+    var child = index + 1;
+    while (child < index + skip) : (child += subtree.items(.skip)[child]) {
+        if (subtree.items(.out_of_flow)[child] or subtree.items(.type)[child] != .block) continue;
+        if (subtree.items(.intrinsic)[child].height_percentage != null) return true;
+        if (!column) continue;
+        if (flex.basisDependsOnMainSize(layout, subtree, child)) return true;
+        if (isFlexOrGridContainer(layout, subtree_id, child)) {
+            if (definiteHeightMatters(layout, subtree, subtree_id, child)) return true;
+        } else if (!laysOutItsOwnChildren(layout, subtree, subtree_id, child) and hasPercentHeightChild(subtree, child)) return true;
+    }
+    return false;
+}
+
+fn gapIsPercentage(gap: zss.values.types.Gap) bool {
+    return gap == .percentage or gap == .calc;
+}
+
+/// Whether an in-flow block child of block `index` has a percentage height.
+fn hasPercentHeightChild(subtree: Subtree.View, index: Subtree.Size) bool {
+    const skip = subtree.items(.skip)[index];
+    var child = index + 1;
+    while (child < index + skip) : (child += subtree.items(.skip)[child]) {
+        if (subtree.items(.out_of_flow)[child] or subtree.items(.type)[child] != .block) continue;
+        if (subtree.items(.intrinsic)[child].height_percentage != null) return true;
+    }
+    return false;
+}
+
+pub fn isFlexOrGridContainer(layout: *Layout, subtree_id: Subtree.Id, index: Subtree.Size) bool {
+    return layout.box_gen.grid_containers.contains(.{ .subtree_id = subtree_id, .block_idx = index }) or
+        layout.box_gen.flex_containers.contains(.{ .subtree_id = subtree_id, .block_idx = index });
+}
+
+/// Flex or grid container `index` lays its items out again in its current content
+/// height, as a definite one.
+fn layOutInDefiniteHeight(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id, index: Subtree.Size) void {
+    // `relayoutContentAuto` gives a container its definite height only when the
+    // height is not `auto`.
+    const height = subtree.items(.box_offsets)[index].content_size.h;
+    const was_auto = subtree.items(.intrinsic)[index].height_auto;
+    subtree.items(.intrinsic)[index].height_auto = false;
+    relayoutContentAuto(layout, subtree, subtree_id, index, subtree.items(.box_offsets)[index].content_size.w);
+    subtree.items(.intrinsic)[index].height_auto = was_auto;
+    setContentHeight(subtree, index, height);
 }
 
 /// Block `index` has a height that depends on a base not known (again): a grid item
