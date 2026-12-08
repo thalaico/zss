@@ -21,7 +21,6 @@ const SizeMode = BoxGen.SizeMode;
 
 const flow = @import("./flow.zig");
 const form_controls = @import("./form_controls.zig");
-const stf = @import("./shrink_to_fit.zig");
 const solve = @import("./solve.zig");
 const replaced = @import("./replaced.zig");
 const relayout = @import("./relayout.zig");
@@ -70,17 +69,8 @@ pub fn beginMode(box_gen: *BoxGen, size_mode: SizeMode, containing_block_size: C
     // CSS inheritance means the containing block already has correct inherited
     // font/color. Setting at creation time (not bottom-up in popFlowBlock)
     // avoids parent overwriting child IFC fonts.
-    // The block container of the IFC: the block on top of the stack, or, in
-    // a shrink-to-fit pass, the block being measured there (its nested
-    // blocks push no block_info).
-    const container_node: ?NodeId = blk: {
-        if (size_mode == .stf) {
-            const ctx = &box_gen.stf_context;
-            if (ctx.object.top) |top| if (ctx.main_object.top) |main| if (top.object_index != main.index)
-                break :blk ctx.tree.items(.node)[top.object_index];
-        }
-        break :blk if (box_gen.stacks.block_info.top) |block_info| block_info.node else null;
-    };
+    // The block container of the IFC: the block on top of the stack.
+    const container_node: ?NodeId = if (box_gen.stacks.block_info.top) |block_info| block_info.node else null;
     ifc.container_node = container_node;
     try pushRootInlineBox(box_gen);
     if (container_node) |node| {
@@ -509,7 +499,10 @@ pub fn inlineElement(box_gen: *BoxGen, node: NodeId, inner_inline: BoxStyle.Inne
                     ctx.ifc.top.?.has_visible_content = true;
                     try addAtomicInline(box_gen, ref.index);
                     try layout.pushNode();
-                    return box_gen.beginStfMode(.flow, sizes);
+                    // Its contents are generated as any block's, at the available
+                    // width; `afterFlowMode` shrinks it to fit (CSS 2.1 §10.3.9) and
+                    // lays them out again at that width.
+                    return box_gen.beginFlowMode(.not_root);
                 }
             },
         },
@@ -638,7 +631,11 @@ pub fn nullNode(box_gen: *BoxGen) !?Result {
 }
 
 pub fn afterFlowMode(box_gen: *BoxGen) void {
-    box_gen.popFlowBlock(.normal);
+    // An inline-block with an `auto` width was generated at the available width
+    // (`stf_available`, the width its containing block size holds).
+    if (box_gen.stacks.block_info.top.?.stf_available != null) {
+        box_gen.popFlowBlock(.{ .stf = box_gen.stacks.containing_block_size.top.?.width });
+    } else box_gen.popFlowBlock(.normal);
     box_gen.getLayout().popNode();
 }
 
@@ -704,11 +701,6 @@ pub fn floatElement(box_gen: *BoxGen, node: NodeId, inner_block: BoxTree.BoxStyl
 
 pub fn afterInlineMode() noreturn {
     unreachable;
-}
-
-pub fn afterStfMode(box_gen: *BoxGen, result: stf.Result) void {
-    box_gen.popFlowBlock(.{ .stf = result.auto_width });
-    box_gen.getLayout().popNode();
 }
 
 fn pushRootInlineBox(box_gen: *BoxGen) !void {
@@ -3868,6 +3860,13 @@ fn boxBaseline(layout: *Layout, subtree: Subtree.View, index: Subtree.Size, comp
     while (child < end) : (child += skips[child]) {
         if (subtree.items(.out_of_flow)[child]) continue;
         if (!is_container and subtree.items(.type)[child] == .block and subtree.items(.float_side)[child] != .none) continue;
+        // An inline-block's last line box (CSS 2.1 §10.8.1) is not one inside a
+        // scroll container: an in-flow scroll container, even an empty one, leaves
+        // the box without a baseline unless a line follows it (Chromium measured).
+        if (set == .last and !is_container and subtree.items(.type)[child] == .block and subtree.items(.overflow)[child].scrollContainer()) {
+            result = null;
+            continue;
+        }
         const own = entryBaseline(layout, subtree, child, set) orelse
             (if (is_container and subtree.items(.type)[child] == .block) subtree.items(.box_offsets)[child].border_pos.y + subtree.items(.box_offsets)[child].border_size.h else null);
         if (own) |b| {
@@ -3900,7 +3899,12 @@ fn entryBaseline(layout: *Layout, subtree: Subtree.View, index: Subtree.Size, co
             };
             break :blk bo.border_pos.y +| line.baseline;
         },
-        .block => if (boxBaseline(layout, subtree, index, set)) |b| bo.border_pos.y + b else null,
+        // CSS Contain 2 §3.2 item 7: a layout containment box has no baseline; its
+        // container's baseline comes from the boxes around it (a closed details'
+        // content leaves the summary's).
+        .block => if (subtree.items(.intrinsic)[index].layout_contained)
+            null
+        else if (boxBaseline(layout, subtree, index, set)) |b| bo.border_pos.y + b else null,
         .subtree_proxy => |child_id| blk: {
             const child_subtree = box_tree.getSubtree(child_id).view();
             const own = entryBaseline(layout, child_subtree, 0, set) orelse break :blk null;

@@ -70,10 +70,6 @@ pub fn afterFlowMode(box_gen: *BoxGen) void {
     box_gen.getLayout().popNode();
 }
 
-pub fn afterStfMode() noreturn {
-    unreachable;
-}
-
 pub fn beforeInlineMode() BoxGen.SizeMode {
     return .normal;
 }

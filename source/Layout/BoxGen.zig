@@ -26,7 +26,6 @@ const bfc = @import("bfc.zig");
 const initial = @import("initial.zig");
 const @"inline" = @import("inline.zig");
 const solve = @import("solve.zig");
-const stf = @import("shrink_to_fit.zig");
 const sizing = @import("sizing.zig");
 const positioned = @import("positioned.zig");
 const table = @import("table.zig");
@@ -44,7 +43,6 @@ const Subtree = BoxTree.Subtree;
 /// A stack used to keep track of block formatting contexts.
 bfc_stack: zss.Stack(usize) = .init(undefined),
 inline_context: @"inline".Context = .{},
-stf_context: stf.Context = .{},
 table_context: table.Context = .{},
 stacks: Stacks = .{},
 
@@ -172,7 +170,6 @@ pub const Stacks = struct {
 
 pub const Mode = enum {
     flow,
-    stf,
     @"inline",
 };
 
@@ -184,7 +181,6 @@ pub fn deinit(box_gen: *BoxGen) void {
     const allocator = box_gen.getLayout().allocator;
     box_gen.bfc_stack.deinit(allocator);
     box_gen.inline_context.deinit(allocator);
-    box_gen.stf_context.deinit(allocator);
     box_gen.table_context.deinit(allocator);
     box_gen.stacks.mode.deinit(allocator);
     box_gen.stacks.subtree.deinit(allocator);
@@ -335,9 +331,8 @@ fn dispatchBlockElement(
     switch (is_root) {
         .root => try initial.blockElement(box_gen, node, inner_box_style, box_style.position),
         .not_root => sw: switch (current_mode) {
-            // `mode` is the arm's own: the inline arm comes back here with its
-            // parent's mode (`continue :sw`), while `current_mode` stays `.inline`.
-            inline .flow, .stf => |mode| {
+            // The inline arm comes back here with its parent's mode (`continue :sw`).
+            .flow => {
                 // CSS 2.1 §10.3.7: the static position is that of the box the element
                 // would have with `position: static` — an inline-level one when its
                 // display before blockification was (§9.7): it starts the inline
@@ -345,16 +340,10 @@ fn dispatchBlockElement(
                 // (`text-align` places it; Chromium measured). Not in a flex or grid
                 // container: Flexbox §4.1 / Grid §9 give its static position.
                 if ((box_style.position == .absolute or box_style.position == .fixed) and originallyInlineLevel(box_gen) and !parentIsItemContainer(box_gen)) {
-                    const size_mode: SizeMode = switch (mode) {
-                        .flow => flow.beforeInlineMode(),
-                        .stf => try stf.beforeInlineMode(box_gen),
-                        else => comptime unreachable,
-                    };
-                    try beginInlineMode(box_gen, .not_root, size_mode);
+                    try beginInlineMode(box_gen, .not_root, flow.beforeInlineMode());
                     try @"inline".reopenSplitInlines(box_gen);
                     return @"inline".outOfFlowElement(box_gen, node, inner_box_style, box_style.position);
                 }
-                if (mode == .stf) return stf.blockElement(box_gen, node, inner_box_style, box_style.position);
                 // An unchanged element takes over its previous boxes.
                 if (try reuse.tryReuse(box_gen, node, box_style)) return;
                 // Table boxes by computed `display` (CSS 2.1 §17.2), not by
@@ -425,7 +414,6 @@ fn dispatchInlineElement(
         .not_root => blk: {
             const size_mode: SizeMode = switch (current_mode) {
                 .flow => flow.beforeInlineMode(),
-                .stf => try stf.beforeInlineMode(box_gen),
                 .@"inline" => break :blk,
             };
             try beginInlineMode(box_gen, .not_root, size_mode);
@@ -462,17 +450,6 @@ fn dispatchNullNode(
                 flow.nullNode(box_gen) orelse return;
                 afterFlowMode(box_gen);
             },
-            .stf => {
-                if (@"inline".splitInlineEnds(box_gen)) {
-                    try beginInlineMode(box_gen, .not_root, try stf.beforeInlineMode(box_gen));
-                    try @"inline".reopenSplitInlines(box_gen);
-                    const result = (try @"inline".nullNode(box_gen)) orelse return;
-                    afterInlineMode(box_gen, result);
-                    return;
-                }
-                const result = (try stf.nullNode(box_gen)) orelse return;
-                afterStfMode(box_gen, result);
-            },
             .@"inline" => {
                 const result = (try @"inline".nullNode(box_gen)) orelse return;
                 afterInlineMode(box_gen, result);
@@ -496,25 +473,7 @@ fn afterFlowMode(box_gen: *BoxGen) void {
     };
     switch (parent_mode) {
         .flow => flow.afterFlowMode(),
-        .stf => stf.afterFlowMode(box_gen),
         .@"inline" => @"inline".afterFlowMode(box_gen),
-    }
-}
-
-pub fn beginStfMode(box_gen: *BoxGen, inner_block: BoxTree.BoxStyle.InnerBlock, sizes: BlockUsedSizes) !void {
-    try box_gen.stacks.mode.push(box_gen.getLayout().allocator, .stf);
-    try stf.beginMode(box_gen, inner_block, sizes);
-}
-
-fn afterStfMode(box_gen: *BoxGen, result: stf.Result) void {
-    assert(box_gen.stacks.mode.pop() == .stf);
-    const parent_mode = box_gen.stacks.mode.top orelse {
-        return initial.afterStfMode();
-    };
-    switch (parent_mode) {
-        .flow => flow.afterStfMode(),
-        .stf => stf.afterStfMode(),
-        .@"inline" => @"inline".afterStfMode(box_gen, result),
     }
 }
 
@@ -526,14 +485,13 @@ fn beginInlineMode(box_gen: *BoxGen, comptime is_root: IsRoot, size_mode: SizeMo
     try @"inline".beginMode(box_gen, size_mode, box_gen.containingBlockSize());
 }
 
-fn afterInlineMode(box_gen: *BoxGen, result: @"inline".Result) void {
+fn afterInlineMode(box_gen: *BoxGen, _: @"inline".Result) void {
     assert(box_gen.stacks.mode.pop() == .@"inline");
     const parent_mode = box_gen.stacks.mode.top orelse {
         return initial.afterInlineMode();
     };
     switch (parent_mode) {
         .flow => flow.afterInlineMode(),
-        .stf => stf.afterInlineMode(box_gen, result),
         .@"inline" => @"inline".afterInlineMode(),
     }
 }
@@ -632,8 +590,9 @@ pub const BlockInfo = struct {
     /// it its shrink-to-fit width (CSS 2.1 §10.3.9) before running the
     /// flex or grid algorithm.
     fit_content_available: ?math.Unit = null,
-    /// An inline-block of automatic width, generated in shrink-to-fit mode: the
-    /// width available to it (CSS 2.1 §10.3.9), its limits not applied.
+    /// An inline-block of automatic width: the width available to it (CSS 2.1
+    /// §10.3.9), its limits not applied. Its children are generated as any block's,
+    /// at the available width (`inline.afterFlowMode` then pops it `.stf`).
     stf_available: ?math.Unit = null,
     /// An inline-level box (an inline-block, an inline flex or grid container):
     /// its inline margins are never the over-constrained ones of CSS 2.1 §10.3.3.
@@ -990,9 +949,7 @@ pub fn popFlowBlock(
             // CSS 2.1 §10.3.9, the shrink-to-fit width: min(max(preferred minimum
             // width, available width), preferred width) — from the content's
             // intrinsic sizes, as a float's and an absolutely positioned box's
-            // are. (`aw`, what the shrink-to-fit mode measured, is the widest
-            // line of the content laid out in the available width: narrower than
-            // the available width whenever a line was wrapped.) `min-content` /
+            // are; `aw` is the width its content was generated at. `min-content` /
             // `max-content` take that size (CSS Sizing 3 §3.2).
             const available = block_info.stf_available orelse break :blk flow.solveUsedWidth(aw, block_info.sizes.min_inline_size, block_info.sizes.max_inline_size);
             const content: intrinsic.Sizes = if (block_info.sizes.intrinsic.contain != .normal) intrinsic.containedSizes(layout, subtree, box_gen.currentSubtree(), block.index, block.index + block.skip, block_info.sizes.intrinsic) else intrinsic.contentBoxSizes(layout, subtree, box_gen.currentSubtree(), block.index, block.skip);
@@ -1082,66 +1039,6 @@ fn relayoutAtUsedWidth(layout: *Layout, subtree: Subtree.View, subtree_id: Subtr
     const content_h = subtree.items(.box_offsets)[index].content_size.h;
     const natural = if (sizes.intrinsic.list_box_rows != 0) flow.listBoxHeight(subtree, index, subtree.items(.skip)[index], sizes.intrinsic) else form_controls.lineIfEmpty(layout, node, content_h);
     relayout.setContentHeight(subtree, index, flow.solveUsedHeight(sizes, width, natural));
-}
-
-pub fn pushStfFlowBlock(
-    box_gen: *BoxGen,
-    // box_style: BoxTree.BoxStyle,
-    sizes: BlockUsedSizes,
-    available_width: math.Unit,
-) !void {
-    const layout = box_gen.getLayout();
-    try box_gen.stacks.containing_block_size.push(layout.allocator, .{
-        .width = available_width,
-        .height = sizes.get(.block_size),
-    });
-}
-
-pub fn popStfFlowBlock(box_gen: *BoxGen) void {
-    _ = box_gen.stacks.containing_block_size.pop();
-}
-
-pub fn pushStfFlowBlock2(box_gen: *BoxGen) !BlockRef {
-    return box_gen.pushBlock();
-}
-
-pub fn popStfFlowBlock2(
-    box_gen: *BoxGen,
-    auto_width: math.Unit,
-    sizes: BlockUsedSizes,
-    node: NodeId,
-    /// The parent's content width: the containing block's.
-    containing_block_width: math.Unit,
-) void {
-    const block = box_gen.popBlock();
-
-    const box_tree = box_gen.getLayout().box_tree;
-    const subtree_id = box_gen.stacks.subtree.top.?.id;
-    const subtree = box_tree.ptr.getSubtree(subtree_id).view();
-    const container_width = sizes.get(.inline_size) orelse auto_width;
-    const parent_edge = sizes.border_block_start +| sizes.padding_block_start;
-    const auto_height = flow.offsetChildBlocks(subtree, block.index, block.skip, container_width, parent_edge, box_tree.ptr).auto_height;
-    const width = flow.solveUsedWidth(auto_width, sizes.min_inline_size, sizes.max_inline_size); // TODO This is probably redundant
-    const natural = if (sizes.intrinsic.list_box_rows != 0) flow.listBoxHeight(subtree, block.index, block.skip, sizes.intrinsic) else form_controls.lineIfEmpty(box_gen.getLayout(), node, auto_height);
-    const height = flow.solveUsedHeight(sizes, width, natural);
-    // STF flow block: always flow (this is the split-text-flow subtree path).
-    setDataBlock(subtree, block.index, sizes, block.skip, width, height, node, false, .flow);
-    // Its lines were split against the available width while its own width
-    // was being measured: lay its content out in its content box, so that a
-    // block's content is always laid out at the block's width (relayout.zig
-    // relies on it).
-    relayoutAtUsedWidth(box_gen.getLayout(), subtree, subtree_id, block.index, width, sizes, node);
-    // Its colors, backgrounds, radii, opacity and positioning, as `popFlowBlock`
-    // writes them (a block inside a shrink-to-fit inline-block had none: its
-    // background was not painted, a relative offset not applied).
-    const layout = box_gen.getLayout();
-    // (An in-flow block: static, relative or sticky.)
-    const position: BoxTree.BoxStyle.Position = switch (layout.computer.getSpecifiedValueForNode(.box_gen, .box_style, node).position) {
-        .relative => .relative,
-        .sticky => .sticky,
-        .static, .absolute, .fixed => .static,
-    };
-    writeBlockCosmetic(layout, subtree, block.index, node, containing_block_width, null, position) catch {};
 }
 
 pub fn addSubtreeProxy(box_gen: *BoxGen, id: Subtree.Id) !void {

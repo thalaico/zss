@@ -415,7 +415,7 @@ pub fn tryReuse(box_gen: *BoxGen, node: NodeId, box_style: BoxTree.BoxStyle) !bo
         while (i <= infos.rest.items.len) : (i += 1) {
             const info = if (i == infos.rest.items.len) &infos.top.? else &infos.rest.items[i];
             if (info.table_role != .none or info.is_flex_container or info.is_grid_container or
-                info.out_of_flow or info.float_side != .none or info.fit_content_available != null) return false;
+                info.out_of_flow or info.float_side != .none or info.fit_content_available != null or info.stf_available != null) return false;
         }
     }
 

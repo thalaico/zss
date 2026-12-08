@@ -157,27 +157,7 @@ fn blockElementIn(box_gen: *BoxGen, node: NodeId, inner_block: BoxStyle.InnerBlo
                 if (info.float_side != .none) {
                     info.is_bfc = true;
                 }
-                // CSS Overflow 3 §3.1: a scroll container establishes a
-                // block formatting context (`clip` does not).
-                if (zss.values.types.OverflowAxes.of(box_style_specified).scrollContainer()) {
-                    info.is_bfc = true;
-                }
-                // CSS Display 3 §2.1: `flow-root` always does.
-                if (computer.getComputedValue(.box_gen, .box_style)) |computed_style| {
-                    if (computed_style.display == .flow_root) info.is_bfc = true;
-                } else if (box_style_specified.display == .flow_root) info.is_bfc = true;
-                // CSS Contain 2 §3.2 / §3.4: layout and paint containment establish an
-                // independent formatting context; CSS Conditional 5 §5.1: so does a
-                // size query container. Size containment alone does not.
-                if (sizes.intrinsic.layout_contained or sizes.intrinsic.paint_contained or queryContainer(computer)) {
-                    info.is_bfc = true;
-                }
-                // CSS Box Alignment 3 §5.1.1: an `align-content` other than `normal`
-                // makes a block container an independent formatting context.
-                if (sizes.intrinsic.align_content != .normal) info.is_bfc = true;
-                // HTML §15.5.3: a button establishes a new formatting context for its
-                // contents, whatever its `display`.
-                if (isButton(computer)) info.is_bfc = true;
+                if (establishesIndependentContext(computer, sizes.intrinsic)) info.is_bfc = true;
             }
             return index;
         },
@@ -254,10 +234,6 @@ pub fn beforeInlineMode() SizeMode {
 }
 
 pub fn afterInlineMode() void {}
-
-pub fn afterStfMode() noreturn {
-    unreachable;
-}
 
 fn pushBlock(
     box_gen: *BoxGen,
@@ -1386,6 +1362,29 @@ pub fn borderBoxMinMax(sizes: *BlockUsedSizes) void {
 
 pub fn solveUsedWidth(width: Unit, min_width: Unit, max_width: Unit) Unit {
     return solve.clampSize(width, min_width, max_width);
+}
+
+/// Whether the current node's block container establishes an independent formatting
+/// context by its own style (a float, the root, a flex or grid item and an absolutely
+/// positioned box do by their place: the callers'). Every block path asks this one.
+pub fn establishesIndependentContext(computer: *const StyleComputer, flags: BoxTree.Subtree.IntrinsicFlags) bool {
+    const box_style_specified = computer.getSpecifiedValue(.box_gen, .box_style);
+    // CSS Overflow 3 §3.1: a scroll container establishes a block formatting
+    // context (`clip` does not).
+    if (zss.values.types.OverflowAxes.of(box_style_specified).scrollContainer()) return true;
+    // CSS Display 3 §2.1: `flow-root` always does.
+    const display = if (computer.getComputedValue(.box_gen, .box_style)) |computed| computed.display else box_style_specified.display;
+    if (display == .flow_root) return true;
+    // CSS Contain 2 §3.2 / §3.4: layout and paint containment establish an independent
+    // formatting context; CSS Conditional 5 §5.1: so does a size query container. Size
+    // containment alone does not.
+    if (flags.layout_contained or flags.paint_contained or queryContainer(computer)) return true;
+    // CSS Box Alignment 3 §5.1.1: an `align-content` other than `normal` makes a block
+    // container an independent formatting context.
+    if (flags.align_content != .normal) return true;
+    // HTML §15.5.3: a button establishes a new formatting context for its contents,
+    // whatever its `display`.
+    return isButton(computer);
 }
 
 /// The containment of the current node's box (`types.Containment.of`).
