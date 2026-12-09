@@ -862,6 +862,9 @@ pub const InlineFormattingContext = struct {
 
     font: zss.Fonts.Handle = .invalid,
     font_color: math.Color = .{ .r = 0, .g = 0, .b = 0, .a = 255 }, // CSS initial: black
+    /// The container's `visibility` (CSS 2.1 §11.2): the root inline box's, its text
+    /// outside any inline box is invisible unless `visible`.
+    visibility: values.types.Visibility = .visible,
     font_family: values.types.FontFamily = .serif, // CSS initial: depends on UA; Chrome uses serif
     font_size: f32 = 16.0, // Computed font-size in px
     font_weight: values.types.FontWeight = .normal,
@@ -941,6 +944,10 @@ pub const InlineFormattingContext = struct {
         insets: Insets,
         /// Text color for content within this inline box (set during cosmetic pass).
         font_color: math.Color = .transparent,
+        /// The box's `visibility` (inherited, CSS 2.1 §11.2): a box that is not
+        /// `visible` paints nor its text nor its background and borders (its
+        /// fragments are still laid out and measured).
+        visibility: values.types.Visibility = .visible,
         /// The box's own font: its content area (CSS 2.1 §10.6.1) extends
         /// `ascent` above and `descent` below its baseline.
         ascent: math.Unit = 0,

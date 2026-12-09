@@ -82,6 +82,7 @@ pub fn beginMode(box_gen: *BoxGen, size_mode: SizeMode, containing_block_size: C
             if (bgc.font) |font_specified| {
                 ifc.font_family = font_specified.font_family;
                 ifc.font_size = font_specified.font_size.px_val();
+                ifc.visibility = font_specified.visibility;
                 ifc.font_weight = font_specified.font_weight;
                 ifc.font_style = font_specified.font_style;
                 ifc.text_transform = font_specified.text_transform;
@@ -2115,6 +2116,7 @@ fn setDataInlineBox(computer: *StyleComputer, ifc: Ifc.Slice, inline_box_index: 
 
 pub fn writeInlineBoxCosmetic(layout: *Layout, ifc: *Ifc, inline_box_index: Ifc.Size, node: NodeId) void {
     const bgc = layout.computer.box_gen_stage.nodes[@intCast(node.value)];
+    if (bgc.font) |font| ifc.slice().items(.visibility)[inline_box_index] = font.visibility;
     const color_specified = bgc.color orelse return;
     _, const used_color = solve.colorProperty(color_specified);
 
