@@ -169,6 +169,10 @@ pub const BoxSizing = enum {
     border_box,
 };
 
+/// `isolation` (CSS Compositing 1 §3.2): `isolate` makes the element an isolated group,
+/// and so a stacking context. (Nothing blends yet: `mix-blend-mode` is not parsed.)
+pub const Isolation = enum { auto, isolate };
+
 /// `content-visibility` (CSS Contain 2 §4). `auto` is not parsed: whether an
 /// element is relevant to the user is not computed yet.
 /// `appearance` (CSS UI 4 §7.2): `none | auto | <compat-auto> | <compat-special>`;

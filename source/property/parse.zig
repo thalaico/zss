@@ -815,6 +815,13 @@ pub fn @"scrollbar-width"(ctx: *Context, declaration_index: Ast.Index) ?ReturnTy
     return .{ .box_style = .{ .scrollbar_width = .{ .declared = value } } };
 }
 
+pub fn isolation(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.isolation) {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.isolation(ctx) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .box_style = .{ .isolation = .{ .declared = value } } };
+}
+
 pub fn @"content-visibility"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"content-visibility") {
     ctx.initDecl(declaration_index);
     const value = values.parse.contentVisibility(ctx) orelse return null;

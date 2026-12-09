@@ -1759,6 +1759,13 @@ pub fn scrollbarWidth(ctx: *Context) ?types.ScrollbarWidth {
     });
 }
 
+pub fn isolation(ctx: *Context) ?types.Isolation {
+    return keyword(ctx, types.Isolation, &.{
+        .{ "auto", .auto },
+        .{ "isolate", .isolate },
+    });
+}
+
 pub fn contentVisibility(ctx: *Context) ?types.ContentVisibility {
     return keyword(ctx, types.ContentVisibility, &.{
         .{ "visible", .visible },
