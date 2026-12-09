@@ -1402,6 +1402,12 @@ fn writeBlockCosmetic(
     // positioned and fixed descendants, unless on the root element.
     subtree.items(.intrinsic)[index].filtered = node.parent(layout.inputs.env) != null and
         layout.computer.getSpecifiedValueForNode(.box_gen, .filter, node).filter != .none;
+    // CSS Will Change 1 §2: naming a property whose value would make the containing
+    // block makes it (filter and backdrop-filter not on the root, as their values).
+    const will_change = layout.computer.getSpecifiedValueForNode(.box_gen, .box_style, node).will_change.effects;
+    subtree.items(.intrinsic)[index].will_change_cb = if (will_change.fixed_cb or (will_change.fixed_cb_not_root and node.parent(layout.inputs.env) != null))
+        .all
+    else if (will_change.absolute_cb) .absolute else .none;
     // CSS Overflow 3 §3.3: the root element's overflow is propagated to the
     // viewport, and when the root's is visible the body element's is
     // instead; the element it is propagated from has a used value of

@@ -192,6 +192,9 @@ animation_value_ids: std.StringHashMapUnmanaged(u32) = .empty,
 /// (an identifier holds none); a `ContainerNames` is an index + 1.
 container_name_lists: std.ArrayListUnmanaged([]const u8) = .empty,
 container_name_list_ids: std.StringHashMapUnmanaged(u32) = .empty,
+/// `will-change` lists as written (`internWillChange`), and their ids.
+will_change_lists: std.ArrayListUnmanaged([]const u8) = .empty,
+will_change_list_ids: std.StringHashMapUnmanaged(u32) = .empty,
 /// The document's query containers as of its last layout (`zss.containers`).
 containers: zss.containers.Map = .{},
 /// The last remembered sizes of elements (CSS Sizing 4 §5.2.1): content-box width and
@@ -528,6 +531,9 @@ pub fn deinit(env: *Environment) void {
     for (env.container_name_lists.items) |text| env.allocator.free(text);
     env.container_name_lists.deinit(env.allocator);
     env.container_name_list_ids.deinit(env.allocator);
+    for (env.will_change_lists.items) |text| env.allocator.free(text);
+    env.will_change_lists.deinit(env.allocator);
+    env.will_change_list_ids.deinit(env.allocator);
     env.containers.deinit(env.allocator);
     env.last_remembered.deinit(env.allocator);
     env.font_family_list_ids.deinit(env.allocator);
@@ -614,6 +620,26 @@ pub fn internContainerNames(env: *Environment, joined: []const u8) !zss.values.t
         gop.value_ptr.* = @intCast(env.container_name_lists.items.len);
     }
     return @enumFromInt(gop.value_ptr.*);
+}
+
+/// A `will-change` list as serialized (`a, b`), interned.
+pub fn internWillChange(env: *Environment, text: []const u8) !zss.values.types.WillChangeList {
+    const gop = try env.will_change_list_ids.getOrPut(env.allocator, text);
+    if (!gop.found_existing) {
+        errdefer _ = env.will_change_list_ids.remove(text);
+        const owned = try env.allocator.dupe(u8, text);
+        errdefer env.allocator.free(owned);
+        try env.will_change_lists.append(env.allocator, owned);
+        gop.key_ptr.* = owned;
+        gop.value_ptr.* = @intCast(env.will_change_lists.items.len);
+    }
+    return @enumFromInt(gop.value_ptr.*);
+}
+
+/// The serialized `will-change` value: `auto`, or the items as written.
+pub fn willChangeText(env: *const Environment, list: zss.values.types.WillChangeList) []const u8 {
+    if (list == .auto) return "auto";
+    return env.will_change_lists.items[@intFromEnum(list) - 1];
 }
 
 /// The names of a `container-name` value, joined with a NUL; empty for `none`.

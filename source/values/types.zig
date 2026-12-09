@@ -173,6 +173,48 @@ pub const BoxSizing = enum {
 /// and so a stacking context. (Nothing blends yet: `mix-blend-mode` is not parsed.)
 pub const Isolation = enum { auto, isolate };
 
+/// `will-change` (CSS Will Change 1 §2): `auto | <animateable-feature>#`. The computed
+/// value is the specified one: the items as written (`Environment.willChangeText`).
+/// What the names make the element, per §2 ("if any non-initial value of a property
+/// would create a stacking context ... specifying that property in will-change must
+/// create a stacking context", and the same for containing blocks), is worked out when
+/// it is parsed (`effects`); unknown names and custom properties have none.
+pub const WillChange = struct {
+    list: WillChangeList = .auto,
+    effects: WillChangeEffects = .{},
+};
+
+pub const WillChangeList = enum(u32) { auto = 0, _ };
+
+pub const WillChangeEffects = packed struct(u8) {
+    /// A stacking context where the property applies: not on a non-replaced inline
+    /// box, which is not transformable and not contained (transform, translate, rotate,
+    /// scale, perspective, transform-style, offset-path, contain, position).
+    stacks: bool = false,
+    /// A stacking context on any box, inline ones too (opacity, filter,
+    /// backdrop-filter, mask, clip-path, isolation, mix-blend-mode,
+    /// view-transition-name).
+    stacks_inline: bool = false,
+    /// A stacking context where `z-index` applies (a positioned box, a flex or grid
+    /// item: WPT will-change-stacking-context-z-index-4).
+    stacks_z: bool = false,
+    /// The containing block of absolutely positioned and fixed-position descendants
+    /// (the transform family, perspective, transform-style, offset-path, contain).
+    fixed_cb: bool = false,
+    /// The same but not on the root element (filter, backdrop-filter: Filter Effects 1
+    /// §5, measured in Chromium).
+    fixed_cb_not_root: bool = false,
+    /// The containing block of absolutely positioned descendants only (position).
+    absolute_cb: bool = false,
+    /// Chromium gives the element a composited layer of its own (transform,
+    /// translate, rotate, scale, opacity, filter, backdrop-filter): its text is drawn
+    /// with grayscale anti-aliasing (the spec's "should use that alternate rendering").
+    composited: bool = false,
+    /// One of those is a transform (transform, translate, rotate, scale): Chromium
+    /// draws no LCD text in such a layer, over an opaque background either (measured).
+    transform: bool = false,
+};
+
 /// `content-visibility` (CSS Contain 2 §4). `auto` is not parsed: whether an
 /// element is relevant to the user is not computed yet.
 /// `appearance` (CSS UI 4 §7.2): `none | auto | <compat-auto> | <compat-special>`;

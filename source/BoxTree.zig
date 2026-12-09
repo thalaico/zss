@@ -413,6 +413,14 @@ pub const Ratio = struct {
 };
 
 pub const IntrinsicFlags = struct {
+        /// The box is the containing block of its fixed-position descendants (and so of
+        /// absolutely positioned ones): a transform (CSS Transforms 1 §2), layout or
+        /// paint containment (CSS Contain 2 §3.2, §3.4), a filter (Filter Effects 1 §5),
+        /// or `will-change` naming one of them (CSS Will Change 1 §2).
+        pub fn fixedCb(flags: @This()) bool {
+            return flags.transformed or flags.layout_contained or flags.paint_contained or flags.filtered or flags.will_change_cb == .all;
+        }
+
         /// What `width` is. With a `<box-size>` keyword (CSS Sizing 3 §3.2) the box
         /// has the width the keyword gave it against the available space it was
         /// last sized in (`Layout/sizing.zig`): a box that is sized again takes it
@@ -541,6 +549,11 @@ pub const IntrinsicFlags = struct {
         /// fixed-position descendants, and a stacking context — nothing else of
         /// containment (it keeps its baseline).
         filtered: bool = false,
+        /// `will-change` names a property whose value would make the box a containing
+        /// block (CSS Will Change 1 §2): `all` of absolutely positioned and fixed
+        /// descendants (the transform family, contain, filter), `absolute` of absolutely
+        /// positioned ones only (position). It sets no matrix and no containment.
+        will_change_cb: enum(u2) { none, absolute, all } = .none,
         /// The explicit intrinsic inner size of a size-contained box (CSS Sizing 4
         /// §5.2 `contain-intrinsic-*`), in layout units; -1: none. Width applies with
         /// size containment on the inline axis, height with it on both.

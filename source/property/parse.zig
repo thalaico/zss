@@ -815,6 +815,92 @@ pub fn @"scrollbar-width"(ctx: *Context, declaration_index: Ast.Index) ?ReturnTy
     return .{ .box_style = .{ .scrollbar_width = .{ .declared = value } } };
 }
 
+/// `will-change` (CSS Will Change 1 §2): `auto | <animateable-feature>#`, with
+/// <animateable-feature> = scroll-position | contents | <custom-ident>; the custom-ident
+/// excludes will-change, none, all, auto, scroll-position and contents (and the CSS-wide
+/// keywords and `default`), so those make a list invalid (`auto` is valid only alone).
+/// A name is matched ASCII case-insensitively against the properties whose values make
+/// a stacking context or a containing block (`willChangeEffects`); a shorthand stands
+/// for its longhands; any other name is kept and does nothing.
+pub fn @"will-change"(ctx: *Context, declaration_index: Ast.Index, env: *Environment) !?ReturnType(.@"will-change") {
+    ctx.initDeclList(declaration_index) orelse return null;
+    var text: std.ArrayListUnmanaged(u8) = .empty;
+    defer text.deinit(env.allocator);
+    var effects: values.types.WillChangeEffects = .{};
+    var count: usize = 0;
+    var auto = false;
+    while (ctx.nextListItem()) |_| {
+        const item = ctx.next() orelse return null;
+        if (item.tag != .token_ident) return null;
+        const location = item.index.location(ctx.ast);
+        const name = try ctx.source_code.copyIdentifier(location, .{ .allocator = env.allocator });
+        defer env.allocator.free(name);
+        ctx.endListItem() orelse return null;
+        if (std.ascii.eqlIgnoreCase(name, "auto")) {
+            auto = true;
+        } else {
+            for ([_][]const u8{ "will-change", "none", "all", "initial", "inherit", "unset", "revert", "revert-layer", "default" }) |reserved| {
+                if (std.ascii.eqlIgnoreCase(name, reserved)) return null;
+            }
+            effects = mergeWillChange(effects, willChangeEffects(name));
+        }
+        if (count > 0) try text.appendSlice(env.allocator, ", ");
+        try text.appendSlice(env.allocator, name);
+        count += 1;
+    }
+    if (count == 0) return null;
+    if (auto) {
+        if (count > 1) return null;
+        return .{ .box_style = .{ .will_change = .{ .declared = .{} } } };
+    }
+    const list = try env.internWillChange(text.items);
+    return .{ .box_style = .{ .will_change = .{ .declared = .{ .list = list, .effects = effects } } } };
+}
+
+fn mergeWillChange(a: values.types.WillChangeEffects, b: values.types.WillChangeEffects) values.types.WillChangeEffects {
+    return @bitCast(@as(u8, @bitCast(a)) | @as(u8, @bitCast(b)));
+}
+
+/// What naming `name` in `will-change` makes the element (§2), measured name by name in
+/// Chromium (stacking context, containing blocks) except where it departs from the
+/// spec's "would": `z-index` stacks only where z-index applies; `mask`, `clip-path`,
+/// `isolation`, `mix-blend-mode`, `view-transition-name` stack on a non-atomic inline
+/// as their values do; `position` does not stack there (Chromium; a value of it
+/// would blockify the box or leave it no stacking context); `offset` (the shorthand of
+/// offset-path) acts as offset-path (Chromium 145 ignores it). `-webkit-backdrop-filter`
+/// is no property (Chromium does not parse it): an unknown name.
+fn willChangeEffects(name: []const u8) values.types.WillChangeEffects {
+    const E = values.types.WillChangeEffects;
+    const table = [_]struct { []const u8, E }{
+        .{ "transform", .{ .stacks = true, .fixed_cb = true, .composited = true, .transform = true } },
+        .{ "-webkit-transform", .{ .stacks = true, .fixed_cb = true, .composited = true, .transform = true } },
+        .{ "translate", .{ .stacks = true, .fixed_cb = true, .composited = true, .transform = true } },
+        .{ "rotate", .{ .stacks = true, .fixed_cb = true, .composited = true, .transform = true } },
+        .{ "scale", .{ .stacks = true, .fixed_cb = true, .composited = true, .transform = true } },
+        .{ "perspective", .{ .stacks = true, .fixed_cb = true } },
+        .{ "transform-style", .{ .stacks = true, .fixed_cb = true } },
+        .{ "offset-path", .{ .stacks = true, .fixed_cb = true } },
+        .{ "offset", .{ .stacks = true, .fixed_cb = true } },
+        .{ "contain", .{ .stacks = true, .fixed_cb = true } },
+        .{ "opacity", .{ .stacks_inline = true, .composited = true } },
+        .{ "filter", .{ .stacks_inline = true, .fixed_cb_not_root = true, .composited = true } },
+        .{ "backdrop-filter", .{ .stacks_inline = true, .fixed_cb_not_root = true, .composited = true } },
+        .{ "position", .{ .stacks = true, .absolute_cb = true } },
+        .{ "z-index", .{ .stacks_z = true } },
+        .{ "mask", .{ .stacks_inline = true } },
+        .{ "mask-image", .{ .stacks_inline = true } },
+        .{ "-webkit-mask", .{ .stacks_inline = true } },
+        .{ "-webkit-mask-image", .{ .stacks_inline = true } },
+        .{ "clip-path", .{ .stacks_inline = true } },
+        .{ "-webkit-clip-path", .{ .stacks_inline = true } },
+        .{ "isolation", .{ .stacks_inline = true } },
+        .{ "mix-blend-mode", .{ .stacks_inline = true } },
+        .{ "view-transition-name", .{ .stacks_inline = true } },
+    };
+    for (table) |entry| if (std.ascii.eqlIgnoreCase(name, entry[0])) return entry[1];
+    return .{};
+}
+
 pub fn isolation(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.isolation) {
     ctx.initDecl(declaration_index);
     const value = values.parse.isolation(ctx) orelse return null;

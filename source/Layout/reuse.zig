@@ -519,7 +519,7 @@ fn selfContainedIfcCount(previous: *const BoxTree, view: Subtree.View, index: Su
             if (!(inside_cb or i < cb_until)) return null;
             holds_out_of_flow.* = true;
         }
-        if (cbs[i] or view.items(.intrinsic)[i].transformed or view.items(.intrinsic)[i].layout_contained or view.items(.intrinsic)[i].paint_contained or view.items(.intrinsic)[i].filtered) cb_until = @max(cb_until, i + skips[i]);
+        if (cbs[i] or view.items(.intrinsic)[i].fixedCb() or view.items(.intrinsic)[i].will_change_cb != .none) cb_until = @max(cb_until, i + skips[i]);
         switch (types[i]) {
             .block => {},
             .ifc_container => ifcs += 1,

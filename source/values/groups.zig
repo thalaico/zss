@@ -445,6 +445,9 @@ pub const BoxStyle = struct {
     content_visibility: types.ContentVisibility,
     /// CSS Compositing 1 §3.2 (not inherited): `isolate` makes a stacking context.
     isolation: types.Isolation,
+    /// CSS Will Change 1 (not inherited): the names as written and what they make the
+    /// element (`types.WillChange`).
+    will_change: types.WillChange,
     /// CSS Overflow 3 §5.2 / CSS Scrollbars 1 §3; the root's apply to the viewport
     /// (its own used value is `auto`, `Layout.viewport_gutter`).
     scrollbar_gutter: types.ScrollbarGutter,
@@ -493,6 +496,7 @@ pub const BoxStyle = struct {
         .container_name = .none,
         .content_visibility = .visible,
         .isolation = .auto,
+        .will_change = .{},
         .scrollbar_gutter = .{},
         .scrollbar_width = .auto,
         .appearance = .none,
