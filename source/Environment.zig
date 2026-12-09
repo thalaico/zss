@@ -480,6 +480,7 @@ pub fn deinit(env: *Environment) void {
         var it = env.transform_lists.iterator();
         while (it.next()) |entry| {
             env.allocator.free(entry.value_ptr.*.functions);
+            env.allocator.free(entry.value_ptr.*.names);
             env.allocator.destroy(entry.value_ptr.*);
             env.allocator.free(entry.key_ptr.*);
         }
@@ -1425,8 +1426,8 @@ pub fn internTransformList(env: *Environment, list: zss.values.types.TransformLi
     // Every field, exactly (`{any}` stops at a nesting depth: percentages would
     // share a key).
     const w = key.writer(env.allocator);
-    for (list.functions) |f| {
-        try w.print("{s}(", .{@tagName(f)});
+    for (list.functions, 0..) |f, i| {
+        try w.print("{s}:{s}(", .{ if (i < list.names.len) @tagName(list.names[i]) else "", @tagName(f) });
         switch (f) {
             .matrix => |m| {
                 for (m.m) |v| try w.print("{x},", .{@as(u32, @bitCast(v))});
@@ -1456,8 +1457,10 @@ pub fn internTransformList(env: *Environment, list: zss.values.types.TransformLi
     errdefer env.allocator.free(owned_key);
     const functions = try env.allocator.dupe(zss.values.types.TransformFunction, list.functions);
     errdefer env.allocator.free(functions);
+    const names = try env.allocator.dupe(zss.values.types.TransformName, list.names);
+    errdefer env.allocator.free(names);
     const copy = try env.allocator.create(zss.values.types.TransformList);
-    copy.* = .{ .functions = functions };
+    copy.* = .{ .functions = functions, .names = names };
     entry.key_ptr.* = owned_key;
     entry.value_ptr.* = copy;
     return copy;

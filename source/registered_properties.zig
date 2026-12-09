@@ -16,8 +16,11 @@
 //! components (a syntax naming one is rejected, so the rule or call registers
 //! nothing), a math function that does not fold to `a% + b px` in a
 //! `<length-percentage>` (invalid), math functions for `<time>` and
-//! `<resolution>`, the units zss does not parse anywhere (`ex`, `ch`, `lh`, ...),
-//! interpolation (animations of a registered property are discrete).
+//! `<resolution>`, the units zss does not parse anywhere (`ex`, `ch`, `lh`, ...).
+//!
+//! Interpolation (§2.6) is web_animations.js `combineCustom`: it reads the syntax
+//! through page.zig `nativeAnimations` op 13 and hands the mixed value back as a
+//! specified value, which is computed here like any other.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const zss = @import("zss.zig");

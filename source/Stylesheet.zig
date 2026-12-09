@@ -1192,30 +1192,52 @@ const RuleProcessor = struct {
 /// one-declaration style block, the way `zss.custom_properties` parses
 /// substituted values; `env` only gains an unreferenced declaration block.
 fn declarationParses(allocator: Allocator, env: *Environment, declaration: []const u8, importance: enum { any, normal }) !bool {
-    const source_text = try std.fmt.allocPrint(allocator, "x{{{s}}}", .{declaration});
-    defer allocator.free(source_text);
-    const source = SourceCode.init(source_text) catch return false;
-    var parser = zss.syntax.Parser.init(source, env.allocator);
-    defer parser.deinit();
-    var ast, const rules_index = parser.parseCssStylesheet(env.allocator) catch return false;
-    defer ast.deinit(env.allocator);
-    var rules = rules_index.children(ast);
-    const rule = rules.nextSkipSpaces(ast) orelse return false;
-    if (rule.tag(ast) != .qualified_rule) return false;
-    // One rule: the declaration did not close the block.
-    if (rules.nextSkipSpaces(ast) != null) return false;
-    const last_declaration = ast.qualifiedRulePrelude(rule).end.extra(ast).index;
-    // Exactly one declaration.
-    if (@intFromEnum(last_declaration) == 0) return false;
-    if (@intFromEnum(last_declaration.extra(ast).index) != 0) return false;
-    var buffer: [zss.property.recommended_buffer_size]u8 = undefined;
-    var urls = Urls.init(env);
-    defer urls.deinit(env.allocator);
-    const block = try zss.property.parseDeclarationsFromAst(env, ast, source, &buffer, last_declaration, urls.toManaged(env.allocator, env));
+    const block = try parseOneDeclaration(allocator, env, declaration) orelse return false;
     return switch (importance) {
         .any => env.decls.hasValues(block, .normal) or env.decls.hasValues(block, .important),
         .normal => env.decls.hasValues(block, .normal),
     };
+}
+
+/// `value` parsed as the value of `transform` (CSS Transforms 1 §3) in `env` (the
+/// lists and math functions it holds are added to it): null when it does not parse
+/// or is a CSS-wide keyword. The interpolation of transform lists resolves the rest
+/// of a list to a matrix with it.
+pub fn parseTransformValue(allocator: Allocator, env: *Environment, value: []const u8) !?zss.values.types.Transform {
+    const declaration = try std.fmt.allocPrint(allocator, "transform:{s}", .{value});
+    defer allocator.free(declaration);
+    const block = try parseOneDeclaration(allocator, env, declaration) orelse return null;
+    var cascaded: zss.values.groups.Tag.DeclaredValues(.transform) = .{};
+    env.decls.apply(.transform, block, .normal, &cascaded);
+    return switch (cascaded.transform) {
+        .declared => |t| t,
+        else => null,
+    };
+}
+
+/// The block of the one declaration `declaration` (no `;`, no `{}`), or null when
+/// it is not exactly one declaration.
+fn parseOneDeclaration(allocator: Allocator, env: *Environment, declaration: []const u8) !?Declarations.Block {
+    const source_text = try std.fmt.allocPrint(allocator, "x{{{s}}}", .{declaration});
+    defer allocator.free(source_text);
+    const source = SourceCode.init(source_text) catch return null;
+    var parser = zss.syntax.Parser.init(source, env.allocator);
+    defer parser.deinit();
+    var ast, const rules_index = parser.parseCssStylesheet(env.allocator) catch return null;
+    defer ast.deinit(env.allocator);
+    var rules = rules_index.children(ast);
+    const rule = rules.nextSkipSpaces(ast) orelse return null;
+    if (rule.tag(ast) != .qualified_rule) return null;
+    // One rule: the declaration did not close the block.
+    if (rules.nextSkipSpaces(ast) != null) return null;
+    const last_declaration = ast.qualifiedRulePrelude(rule).end.extra(ast).index;
+    // Exactly one declaration.
+    if (@intFromEnum(last_declaration) == 0) return null;
+    if (@intFromEnum(last_declaration.extra(ast).index) != 0) return null;
+    var buffer: [zss.property.recommended_buffer_size]u8 = undefined;
+    var urls = Urls.init(env);
+    defer urls.deinit(env.allocator);
+    return try zss.property.parseDeclarationsFromAst(env, ast, source, &buffer, last_declaration, urls.toManaged(env.allocator, env));
 }
 
 /// `CSS.supports(conditionText)` (CSS Conditional 3 §6.1): whether

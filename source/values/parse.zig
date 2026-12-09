@@ -4211,28 +4211,7 @@ fn skipComma(ctx: *Context) bool {
     return false;
 }
 
-const TransformName = enum {
-    matrix,
-    matrix3d,
-    translate,
-    translate3d,
-    translateX,
-    translateY,
-    translateZ,
-    scale,
-    scale3d,
-    scaleX,
-    scaleY,
-    scaleZ,
-    rotate,
-    rotate3d,
-    rotateX,
-    rotateY,
-    rotateZ,
-    skew,
-    skewX,
-    skewY,
-};
+const TransformName = types.TransformName;
 
 /// The arguments of the transform function `name` (the current sequence: the
 /// function's children), or null when they do not match its grammar.
@@ -4588,6 +4567,8 @@ pub fn transform(ctx: *Context, env: *Environment) !?types.Transform {
     if (keyword(ctx, bool, &.{.{ "none", true }}) != null) return .none;
     var functions: std.ArrayListUnmanaged(types.TransformFunction) = .empty;
     defer functions.deinit(env.allocator);
+    var names: std.ArrayListUnmanaged(types.TransformName) = .empty;
+    defer names.deinit(env.allocator);
     while (ctx.next()) |item| {
         if (item.tag != .function) return null;
         const name = ctx.source_code.mapIdentifierValue(item.index.location(ctx.ast), TransformName, &.{
@@ -4606,9 +4587,10 @@ pub fn transform(ctx: *Context, env: *Environment) !?types.Transform {
         const f = transformArguments(ctx, name);
         ctx.resetState(state);
         try functions.append(env.allocator, f orelse return null);
+        try names.append(env.allocator, name);
     }
     if (functions.items.len == 0) return null;
-    return .{ .list = .{ .list = try env.internTransformList(.{ .functions = functions.items }) } };
+    return .{ .list = .{ .list = try env.internTransformList(.{ .functions = functions.items, .names = names.items }) } };
 }
 
 /// `none | <length-percentage> [ <length-percentage> <length>? ]?` (Transforms 2 §5).

@@ -667,6 +667,21 @@ fn metricsRecord(sc: *const StyleComputer, comptime stage: Stage, node: NodeId, 
 }
 
 fn fontUnits(sc: *const StyleComputer, store: *zss.values.calc.MetricsStore, fonts: *const Fonts, font: ComputedValues(.font)) zss.values.calc.MetricsStore.FontUnits {
+    return fontUnitsOf(sc.env, store, fonts, font);
+}
+
+/// The `Metric` px of an element whose computed `font` is `font` and whose root
+/// element's is `root_font`, as `metricsRecord` makes them, outside a layout (no
+/// cache). ZenSurf's interpolation resolves a transform list of an element against
+/// them (`computed_style.transformListMatrix`).
+pub fn metricsOfFonts(env: *const Environment, fonts: *const Fonts, font: ComputedValues(.font), root_font: ComputedValues(.font)) zss.values.calc.Metrics {
+    const own = fontUnitsOf(env, null, fonts, font);
+    const root = fontUnitsOf(env, null, fonts, root_font);
+    return .{ .px = .{ own[0], root[0], own[1], root[1], own[2], root[2], own[3], root[3], own[4], root[4] } };
+}
+
+/// `ex`, `cap`, `ch`, `ic`, `lh` of `font`; `store`: the layout's cache, null outside one.
+fn fontUnitsOf(env: *const Environment, store: ?*zss.values.calc.MetricsStore, fonts: *const Fonts, font: ComputedValues(.font)) zss.values.calc.MetricsStore.FontUnits {
     const handle: Fonts.Handle = switch (font.font) {
         .default => fonts.queryFamily(font.font_family),
         .none => .invalid,
@@ -683,15 +698,15 @@ fn fontUnits(sc: *const StyleComputer, store: *zss.values.calc.MetricsStore, fon
     const axes: Fonts.Axes = .of(font);
     const key: zss.values.calc.MetricsStore.FontKey = .{ @intFromEnum(handle), @bitCast(size), @intFromEnum(font.font_chain), @intFromEnum(font.font_weight), @as(u32, @intFromEnum(font.font_style)) | lh_tag << 8 | @as(u32, @intFromBool(axes.optical_sizing)) << 16, @bitCast(lh_value) };
     // Variation settings are not in the key: such an element's metrics are not cached.
-    if (axes.settings == null) if (store.cachedUnits(key)) |units| return units;
-    const m = fonts.unitMetrics(handle, size, sc.env.fontChain(font.font_chain), font.font_weight, font.font_style, axes);
+    if (store) |s| if (axes.settings == null) if (s.cachedUnits(key)) |units| return units;
+    const m = fonts.unitMetrics(handle, size, env.fontChain(font.font_chain), font.font_weight, font.font_style, axes);
     const lh: f32 = switch (lh_tag) {
         0 => m.normal_line_height,
         1 => lh_value * size,
         else => lh_value,
     };
     const units: zss.values.calc.MetricsStore.FontUnits = .{ m.ex, m.cap, m.ch, m.ic, lh };
-    if (axes.settings == null) store.cacheUnits(key, units);
+    if (store) |s| if (axes.settings == null) s.cacheUnits(key, units);
     return units;
 }
 

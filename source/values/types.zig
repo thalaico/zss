@@ -2253,6 +2253,34 @@ pub const Feature = struct {
 /// A <transform-list> (Transforms 1 §3), interned by the environment.
 pub const TransformList = struct {
     functions: []const TransformFunction,
+    /// The function each of `functions` was written as (its primitive form loses it):
+    /// the computed value keeps names (Chromium: `translateY(150%)`, `skewX(10deg)`),
+    /// and interpolation pairs functions by name (Transforms 1 §9).
+    names: []const TransformName = &.{},
+};
+
+/// The name of a <transform-function> as written.
+pub const TransformName = enum {
+    matrix,
+    matrix3d,
+    translate,
+    translate3d,
+    translateX,
+    translateY,
+    translateZ,
+    scale,
+    scale3d,
+    scaleX,
+    scaleY,
+    scaleZ,
+    rotate,
+    rotate3d,
+    rotateX,
+    rotateY,
+    rotateZ,
+    skew,
+    skewX,
+    skewY,
 };
 
 /// The `transform` property. The computed value keeps the font sizes `em` / `rem`
