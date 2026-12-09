@@ -44,8 +44,9 @@ pub const Tag = enum {
     object,
     clip_path,
     filter,
+    transition,
 
-    fn Value(comptime tag: Tag) type {
+    pub fn Value(comptime tag: Tag) type {
         return switch (tag) {
             .box_style => BoxStyle,
             .content_width => ContentWidth,
@@ -77,6 +78,7 @@ pub const Tag = enum {
             .object => Object,
             .clip_path => ClipPath,
             .filter => Filter,
+            .transition => Transition,
         };
     }
 
@@ -110,6 +112,7 @@ pub const Tag = enum {
             .object,
             .clip_path,
             .filter,
+            .transition,
             => .not_inherited,
 
             .color,
@@ -151,6 +154,7 @@ pub const Tag = enum {
             .object,
             .clip_path,
             .filter,
+            .transition,
             => .single,
 
             .background_clip,
@@ -626,6 +630,38 @@ pub const Animation = struct {
         .direction = "normal",
         .fill_mode = "none",
         .play_state = "running",
+    };
+};
+
+/// property        -> transition-property
+/// duration        -> transition-duration
+/// timing_function -> transition-timing-function
+/// delay           -> transition-delay
+/// behavior        -> transition-behavior
+/// Each field is the canonical serialization of its comma list (CSS Transitions 1
+/// §2, Transitions 2 §2.5), interned as the `animation-*` lists are.
+pub const Transition = struct {
+    property: types.AnimationValue,
+    duration: types.AnimationValue,
+    timing_function: types.AnimationValue,
+    delay: types.AnimationValue,
+    behavior: types.AnimationValue,
+
+    pub const initial_values = Transition{
+        .property = .initial,
+        .duration = .initial,
+        .timing_function = .initial,
+        .delay = .initial,
+        .behavior = .initial,
+    };
+
+    /// The serialization of each field's initial value.
+    pub const initial_texts = .{
+        .property = "all",
+        .duration = "0s",
+        .timing_function = "ease",
+        .delay = "0s",
+        .behavior = "normal",
     };
 };
 

@@ -184,6 +184,9 @@ font_chain_ids: std.StringHashMapUnmanaged(u32) = .empty,
 font_family_lists: std.ArrayListUnmanaged([]const u8) = .empty,
 /// The serializations of the `animation-*` values in use; an `AnimationValue` is an index + 1.
 animation_values: std.ArrayListUnmanaged([]const u8) = .empty,
+/// A `transition-*` declaration was parsed into this environment: elements may have
+/// transitions (CSS Transitions 1), and the host runs its style change events.
+transitions_declared: bool = false,
 animation_value_ids: std.StringHashMapUnmanaged(u32) = .empty,
 /// The distinct `container-name` lists in use, each as its names joined with a NUL
 /// (an identifier holds none); a `ContainerNames` is an index + 1.

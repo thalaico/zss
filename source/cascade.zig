@@ -26,9 +26,13 @@ pub const List = struct {
     /// every important one. A host puts sources here whose normal style
     /// attribute blocks hold each animated element's current values.
     animation: []const *const Node = &.{},
+    /// The transitions origin (CSS Cascade 4 §6.1, CSS Transitions 1 §4): the current
+    /// values of running transitions, above every other declaration, important ones
+    /// included. As `animation`, sources here hold normal style attribute blocks.
+    transition: []const *const Node = &.{},
 };
 
-pub const Origin = enum { user, author, user_agent, animation };
+pub const Origin = enum { user, author, user_agent, animation, transition };
 
 pub const Node = union(enum) {
     leaf: *const Source,
@@ -1801,6 +1805,8 @@ const RunContext = struct {
         /// The block is of the Author Origin (rules, style attributes,
         /// presentational hints).
         author: bool = false,
+        /// The block is of the transitions origin: it goes before every other block.
+        transition: bool = false,
     };
 
     fn appendDeclBlock(ctx: *RunContext, node: zss.Environment.NodeId, block: Block, importance: Importance) !void {
@@ -1809,7 +1815,7 @@ const RunContext = struct {
         if (!gop.found_existing) {
             gop.value_ptr.* = .{};
         }
-        try gop.value_ptr.append(allocator, .{ .block = block, .importance = importance, .author = ctx.origin == .author });
+        try gop.value_ptr.append(allocator, .{ .block = block, .importance = importance, .author = ctx.origin == .author, .transition = ctx.origin == .transition });
     }
 
     fn appendPseudoDeclBlock(ctx: *RunContext, node: zss.Environment.NodeId, pseudo: selectors.PseudoElement, block: Block, importance: Importance) !void {
@@ -1870,6 +1876,7 @@ pub fn run(list: *const List, env: *Environment, temp_allocator: Allocator) !voi
     for (RunContext.pseudo_class_attribute_names, &ctx.pseudo_class_attributes) |name, *id| id.* = try env.addAttributeNameFromString(name);
 
     // CSS Cascading §6.1 cascade order (highest to lowest priority):
+    // 0. Transitions           (first in `applyInCascadeOrder`'s sort)
     // 1. UA important
     // 2. User important
     // 3. Author important  ─┐ merged: one DOM walk per source
@@ -1877,6 +1884,7 @@ pub fn run(list: *const List, env: *Environment, temp_allocator: Allocator) !voi
     // 5. Author normal     ─┘  sort in `applyInCascadeOrder` puts every important
     // 6. User normal           block ahead, and the animation blocks stay ahead
     // 7. UA normal             of the normal author ones)
+    try traverseList(&ctx, list, env, .transition, .normal);
     try traverseList(&ctx, list, env, .user_agent, .important);
     try traverseList(&ctx, list, env, .user, .important);
     try traverseList(&ctx, list, env, .animation, .normal);
@@ -1954,15 +1962,26 @@ pub const Change = struct {
 /// cascaded values: `inherit` takes the parent's computed value; the group is
 /// not inherited otherwise.
 pub fn computedAnimation(env: *const Environment, node: Environment.NodeId) zss.values.groups.Animation {
-    var result = zss.values.groups.Animation.initial_values;
+    return computedListGroup(.animation, env, node);
+}
+
+/// The computed `transition-*` values of `node` (CSS Transitions 1 §2), as
+/// `computedAnimation`.
+pub fn computedTransition(env: *const Environment, node: Environment.NodeId) zss.values.groups.Transition {
+    return computedListGroup(.transition, env, node);
+}
+
+fn computedListGroup(comptime tag: zss.values.groups.Tag, env: *const Environment, node: Environment.NodeId) tag.Value() {
+    const Group = tag.Value();
+    var result = Group.initial_values;
     const storage = env.cascade_db.getStorage(node) orelse return result;
-    const cascaded = storage.getPtr(.animation) orelse return result;
-    var parent: ?zss.values.groups.Animation = null;
-    inline for (comptime std.meta.fieldNames(zss.values.groups.Animation)) |field| {
+    const cascaded = storage.getPtr(tag) orelse return result;
+    var parent: ?Group = null;
+    inline for (comptime std.meta.fieldNames(Group)) |field| {
         switch (@field(cascaded, field)) {
             .declared => |value| @field(result, field) = value,
             .inherit => {
-                if (parent == null) parent = if (node.parent(env)) |p| computedAnimation(env, p) else zss.values.groups.Animation.initial_values;
+                if (parent == null) parent = if (node.parent(env)) |p| computedListGroup(tag, env, p) else Group.initial_values;
                 @field(result, field) = @field(parent.?, field);
             },
             .undeclared, .initial, .unset => {},
@@ -2072,6 +2091,7 @@ fn groupEql(comptime tag: zss.values.groups.Tag, a: Database.Storage.Map, b: Dat
 
 /// The origins and importances in the order `run` traverses them.
 const restyle_phases = [_]struct { origin: Origin, importances: []const Importance }{
+    .{ .origin = .transition, .importances = &.{.normal} },
     .{ .origin = .user_agent, .importances = &.{.important} },
     .{ .origin = .user, .importances = &.{.important} },
     .{ .origin = .animation, .importances = &.{.normal} },
@@ -2111,6 +2131,7 @@ pub const RestyleIndexes = struct {
             const roots = switch (phase.origin) {
                 .user => list.user,
                 .animation => list.animation,
+                .transition => list.transition,
                 .author => list.author,
                 .user_agent => list.user_agent,
             };
@@ -2328,17 +2349,20 @@ fn collectSources(node: *const Node, out: *std.ArrayListUnmanaged(*const Source)
     }
 }
 
-/// Apply one element's declaration blocks, collected origin by origin (UA
+/// Apply one element's declaration blocks, collected origin by origin (transitions, UA
 /// important, user important, animations, author, user normal, UA normal) and within an
 /// origin style attributes, then rules in specificity order, then
 /// presentational hints. Applying is first-wins, so the blocks go in
-/// cascade order (CSS Cascade 4 §6.1): important ones before normal ones —
-/// an author `!important` rule beats a normal style attribute. The sort is
-/// stable, so the order within each importance is kept.
+/// cascade order (CSS Cascade 4 §6.1): transitions first, then important ones before
+/// normal ones — an author `!important` rule beats a normal style attribute. The sort
+/// is stable, so the order within each rank is kept.
 fn applyInCascadeOrder(env: *Environment, storage: *Database.Storage, items: []RunContext.BlockImportance) !void {
     std.sort.insertion(RunContext.BlockImportance, items, {}, struct {
+        fn rank(x: RunContext.BlockImportance) u2 {
+            return if (x.transition) 0 else if (x.importance == .important) 1 else 2;
+        }
         fn lessThan(_: void, a: RunContext.BlockImportance, b: RunContext.BlockImportance) bool {
-            return a.importance == .important and b.importance == .normal;
+            return rank(a) < rank(b);
         }
     }.lessThan);
     var hasher = std.hash.Wyhash.init(0);
@@ -2358,6 +2382,7 @@ fn traverseList(ctx: *RunContext, list: *const List, env: *const Environment, or
     const node_list = switch (origin) {
         .user => list.user,
         .animation => list.animation,
+        .transition => list.transition,
         .author => list.author,
         .user_agent => list.user_agent,
     };
@@ -2385,6 +2410,7 @@ fn traverseListMerged(ctx: *RunContext, list: *const List, env: *const Environme
     const node_list = switch (origin) {
         .user => list.user,
         .animation => list.animation,
+        .transition => list.transition,
         .author => list.author,
         .user_agent => list.user_agent,
     };

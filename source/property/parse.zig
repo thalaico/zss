@@ -3414,8 +3414,13 @@ fn animationComponent(ctx: *Context, env: *Environment, out: *AnimationText, com
     switch (part) {
         .name => return animationNameValue(ctx, env, out),
         .duration => {
+            // A negative <time> is no duration; it stays for the delay (shorthands).
+            const save = ctx.savePoint();
             const time = animationTime(ctx) orelse return null;
-            if (time < 0) return null;
+            if (time < 0) {
+                ctx.resetPoint(save);
+                return null;
+            }
             try animationPutNumber(env, out, time);
             try out.append(env.allocator, 's');
         },
@@ -3494,6 +3499,183 @@ pub fn @"animation-fill-mode"(ctx: *Context, declaration_index: Ast.Index, env: 
 pub fn @"animation-play-state"(ctx: *Context, declaration_index: Ast.Index, env: *Environment) !?ReturnType(.@"animation-play-state") {
     const value = (try animationLonghand(ctx, declaration_index, env, .play_state)) orelse return null;
     return .{ .animation = .{ .play_state = .{ .declared = value } } };
+}
+
+// ---------------------------------------------------------------------------
+// CSS Transitions 1 §2 and Transitions 2 §2.5: the transition-* properties, comma lists
+// kept as their canonical serializations (as Chromium's computed values: times in
+// seconds, the names of known properties in lower case). Not supported, so invalid as in
+// `animation-*`: math functions in times, `linear()` easing.
+
+const TransitionPart = enum { property, duration, timing_function, delay, behavior };
+
+/// <single-transition-property> = all | <custom-ident>; `none` (alone) is written as
+/// "none" and reported in `none_seen`. A CSS-wide keyword or `default` is not a
+/// <custom-ident>. A name zss knows as a property is its canonical (lower-case) name;
+/// any other is kept as written (it still holds its place in the list, §2.1).
+fn transitionPropertyItem(ctx: *Context, env: *Environment, out: *AnimationText, none_seen: *bool) !?void {
+    const item = ctx.next() orelse return null;
+    if (item.tag != .token_ident) {
+        ctx.resetPoint(item.index);
+        return null;
+    }
+    const location = item.index.location(ctx.ast);
+    const Reserved = enum { none, all, reserved };
+    if (ctx.source_code.mapIdentifierValue(location, Reserved, &.{
+        .{ "none", .none },
+        .{ "all", .all },
+        .{ "initial", .reserved },
+        .{ "inherit", .reserved },
+        .{ "unset", .reserved },
+        .{ "revert", .reserved },
+        .{ "revert-layer", .reserved },
+        .{ "default", .reserved },
+    })) |reserved| switch (reserved) {
+        .none => {
+            none_seen.* = true;
+            try out.appendSlice(env.allocator, "none");
+            return;
+        },
+        .all => {
+            try out.appendSlice(env.allocator, "all");
+            return;
+        },
+        .reserved => {
+            ctx.resetPoint(item.index);
+            return null;
+        },
+    };
+    if (ctx.source_code.mapIdentifierEnum(location, zss.property.Property)) |property| {
+        try out.appendSlice(env.allocator, @tagName(property));
+        return;
+    }
+    const name = try ctx.source_code.copyIdentifier(location, .{ .allocator = env.allocator });
+    defer env.allocator.free(name);
+    try out.appendSlice(env.allocator, name);
+}
+
+const transition_behaviors: []const []const u8 = &.{ "normal", "allow-discrete" };
+
+/// One item of the list of the longhand `part` (not `property`), serialized onto `out`.
+fn transitionComponent(ctx: *Context, env: *Environment, out: *AnimationText, comptime part: TransitionPart) !?void {
+    switch (part) {
+        .property => unreachable,
+        .duration => return animationComponent(ctx, env, out, .duration),
+        .delay => return animationComponent(ctx, env, out, .delay),
+        .timing_function => return animationComponent(ctx, env, out, .timing_function),
+        .behavior => return animationKeyword(ctx, env, out, transition_behaviors),
+    }
+}
+
+fn transitionLonghand(ctx: *Context, declaration_index: Ast.Index, env: *Environment, comptime part: TransitionPart) !?values.types.AnimationValue {
+    ctx.initDeclList(declaration_index) orelse return null;
+    env.transitions_declared = true;
+    var out: AnimationText = .empty;
+    defer out.deinit(env.allocator);
+    var count: usize = 0;
+    var none_seen = false;
+    while (ctx.nextListItem()) |_| {
+        if (count > 0) try out.appendSlice(env.allocator, ", ");
+        if (part == .property) {
+            (try transitionPropertyItem(ctx, env, &out, &none_seen)) orelse return null;
+        } else {
+            (try transitionComponent(ctx, env, &out, part)) orelse return null;
+        }
+        ctx.endListItem() orelse return null;
+        count += 1;
+    }
+    if (count == 0) return null;
+    // `none` is valid only as the whole list (§2.1).
+    if (none_seen and count > 1) return null;
+    return try env.internAnimationValue(out.items);
+}
+
+pub fn @"transition-property"(ctx: *Context, declaration_index: Ast.Index, env: *Environment) !?ReturnType(.@"transition-property") {
+    const value = (try transitionLonghand(ctx, declaration_index, env, .property)) orelse return null;
+    return .{ .transition = .{ .property = .{ .declared = value } } };
+}
+
+pub fn @"transition-duration"(ctx: *Context, declaration_index: Ast.Index, env: *Environment) !?ReturnType(.@"transition-duration") {
+    const value = (try transitionLonghand(ctx, declaration_index, env, .duration)) orelse return null;
+    return .{ .transition = .{ .duration = .{ .declared = value } } };
+}
+
+pub fn @"transition-timing-function"(ctx: *Context, declaration_index: Ast.Index, env: *Environment) !?ReturnType(.@"transition-timing-function") {
+    const value = (try transitionLonghand(ctx, declaration_index, env, .timing_function)) orelse return null;
+    return .{ .transition = .{ .timing_function = .{ .declared = value } } };
+}
+
+pub fn @"transition-delay"(ctx: *Context, declaration_index: Ast.Index, env: *Environment) !?ReturnType(.@"transition-delay") {
+    const value = (try transitionLonghand(ctx, declaration_index, env, .delay)) orelse return null;
+    return .{ .transition = .{ .delay = .{ .declared = value } } };
+}
+
+pub fn @"transition-behavior"(ctx: *Context, declaration_index: Ast.Index, env: *Environment) !?ReturnType(.@"transition-behavior") {
+    const value = (try transitionLonghand(ctx, declaration_index, env, .behavior)) orelse return null;
+    return .{ .transition = .{ .behavior = .{ .declared = value } } };
+}
+
+/// The `transition` shorthand (CSS Transitions 1 §2.5, Transitions 2 §2.6):
+/// <single-transition># with <single-transition> = [ none | <single-transition-property> ]
+/// || <time> || <easing-function> || <time> || <transition-behavior-value>. The first
+/// <time> is the duration, the second the delay; `none` in a list of more than one item
+/// makes the declaration invalid. Every longhand is set: those not given take their
+/// initial values.
+pub fn transition(ctx: *Context, declaration_index: Ast.Index, env: *Environment) !?ReturnType(.transition) {
+    ctx.initDeclList(declaration_index) orelse return null;
+    env.transitions_declared = true;
+    const parts = comptime std.enums.values(TransitionPart);
+    var lists: [parts.len]AnimationText = @splat(.empty);
+    defer for (&lists) |*list| list.deinit(env.allocator);
+    const initial_texts = values.groups.Transition.initial_texts;
+
+    var count: usize = 0;
+    var none_seen = false;
+    while (ctx.nextListItem()) |_| {
+        var item: [parts.len]AnimationText = @splat(.empty);
+        defer for (&item) |*text| text.deinit(env.allocator);
+        var seen: [parts.len]bool = @splat(false);
+        var any = false;
+        // Each round takes one component; times fill the duration, then the delay.
+        const part_order = [_]TransitionPart{ .duration, .delay, .timing_function, .behavior, .property };
+        round: while (!ctx.empty()) {
+            inline for (part_order) |part| {
+                const i = @intFromEnum(part);
+                if (!seen[i]) {
+                    const got = if (part == .property)
+                        try transitionPropertyItem(ctx, env, &item[i], &none_seen)
+                    else
+                        try transitionComponent(ctx, env, &item[i], part);
+                    if (got != null) {
+                        seen[i] = true;
+                        any = true;
+                        continue :round;
+                    }
+                    item[i].clearRetainingCapacity();
+                }
+            }
+            return null;
+        }
+        if (!any) return null;
+        ctx.endListItem() orelse return null;
+        inline for (parts) |part| {
+            const i = @intFromEnum(part);
+            if (count > 0) try lists[i].appendSlice(env.allocator, ", ");
+            try lists[i].appendSlice(env.allocator, if (seen[i]) item[i].items else @field(initial_texts, @tagName(part)));
+        }
+        count += 1;
+    }
+    if (count == 0) return null;
+    if (none_seen and count > 1) return null;
+    var ids: [parts.len]values.types.AnimationValue = undefined;
+    for (&ids, lists) |*id, list| id.* = try env.internAnimationValue(list.items);
+    return .{ .transition = .{
+        .property = .{ .declared = ids[@intFromEnum(TransitionPart.property)] },
+        .duration = .{ .declared = ids[@intFromEnum(TransitionPart.duration)] },
+        .timing_function = .{ .declared = ids[@intFromEnum(TransitionPart.timing_function)] },
+        .delay = .{ .declared = ids[@intFromEnum(TransitionPart.delay)] },
+        .behavior = .{ .declared = ids[@intFromEnum(TransitionPart.behavior)] },
+    } };
 }
 
 /// The `animation` shorthand (CSS Animations 1 §4.9): <single-animation>#, with
