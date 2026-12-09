@@ -1759,6 +1759,28 @@ pub fn scrollbarWidth(ctx: *Context) ?types.ScrollbarWidth {
     });
 }
 
+pub fn blendMode(ctx: *Context) ?types.BlendMode {
+    return keyword(ctx, types.BlendMode, &.{
+        .{ "normal", .normal },
+        .{ "multiply", .multiply },
+        .{ "screen", .screen },
+        .{ "overlay", .overlay },
+        .{ "darken", .darken },
+        .{ "lighten", .lighten },
+        .{ "color-dodge", .color_dodge },
+        .{ "color-burn", .color_burn },
+        .{ "hard-light", .hard_light },
+        .{ "soft-light", .soft_light },
+        .{ "difference", .difference },
+        .{ "exclusion", .exclusion },
+        .{ "hue", .hue },
+        .{ "saturation", .saturation },
+        .{ "color", .color },
+        .{ "luminosity", .luminosity },
+        .{ "plus-lighter", .plus_lighter },
+    });
+}
+
 pub fn isolation(ctx: *Context) ?types.Isolation {
     return keyword(ctx, types.Isolation, &.{
         .{ "auto", .auto },

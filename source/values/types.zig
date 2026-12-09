@@ -170,8 +170,31 @@ pub const BoxSizing = enum {
 };
 
 /// `isolation` (CSS Compositing 1 §3.2): `isolate` makes the element an isolated group,
-/// and so a stacking context. (Nothing blends yet: `mix-blend-mode` is not parsed.)
+/// and so a stacking context.
 pub const Isolation = enum { auto, isolate };
+
+/// `mix-blend-mode` (CSS Compositing 1 §3.4.1, `<blend-mode>`; Compositing 2 adds
+/// `plus-lighter`): a value other than `normal` makes a stacking context whose group is
+/// blended with the content of the stacking context it belongs to.
+pub const BlendMode = enum {
+    normal,
+    multiply,
+    screen,
+    overlay,
+    darken,
+    lighten,
+    color_dodge,
+    color_burn,
+    hard_light,
+    soft_light,
+    difference,
+    exclusion,
+    hue,
+    saturation,
+    color,
+    luminosity,
+    plus_lighter,
+};
 
 /// `will-change` (CSS Will Change 1 §2): `auto | <animateable-feature>#`. The computed
 /// value is the specified one: the items as written (`Environment.willChangeText`).

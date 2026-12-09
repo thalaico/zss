@@ -901,6 +901,14 @@ fn willChangeEffects(name: []const u8) values.types.WillChangeEffects {
     return .{};
 }
 
+/// `mix-blend-mode: <blend-mode> | plus-lighter` (CSS Compositing 1 §3.4.1, 2 §3.4.1).
+pub fn @"mix-blend-mode"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"mix-blend-mode") {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.blendMode(ctx) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .box_style = .{ .mix_blend_mode = .{ .declared = value } } };
+}
+
 pub fn isolation(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.isolation) {
     ctx.initDecl(declaration_index);
     const value = values.parse.isolation(ctx) orelse return null;
