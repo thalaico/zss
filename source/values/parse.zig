@@ -79,6 +79,9 @@ pub const Context = struct {
     /// Where math functions that do not fold are stored; without it they are
     /// not accepted.
     env: ?*Environment = null,
+    /// While the components of a relative color are parsed: its channel keywords
+    /// and their values (CSS Color 5 §4.2).
+    channels: []const SourceCode.KV(f32) = &.{},
 
     pub const State = struct {
         mode: Mode,
@@ -827,6 +830,19 @@ pub fn color(ctx: *Context) ?types.Color {
             if (modern) |k| {
                 const state = ctx.enterSequence(item.index);
                 defer ctx.resetState(state);
+                if (k != .color_mix) if (keyword(ctx, void, &.{.{ "from", {} }}) != null) {
+                    const value = relativeColor(ctx, switch (k) {
+                        .lab => .lab,
+                        .lch => .lch,
+                        .oklab => .oklab,
+                        .oklch => .oklch,
+                        .hwb => .hwb,
+                        .color => .color,
+                        .color_mix => unreachable,
+                    }) orelse return null;
+                    if (!ctx.empty()) return null;
+                    return value;
+                };
                 const value = (if (k == .color_mix) colorMix(ctx) else modernColor(ctx, k)) orelse return null;
                 if (!ctx.empty()) return null;
                 return value;
@@ -841,6 +857,11 @@ pub fn color(ctx: *Context) ?types.Color {
             if (kind) |k| {
                 const state = ctx.enterSequence(item.index);
                 defer ctx.resetState(state);
+                if (keyword(ctx, void, &.{.{ "from", {} }}) != null) {
+                    const value = relativeColor(ctx, if (k == .hsl) .hsl else .rgb) orelse return null;
+                    if (!ctx.empty()) return null;
+                    return value;
+                }
                 if (colorFunction(ctx, k == .hsl)) |rgba| return .{ .rgba = rgba };
                 return null;
             }
@@ -868,14 +889,31 @@ fn channel(ctx: *Context) ?Channel {
             ctx.resetPoint(item.index);
             return .{ .degrees = angle(ctx) orelse return null };
         },
-        .token_ident => if (ctx.source_code.mapIdentifierValue(item.index.location(ctx.ast), void, &.{.{ "none", {} }}) != null) return .none,
+        .token_ident => {
+            const location = item.index.location(ctx.ast);
+            if (ctx.source_code.mapIdentifierValue(location, void, &.{.{ "none", {} }}) != null) return .none;
+            // A channel keyword of a relative color: its <number>, or `none`.
+            if (ctx.source_code.mapIdentifierValue(location, f32, ctx.channels)) |v| return if (std.math.isNan(v)) .none else .{ .number = v };
+        },
         .function => if (zss.values.calc.isMathFunction(ctx.source_code, ctx.ast, item.index)) if (ctx.env) |env| {
-            const options: zss.values.calc.Options = .{ .percentages = false, .viewport_width_px = ctx.viewport_width_px, .viewport_height_px = ctx.viewport_height_px };
+            const options: zss.values.calc.Options = .{ .percentages = false, .viewport_width_px = ctx.viewport_width_px, .viewport_height_px = ctx.viewport_height_px, .channels = ctx.channels };
             if (zss.values.calc.parseNumberOrLength(ctx.ast, ctx.source_code, &env.calc, env.allocator, item.index, options) catch null) |v| switch (v) {
                 .number => |n| return .{ .number = n },
                 .length => {},
             };
-            if (zss.values.calc.parseAngle(ctx.ast, ctx.source_code, &env.calc, env.allocator, item.index) catch null) |d| return .{ .degrees = d };
+            // A <percentage> math function (`calc(50%)`): a linear value of percentages only.
+            var pct_options = options;
+            pct_options.percentages = true;
+            if (zss.values.calc.parseNumberOrLength(ctx.ast, ctx.source_code, &env.calc, env.allocator, item.index, pct_options) catch null) |v| switch (v) {
+                .length => |len| if (len == .linear) {
+                    var only = len.linear;
+                    const pct = only.percentage;
+                    only.percentage = 0;
+                    if (only.isZero()) return .{ .percentage = pct };
+                },
+                .number => {},
+            };
+            if (zss.values.calc.parseAngleWith(ctx.ast, ctx.source_code, &env.calc, env.allocator, item.index, ctx.channels) catch null) |d| return .{ .degrees = d };
         },
         else => {},
     }
@@ -985,6 +1023,142 @@ fn modernColor(ctx: *Context, kind: ModernColorFunction) ?types.Color {
     return floatColor(ctx, f);
 }
 
+/// The origin of a relative color. An `rgb()` / `hsl()` keeps its exact value
+/// (Chromium measured: `rgb(from hsl(120 100% 25%) r g b)` has g = 0.5, not 128/255).
+/// Null for an origin known only at used-value time (`currentcolor`, a `color-mix()`
+/// with it): not done.
+fn originColor(ctx: *Context) ?zss.values.color.Float {
+    const save = ctx.savePoint();
+    if (ctx.next()) |item| if (item.tag == .function) {
+        const kind = ctx.source_code.mapIdentifierValue(item.index.location(ctx.ast), bool, &.{
+            .{ "rgb", false }, .{ "rgba", false }, .{ "hsl", true }, .{ "hsla", true },
+        });
+        if (kind) |is_hsl| {
+            const state = ctx.enterSequence(item.index);
+            const relative = keyword(ctx, void, &.{.{ "from", {} }}) != null;
+            ctx.resetState(state);
+            if (!relative) {
+                const inner = ctx.enterSequence(item.index);
+                defer ctx.resetState(inner);
+                return legacyColor(ctx, is_hsl);
+            }
+        }
+    };
+    ctx.resetPoint(save);
+    return switch (color(ctx) orelse return null) {
+        .current_color, .mix => null,
+        else => |c| c.toFloat(undefined),
+    };
+}
+
+const RelativeFunction = enum { rgb, hsl, hwb, lab, lch, oklab, oklch, color };
+
+/// A hue as the relative color syntax gives it: in [0, 360) (CSS Color 5 §4.2), or
+/// missing.
+fn normalizedHue(h: f64) f64 {
+    if (std.math.isNan(h) or std.math.isInf(h)) return h;
+    return @mod(h, 360.0);
+}
+
+/// CSS Color 5 §4 relative colors: the arguments of `kind` after `from`:
+///   <color> <component>{3} [ / <alpha> ]?    (`color()`: <color> <space> <component>{3} ...)
+/// The origin is converted to the function's space (§4.1: the relative color
+/// processing space); its components and alpha are bound to the channel keywords
+/// (§4.3–§4.9, §5.1) as <number>s — a percentage resolved, a hue in degrees —, usable
+/// alone or in math functions. Components are not clamped to their reference ranges
+/// (§4.1), lightness and chroma are clamped as in the absolute syntax and a hue taken
+/// mod 360 (Chromium measured); the alpha, the origin's when omitted, is clamped to
+/// [0, 1]. `rgb()`, `hsl()` and `hwb()` give an sRGB color that keeps its space
+/// (`color(srgb …)`: out-of-range values are kept). Not done: an origin known only at
+/// used-value time (`currentcolor`, a `color-mix()` with it): the value is invalid.
+fn relativeColor(ctx: *Context, kind: RelativeFunction) ?types.Color {
+    const Space = zss.values.color.Space;
+    // The origin's own channel keywords are its own (a relative origin binds them anew).
+    const outer = ctx.channels;
+    ctx.channels = &.{};
+    const origin_value = originColor(ctx);
+    ctx.channels = outer;
+    const origin = origin_value orelse return null;
+    const space: Space = switch (kind) {
+        .rgb, .hsl, .hwb => if (kind == .rgb) .srgb else if (kind == .hsl) .hsl else .hwb,
+        .lab => .lab,
+        .lch => .lch,
+        .oklab => .oklab,
+        .oklch => .oklch,
+        .color => blk: {
+            const ident = identifier(ctx) orelse return null;
+            break :blk ctx.source_code.mapIdentifierValue(ident, Space, &Space.names) orelse return null;
+        },
+    };
+    const conv = zss.values.color.convert(origin, space);
+    // The channel keywords (§4.3–§4.9, §5.1), in the order of the components.
+    const names: [3][]const u8 = switch (kind) {
+        .rgb => .{ "r", "g", "b" },
+        .hsl => .{ "h", "s", "l" },
+        .hwb => .{ "h", "w", "b" },
+        .lab, .oklab => .{ "l", "a", "b" },
+        .lch, .oklch => .{ "l", "c", "h" },
+        .color => if (space == .xyz_d50 or space == .xyz_d65) .{ "x", "y", "z" } else .{ "r", "g", "b" },
+    };
+    var bindings: [4]SourceCode.KV(f32) = undefined;
+    for (0..3) |i| {
+        var v: f32 = conv.c[i];
+        if (kind == .rgb) v *= 255;
+        if (space.hueIndex()) |hi| if (hi == i) {
+            v = @floatCast(normalizedHue(v));
+        };
+        bindings[i] = .{ names[i], v };
+    }
+    bindings[3] = .{ "alpha", conv.alpha };
+
+    ctx.channels = &bindings;
+    defer ctx.channels = outer;
+    var ch: [3]Channel = undefined;
+    for (&ch) |*c| c.* = channel(ctx) orelse return null;
+    // `/ <alpha-value>`, else the origin's alpha (§4.1).
+    var alpha: f64 = conv.alpha;
+    if (ctx.next()) |sep| {
+        const is_slash = sep.tag == .token_delim and ctx.source_code.text[@intFromEnum(sep.index.location(ctx.ast))] == '/';
+        if (!is_slash) return null;
+        alpha = component(channel(ctx) orelse return null, 1) orelse return null;
+    }
+    alpha = clampMissing(alpha, 0, 1);
+
+    var v: [3]f64 = undefined;
+    switch (kind) {
+        .rgb => for (0..3) |i| {
+            v[i] = (component(ch[i], 255) orelse return null) / 255;
+        },
+        .hsl, .hwb => {
+            v[0] = hueComponent(ch[0]) orelse return null;
+            v[1] = component(ch[1], 100) orelse return null;
+            v[2] = component(ch[2], 100) orelse return null;
+        },
+        .lab, .oklab => {
+            const l_full: f64 = if (kind == .lab) 100 else 1;
+            const ab_full: f64 = if (kind == .lab) 125 else 0.4;
+            v[0] = clampMissing(component(ch[0], l_full) orelse return null, 0, l_full);
+            v[1] = component(ch[1], ab_full) orelse return null;
+            v[2] = component(ch[2], ab_full) orelse return null;
+        },
+        .lch, .oklch => {
+            const l_full: f64 = if (kind == .lch) 100 else 1;
+            const c_full: f64 = if (kind == .lch) 150 else 0.4;
+            v[0] = clampMissing(component(ch[0], l_full) orelse return null, 0, l_full);
+            v[1] = clampMissing(component(ch[1], c_full) orelse return null, 0, std.math.inf(f64));
+            v[2] = normalizedHue(hueComponent(ch[2]) orelse return null);
+        },
+        .color => for (0..3) |i| {
+            v[i] = component(ch[i], 1) orelse return null;
+        },
+    }
+    var f: zss.values.color.Float = .{ .space = space, .c = undefined, .alpha = @floatCast(alpha) };
+    for (0..3) |i| f.c[i] = @floatCast(v[i]);
+    // hsl() and hwb() are sRGB colors (CSS Color 4 §7): the result is one.
+    if (kind == .hsl or kind == .hwb) f = zss.values.color.convert(f, .srgb);
+    return floatColor(ctx, f);
+}
+
 /// `<color> && <percentage [0,100]>?`
 fn mixColor(ctx: *Context) ?struct { types.Color, ?f32 } {
     var weight: ?f32 = null;
@@ -1064,27 +1238,6 @@ fn colorMix(ctx: *Context) ?types.Color {
     return floatColor(ctx, m.resolve(.fromRgba8(0xff)));
 }
 
-/// One argument of rgb() / hsl(): a number, a percentage, or an angle.
-const ColorArg = union(enum) { number: f32, percentage: f32, degrees: f32 };
-
-fn colorArg(ctx: *Context) ?ColorArg {
-    const arg = ctx.next() orelse return null;
-    switch (arg.tag) {
-        .token_integer => return .{ .number = @floatFromInt(arg.index.extra(ctx.ast).integer orelse return null) },
-        .token_number => return .{ .number = arg.index.extra(ctx.ast).number orelse return null },
-        // Percentage tokens hold the number as written (50% = 50); a color argument is the fraction.
-        .token_percentage => return .{ .percentage = (arg.index.extra(ctx.ast).number orelse return null) / 100.0 },
-        .token_dimension => {
-            ctx.resetPoint(arg.index);
-            return .{ .degrees = angle(ctx) orelse return null };
-        },
-        else => {
-            ctx.resetPoint(arg.index);
-            return null;
-        },
-    }
-}
-
 /// An <angle> (CSS Values 4 §7.1), in degrees. Consumes nothing on failure.
 pub fn angle(ctx: *Context) ?f32 {
     const item = ctx.next() orelse return null;
@@ -1106,66 +1259,82 @@ pub fn angle(ctx: *Context) ?f32 {
     return null;
 }
 
-/// CSS Color 4 §4.1 / §7: the arguments of rgb()/rgba() or hsl()/hsla() in
-/// the legacy comma syntax or the modern space syntax with an optional
-/// `/ alpha`. Out-of-range channels clamp. Returns RGBA8 packed as 0xRRGGBBAA.
-fn colorFunction(ctx: *Context, is_hsl: bool) ?u32 {
-    var args: [4]ColorArg = undefined;
-    var count: usize = 3;
-    args[0] = colorArg(ctx) orelse return null;
-    // The legacy syntax separates every argument with a comma; the modern
-    // one uses spaces and takes the alpha after a slash.
+/// CSS Color 4 §5.1 `rgb()` / `rgba()` and §7.1 `hsl()` / `hsla()` (not the relative
+/// form): the legacy comma syntax — `rgb()` all numbers or all percentages, `hsl()`
+/// percentages for saturation and lightness, no `none` — or the modern space syntax
+/// with an optional `/ alpha` (`none` is 0: these compute to a legacy sRGB color);
+/// math functions in any argument. Out-of-range channels clamp. The sRGB color, not
+/// quantized (a relative color's origin keeps it, Chromium measured).
+fn legacyColor(ctx: *Context, is_hsl: bool) ?zss.values.color.Float {
+    var args: [3]Channel = undefined;
+    args[0] = channel(ctx) orelse return null;
     const save = ctx.savePoint();
     const legacy = if (ctx.next()) |sep| sep.tag == .token_comma else false;
     if (!legacy) ctx.resetPoint(save);
-    args[1] = colorArg(ctx) orelse return null;
+    args[1] = channel(ctx) orelse return null;
     if (legacy) {
         const sep = ctx.next() orelse return null;
         if (sep.tag != .token_comma) return null;
     }
-    args[2] = colorArg(ctx) orelse return null;
+    args[2] = channel(ctx) orelse return null;
+    var alpha_arg: ?Channel = null;
     if (ctx.next()) |sep| {
         const is_slash = sep.tag == .token_delim and ctx.source_code.text[@intFromEnum(sep.index.location(ctx.ast))] == '/';
         if (if (legacy) sep.tag != .token_comma else !is_slash) return null;
-        args[3] = colorArg(ctx) orelse return null;
-        count = 4;
+        alpha_arg = channel(ctx) orelse return null;
     }
     if (!ctx.empty()) return null;
-
-    const alpha: f32 = if (count == 4) switch (args[3]) {
-        .number => |n| n,
-        .percentage => |p| p,
-        .degrees => return null,
-    } else 1.0;
+    if (legacy) {
+        for (args) |arg| if (arg == .none) return null;
+        if (alpha_arg) |arg| if (arg == .none) return null;
+        if (is_hsl) {
+            if (args[1] != .percentage or args[2] != .percentage) return null;
+        } else {
+            const tag = std.meta.activeTag(args[0]);
+            for (args[1..]) |arg| if (std.meta.activeTag(arg) != tag) return null;
+        }
+    }
+    // A missing component is 0 (§4.4).
+    const value = struct {
+        fn f(ch: Channel, percent_of: f32) ?f32 {
+            return switch (ch) {
+                .number => |n| @floatCast(n),
+                .percentage => |pct| @as(f32, @floatCast(pct)) / 100.0 * percent_of,
+                .none => 0,
+                .degrees => null,
+            };
+        }
+    }.f;
+    const alpha: f32 = if (alpha_arg) |arg| value(arg, 1) orelse return null else 1.0;
 
     var rgb: [3]f32 = undefined;
     if (is_hsl) {
         const hue: f32 = switch (args[0]) {
-            .number => |n| n,
-            .degrees => |d| d,
+            .number, .degrees => |d| @floatCast(d),
+            .none => 0,
             .percentage => return null,
         };
-        const sat: f32 = switch (args[1]) {
-            .percentage => |p| p,
-            .number => |n| n / 100.0,
-            .degrees => return null,
-        };
-        const light: f32 = switch (args[2]) {
-            .percentage => |p| p,
-            .number => |n| n / 100.0,
-            .degrees => return null,
-        };
+        const sat = (value(args[1], 100) orelse return null) / 100.0;
+        const light = (value(args[2], 100) orelse return null) / 100.0;
         rgb = hslToRgb(hue, std.math.clamp(sat, 0, 1), std.math.clamp(light, 0, 1));
     } else {
         for (0..3) |i| rgb[i] = switch (args[i]) {
-            .number => |n| n / 255.0,
-            .percentage => |p| p,
+            .number => |n| @as(f32, @floatCast(n)) / 255.0,
+            .percentage => |pct| @as(f32, @floatCast(pct)) / 100.0,
+            .none => 0,
             .degrees => return null,
         };
     }
+    for (&rgb) |*c| c.* = std.math.clamp(c.*, 0, 1);
+    return .{ .space = .srgb, .c = rgb, .alpha = std.math.clamp(alpha, 0, 1) };
+}
+
+/// `legacyColor` as the 8-bit color it computes to, `0xRRGGBBAA`.
+fn colorFunction(ctx: *Context, is_hsl: bool) ?u32 {
+    const f = legacyColor(ctx, is_hsl) orelse return null;
     var out: u32 = 0;
-    for (rgb) |value| out = (out << 8) | @as(u32, @intFromFloat(@round(std.math.clamp(value, 0, 1) * 255.0)));
-    return (out << 8) | @as(u32, @intFromFloat(@round(std.math.clamp(alpha, 0, 1) * 255.0)));
+    for (f.c) |value| out = (out << 8) | @as(u32, @intFromFloat(@round(value * 255.0)));
+    return (out << 8) | @as(u32, @intFromFloat(@round(f.alpha * 255.0)));
 }
 
 /// CSS Color 4 §7.1 hsl → sRGB.

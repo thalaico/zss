@@ -677,6 +677,9 @@ pub const Options = struct {
     percentages: bool,
     viewport_width_px: f32,
     viewport_height_px: f32,
+    /// The channel keywords of a relative color (CSS Color 5 §4.2) and their
+    /// <number>s; a missing component (NaN) is 0 in a calculation (§4.1).
+    channels: []const SourceCode.KV(f32) = &.{},
 };
 
 const Parser = struct {
@@ -816,7 +819,17 @@ const Parser = struct {
                 return v;
             },
             .function => return p.function(index),
-            // §10.7.1 numeric constants.
+            // CSS Color 5 §4.2 channel keywords, then §10.7.1 numeric constants.
+            .token_ident => {
+                if (p.source_code.mapIdentifierValue(index.location(p.ast), f32, p.options.channels)) |v| return .{ .number = if (std.math.isNan(v)) 0 else v };
+                return p.constant(index);
+            },
+            else => return error.Invalid,
+        }
+    }
+
+    fn constant(p: *Parser, index: Ast.Index) Error!Typed {
+        switch (index.tag(p.ast)) {
             .token_ident => return .{ .number = p.source_code.mapIdentifierValue(index.location(p.ast), f32, &.{
                 .{ "e", std.math.e },
                 .{ "pi", std.math.pi },
@@ -986,7 +999,12 @@ pub fn parseLength(
 /// Parses the math function at `function_index` as an <angle> (CSS Values 4 §7.1),
 /// in degrees. Null if it is not a math function or not an angle.
 pub fn parseAngle(ast: Ast, source_code: SourceCode, table: *Table, allocator: Allocator, function_index: Ast.Index) Allocator.Error!?f32 {
-    var p: Parser = .{ .ast = ast, .source_code = source_code, .table = table, .allocator = allocator, .options = .{ .percentages = false, .viewport_width_px = 0, .viewport_height_px = 0 } };
+    return parseAngleWith(ast, source_code, table, allocator, function_index, &.{});
+}
+
+/// `parseAngle` with the channel keywords of a relative color bound.
+pub fn parseAngleWith(ast: Ast, source_code: SourceCode, table: *Table, allocator: Allocator, function_index: Ast.Index, channels: []const SourceCode.KV(f32)) Allocator.Error!?f32 {
+    var p: Parser = .{ .ast = ast, .source_code = source_code, .table = table, .allocator = allocator, .options = .{ .percentages = false, .viewport_width_px = 0, .viewport_height_px = 0, .channels = channels } };
     const typed = p.function(function_index) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Invalid => return null,

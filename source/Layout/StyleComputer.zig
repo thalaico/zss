@@ -871,7 +871,10 @@ fn cascadedSpecifiedValue(
         // color. NOT DONE: the computed value is then the mixed sRGB color, not the
         // mix in its interpolation space (getComputedStyle prints rgb()).
         const parent = inherited_value.get(self, stage).color.toFloat(.fromRgba8(0xff));
-        specified.color = .{ .rgba = specified.color.mix.resolve(parent).toRgba8() };
+        // Into a local first: assigning `.{ .rgba = … }` sets the tag before the
+        // right-hand side reads `.mix` (it panicked when the parent's color changed).
+        const rgba = specified.color.mix.resolve(parent).toRgba8();
+        specified.color = .{ .rgba = rgba };
     };
     return specified;
 }
