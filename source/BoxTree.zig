@@ -374,8 +374,8 @@ pub const PercentWidth = union(enum) {
 /// A box's preferred aspect ratio where its block size depends on it (CSS Sizing 4
 /// §4.2: the block axis is the ratio-dependent axis). `value` 0: none.
 pub const Ratio = struct {
-    /// width / height.
-    value: f32 = 0,
+    /// Empty: none.
+    layout: math.LayoutRatio = .{},
     /// The ratio is of the border box (`<ratio>` without `auto`, `box-sizing:
     /// border-box`), else of the content box.
     border_box: bool = false,
@@ -385,17 +385,20 @@ pub const Ratio = struct {
 
     /// The content height for the content width `w`; `edges_w` / `edges_h`:
     /// the box's borders and padding in each axis.
+    /// (Blink's `BlockSizeFromAspectRatio`: `MulDiv` on the box the ratio is of.)
     pub fn blockSize(ratio: Ratio, w: math.Unit, edges_w: math.Unit, edges_h: math.Unit) math.Unit {
-        const wf: f32 = @floatFromInt(if (ratio.border_box) w +| edges_w else w);
-        const h = math.unitsFromFloat(wf / ratio.value);
+        const h = ratio.layout.heightFor(if (ratio.border_box) w +| edges_w else w);
         return if (ratio.border_box) @max(0, h -| edges_h) else h;
     }
 
-    /// The content width for the content height `h`.
+    /// The content width for the content height `h` (`InlineSizeFromAspectRatio`).
     pub fn inlineSize(ratio: Ratio, h: math.Unit, edges_w: math.Unit, edges_h: math.Unit) math.Unit {
-        const hf: f32 = @floatFromInt(if (ratio.border_box) h +| edges_h else h);
-        const w = math.unitsFromFloat(hf * ratio.value);
+        const w = ratio.layout.widthFor(if (ratio.border_box) h +| edges_h else h);
         return if (ratio.border_box) @max(0, w -| edges_w) else w;
+    }
+
+    pub fn none(ratio: Ratio) bool {
+        return ratio.layout.isEmpty();
     }
 
     /// The used content height of a box whose block size is ratio-dependent:

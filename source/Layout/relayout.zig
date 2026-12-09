@@ -405,7 +405,7 @@ fn syncProxy(subtree: Subtree.View, index: Subtree.Size, child_subtree: Subtree.
 /// `content_w` wide, and recompute its auto height.
 pub fn relayoutContent(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id, index: Subtree.Size, content_w: Unit) void {
     const ratio = subtree.items(.intrinsic)[index].ratio;
-    if (ratio.value == 0 or subtree.items(.intrinsic)[index].replaced_auto_height) {
+    if (ratio.none() or subtree.items(.intrinsic)[index].replaced_auto_height) {
         relayoutContentAuto(layout, subtree, subtree_id, index, content_w);
         return;
     }
@@ -510,7 +510,7 @@ fn relayoutContentAuto(layout: *Layout, subtree: Subtree.View, subtree_id: Subtr
     flow.setContentExtent(subtree, index, auto_height);
     if (!subtree.items(.intrinsic)[index].height_auto) return;
     // The last child's bottom margin collapses with this block's (§8.3.1).
-    if (marker_floor == 0 and flow.collapsesBottomMargin(bfc_root, subtree.items(.intrinsic)[index].ratio.value == 0, end_edges, result, subtree.items(.min_block_size)[index], subtree.items(.max_block_size)[index])) {
+    if (marker_floor == 0 and flow.collapsesBottomMargin(bfc_root, subtree.items(.intrinsic)[index].ratio.none(), end_edges, result, subtree.items(.min_block_size)[index], subtree.items(.max_block_size)[index])) {
         setContentHeight(subtree, index, result.content_end);
         subtree.items(.margins)[index].bottom = result.trailing.with(subtree.items(.block_margins)[index][1]).sum();
         return;

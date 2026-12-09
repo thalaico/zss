@@ -140,17 +140,18 @@ pub const AspectRatio = struct {
     /// The <ratio>: width and height as specified (`16 / 9`; one number is `n / 1`).
     ratio: ?[2]f32 = null,
 
-    /// The <ratio> as width / height, unless it is degenerate (a zero or infinite
-    /// side: the property then behaves as `auto`).
-    fn given(self: AspectRatio) ?f32 {
+    /// The <ratio> as layout keeps it (`zss.math.LayoutRatio`), unless it is
+    /// degenerate (a zero or infinite side: the property then behaves as `auto`).
+    fn given(self: AspectRatio) ?zss.math.LayoutRatio {
         const r = self.ratio orelse return null;
         if (!(r[0] > 0) or !(r[1] > 0) or std.math.isInf(r[0]) or std.math.isInf(r[1])) return null;
-        return r[0] / r[1];
+        const l = zss.math.LayoutRatio.fromSizeF(r[0], r[1]);
+        return if (l.isEmpty()) null else l;
     }
 
-    /// The box's preferred aspect ratio, width / height. `natural`: the natural
-    /// aspect ratio of a replaced element that has one, null for any other box.
-    pub fn preferred(self: AspectRatio, natural: ?f32) ?f32 {
+    /// The box's preferred aspect ratio. `natural`: the natural aspect ratio of a
+    /// replaced element that has one, null for any other box.
+    pub fn preferred(self: AspectRatio, natural: ?zss.math.LayoutRatio) ?zss.math.LayoutRatio {
         const given_ratio = self.given();
         if (self.auto or given_ratio == null) return natural orelse given_ratio;
         return given_ratio;

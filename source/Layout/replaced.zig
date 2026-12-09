@@ -42,7 +42,7 @@ const default_height_px: f32 = 150;
 pub const Natural = struct {
     w: ?f32 = null,
     h: ?f32 = null,
-    ratio: ?f32 = null,
+    ratio: ?zss.math.LayoutRatio = null,
 };
 
 /// The natural dimensions of replaced element `node` whose box has `flags`. Under
@@ -59,11 +59,17 @@ pub fn natural(env: *const zss.Environment, node: NodeId, flags: zss.BoxTree.Sub
     };
     switch (flags.contain) {
         .normal => {
-            result.ratio = env.getNodeProperty(.natural_ratio, node) orelse blk: {
+            // Blink's natural ratio: the given one, else the natural size's (a
+            // `LayoutRatio` of the width and height as floats).
+            const given = env.getNodeProperty(.natural_ratio, node) orelse blk: {
                 const w = result.w orelse break :blk null;
                 const h = result.h orelse break :blk null;
-                break :blk if (w > 0 and h > 0) w / h else null;
+                break :blk if (w > 0 and h > 0) [2]f32{ w / upp, h / upp } else null;
             };
+            if (given) |g| {
+                const l = zss.math.LayoutRatio.fromSizeF(g[0], g[1]);
+                if (!l.isEmpty()) result.ratio = l;
+            }
         },
         .inline_size, .size => {
             result.w = @floatFromInt(@max(0, flags.explicit_width));
@@ -86,7 +92,7 @@ pub fn applyNaturalSize(env: *const zss.Environment, node: NodeId, sizes: *Block
     const ratio = preferredRatio(aspect, box_sizing, natural_ratio);
     // A ratio that is not the natural one, or of the border box: kept for a later
     // width (`heightForWidth`) and for every other reader of `intrinsic.ratio`.
-    const replaced_ratio: ?Ratio = if (ratio) |r| (if (r.border_box or natural_ratio == null or r.value != natural_ratio.?) r else null) else null;
+    const replaced_ratio: ?Ratio = if (ratio) |r| (if (r.border_box or natural_ratio == null or !std.meta.eql(r.layout, natural_ratio.?)) r else null) else null;
     const edges: Edges = .{
         .w = units(sizes.border_inline_start +| sizes.border_inline_end +| sizes.padding_inline_start +| sizes.padding_inline_end),
         .h = units(sizes.border_block_start +| sizes.border_block_end +| sizes.padding_block_start +| sizes.padding_block_end),
@@ -283,7 +289,7 @@ pub fn naturalWidth(env: *const zss.Environment, node: NodeId, flags: zss.BoxTre
     const nat = natural(env, node, flags);
     if (nat.w) |w| return zss.math.unitsFromFloat(@round(w));
     if (nat.h) |h| {
-        if (nat.ratio) |ratio| return zss.math.unitsFromFloat(@round(h * ratio));
+        if (nat.ratio) |ratio| return ratio.widthFor(zss.math.unitsFromFloat(h));
     }
     return zss.math.unitsFromFloat(default_width_px * upp);
 }
@@ -308,27 +314,26 @@ pub const Edges = struct {
 /// `aspect-ratio`'s `<ratio>` unless it is `auto` with a natural ratio, then that;
 /// of the border box for a `<ratio>` without `auto` under `box-sizing: border-box`
 /// (§5.1). Null when there is none.
-pub fn preferredRatio(aspect: zss.values.types.AspectRatio, box_sizing: zss.values.types.BoxSizing, natural_ratio: ?f32) ?Ratio {
+pub fn preferredRatio(aspect: zss.values.types.AspectRatio, box_sizing: zss.values.types.BoxSizing, natural_ratio: ?zss.math.LayoutRatio) ?Ratio {
     const v = aspect.preferred(natural_ratio) orelse return null;
-    return .{ .value = v, .border_box = aspect.usesBoxSizing() and box_sizing == .border_box };
+    return .{ .layout = v, .border_box = aspect.usesBoxSizing() and box_sizing == .border_box };
 }
 
 /// The ratio a replaced element's sizes go through: `preferred` (its `intrinsic.ratio`)
 /// when it has one, else its natural ratio (of the content box).
-pub fn ratioOf(preferred: Ratio, natural_ratio: ?f32) ?Ratio {
-    if (preferred.value != 0) return preferred;
-    return if (natural_ratio) |v| .{ .value = v } else null;
+pub fn ratioOf(preferred: Ratio, natural_ratio: ?zss.math.LayoutRatio) ?Ratio {
+    if (!preferred.none()) return preferred;
+    return if (natural_ratio) |v| .{ .layout = v } else null;
 }
 
 /// The content height for the content width `w` through `r` (CSS Sizing 4 §5.1: the
 /// ratio is of the border box when `r.border_box`).
+/// (`Ratio.blockSize`'s rule on these floats: whole layout units.)
 pub fn heightThrough(r: Ratio, w: f32, edges: Edges) f32 {
-    if (!r.border_box) return w / r.value;
-    return @max(0, (w + edges.w) / r.value - edges.h);
+    return units(r.blockSize(zss.math.unitsFromFloat(w), zss.math.unitsFromFloat(edges.w), zss.math.unitsFromFloat(edges.h)));
 }
 
 /// The content width for the content height `h` through `r`.
 pub fn widthThrough(r: Ratio, h: f32, edges: Edges) f32 {
-    if (!r.border_box) return h * r.value;
-    return @max(0, (h + edges.h) * r.value - edges.w);
+    return units(r.inlineSize(zss.math.unitsFromFloat(h), zss.math.unitsFromFloat(edges.w), zss.math.unitsFromFloat(edges.h)));
 }

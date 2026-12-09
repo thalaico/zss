@@ -2242,7 +2242,9 @@ pub const NodeProperty = struct {
     natural_width: ?f32 = null,
     natural_height: ?f32 = null,
     /// width / height.
-    natural_ratio: ?f32 = null,
+    /// The natural aspect ratio as a width and a height (any scale: the natural
+    /// size, an SVG's `viewBox`); layout keeps it as a `zss.math.LayoutRatio`.
+    natural_ratio: ?[2]f32 = null,
 };
 
 /// A replaced element's content is outside the CSS formatting model: its

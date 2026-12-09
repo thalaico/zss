@@ -1058,7 +1058,7 @@ pub fn popFlowBlock(
 /// CSS 2.1 §10.7) as the first pass did.
 fn relayoutAtUsedWidth(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id, index: Subtree.Size, width: math.Unit, sizes: BlockUsedSizes, node: NodeId) void {
     relayout.relayoutContent(layout, subtree, subtree_id, index, width);
-    if (sizes.get(.block_size) != null or sizes.intrinsic.ratio.value != 0) return;
+    if (sizes.get(.block_size) != null or !sizes.intrinsic.ratio.none()) return;
     const content_h = subtree.items(.box_offsets)[index].content_size.h;
     const natural = if (sizes.intrinsic.list_box_rows != 0) flow.listBoxHeight(subtree, index, subtree.items(.skip)[index], sizes.intrinsic) else form_controls.lineIfEmpty(layout, node, content_h);
     relayout.setContentHeight(subtree, index, flow.solveUsedHeight(sizes, width, natural));

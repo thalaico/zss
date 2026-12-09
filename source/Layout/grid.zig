@@ -352,7 +352,7 @@ fn layoutGridInner(
                 // Sizing 4 §4), and is aligned in its columns again.
                 const inline_align = selfAlignment(layout, subtree, box, item_flags.justify_self.resolve(info.justify_items), .inline_axis);
                 const auto_margins = item_flags.margin_start_auto or item_flags.margin_end_auto;
-                if (item_flags.ratio.value != 0 and item_flags.width == .auto and (inline_align != .stretch or auto_margins)) {
+                if (!item_flags.ratio.none() and item_flags.width == .auto and (inline_align != .stretch or auto_margins)) {
                     const height = box_offsets[box].content_size.h;
                     const edges_w = before.border_size.w -| before.content_size.w;
                     relayout.resizeItem(layout, subtree, subtree_id, box, relayout.clampBorderInlineSize(subtree, box, item_flags.ratio.inlineSize(height, edges_w, edges_h) +| edges_w));
@@ -377,7 +377,7 @@ fn layoutGridInner(
         // against Chromium, WPT grid-item-aspect-ratio-justify-self-001).
         const ratio_from_height = subtree.items(.type)[box] == .block and blk: {
             const f = subtree.items(.intrinsic)[box];
-            if (f.ratio.value == 0 or f.width != .auto or !f.stretchesBlock()) break :blk false;
+            if (f.ratio.none() or f.width != .auto or !f.stretchesBlock()) break :blk false;
             break :blk f.margin_start_auto or f.margin_end_auto or
                 selfAlignment(layout, subtree, box, f.justify_self.resolve(info.justify_items), .inline_axis) != .stretch;
         };
@@ -1835,7 +1835,7 @@ fn selfAlignment(layout: *Layout, subtree: Subtree.View, item: Subtree.Size, val
             // Only a block has a node of its own (an anonymous item's column is
             // not set).
             if (axis == .inline_axis or subtree.items(.type)[item] != .block) break :blk .stretch;
-            if (subtree.items(.intrinsic)[item].ratio.value != 0) break :blk .start;
+            if (!subtree.items(.intrinsic)[item].ratio.none()) break :blk .start;
             if (subtree.items(.node)[item]) |node| {
                 if (layout.inputs.env.getNodeProperty(.replaced, node) == .object) break :blk .start;
             }

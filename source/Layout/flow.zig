@@ -520,7 +520,7 @@ pub fn applyAspectRatio(computer: *StyleComputer, specified_sizes: BlockComputed
     const edges_w = sizes.border_inline_start +| sizes.border_inline_end +| sizes.padding_inline_start +| sizes.padding_inline_end;
     const edges_h = sizes.border_block_start +| sizes.border_block_end +| sizes.padding_block_start +| sizes.padding_block_end;
     var ratio: BoxTree.Subtree.Ratio = .{
-        .value = ratio_value,
+        .layout = ratio_value,
         .border_box = aspect.usesBoxSizing() and specified_sizes.content_width.box_sizing == .border_box,
     };
     const width_auto = sizes.isAuto(.inline_size);
@@ -555,7 +555,7 @@ pub fn applyAspectRatio(computer: *StyleComputer, specified_sizes: BlockComputed
 /// margin collapsing (§4.2.1). The content can still make the box taller
 /// (`solveUsedHeight`).
 pub fn settleRatioBlockSize(sizes: *BlockUsedSizes) void {
-    if (sizes.intrinsic.ratio.value == 0 or sizes.get(.block_size) != null) return;
+    if (sizes.intrinsic.ratio.none() or sizes.get(.block_size) != null) return;
     const w = sizes.get(.inline_size) orelse return;
     sizes.setValue(.block_size, sizes.intrinsic.ratio.usedBlockSize(
         w,
@@ -1657,7 +1657,7 @@ pub fn solveUsedHeight(sizes: BlockUsedSizes, width: Unit, content_height: Unit)
     // without content, or its explicit intrinsic height (CSS Sizing 4 §5.2). A list
     // box's height has been made from its rows (`listBoxHeight`).
     const auto_height = if (sizes.intrinsic.contain == .size and sizes.intrinsic.list_box_rows == 0) containedHeight(sizes.intrinsic, content_height) else content_height;
-    if (sizes.intrinsic.ratio.value != 0) return sizes.intrinsic.ratio.usedBlockSize(
+    if (!sizes.intrinsic.ratio.none()) return sizes.intrinsic.ratio.usedBlockSize(
         width,
         sizes.border_inline_start +| sizes.border_inline_end +| sizes.padding_inline_start +| sizes.padding_inline_end,
         sizes.border_block_start +| sizes.border_block_end +| sizes.padding_block_start +| sizes.padding_block_end,

@@ -123,6 +123,79 @@ pub fn saturate(v: anytype) Unit {
     return @intCast(std.math.clamp(v, std.math.minInt(Unit), std.math.maxInt(Unit)));
 }
 
+/// `v * m / d` on layout units, as Chromium's `LayoutUnit::MulDiv`: the product in 64
+/// bits, the quotient truncated toward zero, clamped to the range of Unit.
+pub fn mulDiv(v: Unit, m: Unit, d: Unit) Unit {
+    if (d == 0) return 0;
+    return saturate(@divTrunc(@as(i64, v) * m, d));
+}
+
+/// An aspect ratio as Blink keeps it for layout: a width and a height in layout units
+/// (`LayoutRatioFromSizeF`, platform/geometry/physical_size.cc), sizes going through
+/// it with `mulDiv`. Empty (a zero side): no ratio.
+pub const LayoutRatio = struct {
+    w: Unit = 0,
+    h: Unit = 0,
+
+    pub fn isEmpty(r: LayoutRatio) bool {
+        return r.w == 0 or r.h == 0;
+    }
+
+    /// The height for width `v` (`BlockSizeFromAspectRatio`'s `MulDiv`).
+    pub fn heightFor(r: LayoutRatio, v: Unit) Unit {
+        return mulDiv(v, r.h, r.w);
+    }
+
+    /// The width for height `v`.
+    pub fn widthFor(r: LayoutRatio, v: Unit) Unit {
+        return mulDiv(v, r.w, r.h);
+    }
+
+    /// width / height as a float (painting: object-fit).
+    pub fn value(r: LayoutRatio) f32 {
+        return @as(f32, @floatFromInt(r.w)) / @as(f32, @floatFromInt(r.h));
+    }
+
+    /// The ratio `w`:`h` (in pixels, any scale): the two as layout units when
+    /// that loses nothing; 1:1 for equal sides; else the closest convergent of the
+    /// continued fraction of w / h within 1e-6 (at most 16 terms), as raw units.
+    pub fn fromSizeF(w: f32, h: f32) LayoutRatio {
+        const width = layoutUnitOf(w);
+        const height = layoutUnitOf(h);
+        const exact = @as(f32, @floatFromInt(width)) / units_per_pixel == w and @as(f32, @floatFromInt(height)) / units_per_pixel == h;
+        if (exact or w == 0 or h == 0) return .{ .w = width, .h = height };
+        if (w == h) return .{ .w = units_per_pixel, .h = units_per_pixel };
+        const initial: f32 = w / h;
+        var x: f32 = initial;
+        var h0: Unit = 0;
+        var h1: Unit = 1;
+        var k0: Unit = 1;
+        var k1: Unit = 0;
+        var i: usize = 0;
+        while (i < 16) : (i += 1) {
+            if (!std.math.isFinite(x)) break;
+            const estimate: f32 = @as(f32, @floatFromInt(h1)) / @as(f32, @floatFromInt(k1));
+            if (@abs(initial - estimate) < 0.000001) break;
+            const a: Unit = unitsFromFloat(@floor(x));
+            const h2 = (h1 *| a) +| h0;
+            const k2 = (k1 *| a) +| k0;
+            if (h2 == std.math.maxInt(Unit) or k2 == std.math.maxInt(Unit)) break;
+            h0 = h1;
+            k0 = k1;
+            h1 = h2;
+            k1 = k2;
+            x = 1 / (x - @as(f32, @floatFromInt(a)));
+        }
+        if (h1 == 0 or k1 == 0) return .{ .w = width, .h = height };
+        return .{ .w = h1, .h = k1 };
+    }
+
+    /// `LayoutUnit(float)`: the value times 64, truncated and saturated.
+    fn layoutUnitOf(v: f32) Unit {
+        return unitsFromFloat(v * units_per_pixel);
+    }
+};
+
 /// A float number of layout units as a Unit: truncated toward zero like
 /// @intFromFloat, clamped to the range and NaN as 0 (Chromium
 /// LayoutUnit::FromFloat* clamp instead of overflowing).

@@ -163,7 +163,7 @@ fn place(
     // height takes its height from its width; when only the insets give a size
     // in the block axis (top and bottom, no width and not both left and right),
     // the width is that height through the ratio.
-    const width_from_ratio = flags.ratio.value != 0 and flags.stretchesBlock() and flags.width == .auto and
+    const width_from_ratio = !flags.ratio.none() and flags.stretchesBlock() and flags.width == .auto and
         top != null and bottom != null and !(left != null and right != null);
 
     // The static-position rectangle (CSS Position 3 §3.5.1), from the containing
@@ -239,7 +239,7 @@ fn place(
     if (flags.relative_height_limits) relayout.resolveHeightLimits(layout, view, index, cb.size.h);
     if (flags.min_height_keyword == .stretch) view.items(.min_block_size)[index] = stretch_h;
     if (flags.max_height_keyword == .stretch) view.items(.max_block_size)[index] = stretch_h;
-    if (flags.height_keyword == .stretch and (flags.ratio.value == 0 or width_from_ratio)) {
+    if (flags.height_keyword == .stretch and (flags.ratio.none() or width_from_ratio)) {
         const border_h = @max(0, available_h -| mt -| mb);
         const edges = bo.border_size.h -| bo.content_size.h;
         const content_h = solve.clampSize(@max(0, border_h -| edges), view.items(.min_block_size)[index], view.items(.max_block_size)[index]);
@@ -286,7 +286,7 @@ fn place(
                 relayout.setContentHeight(view, index, solve.clampSize(flags.specified_block_size, view.items(.min_block_size)[index], view.items(.max_block_size)[index]));
             }
         }
-    } else if (flags.stretchesBlock() and top != null and bottom != null and (flags.ratio.value == 0 or width_from_ratio)) {
+    } else if (flags.stretchesBlock() and top != null and bottom != null and (flags.ratio.none() or width_from_ratio)) {
         const border_h = @max(0, cb.size.h -| top.? - bottom.? - mt -| mb);
         const edges = bo.border_size.h -| bo.content_size.h;
         // §10.7: `min-height` / `max-height` limit the height §10.6.4 solved.

@@ -684,14 +684,14 @@ pub fn stretchedRatioWidth(layout: *Layout, subtree: Subtree.View, box: Subtree.
     const edges_h = bo.border_size.h -| bo.content_size.h;
     const content_h = @max(0, outer_h -| edges_h);
     const clamped = solve.clampSize(content_h, subtree.items(.min_block_size)[box], subtree.items(.max_block_size)[box]);
-    if (flags.ratio.value != 0) return flags.ratio.inlineSize(clamped, edges_w, edges_h) +| edges_w;
+    if (!flags.ratio.none()) return flags.ratio.inlineSize(clamped, edges_w, edges_h) +| edges_w;
     // A replaced element's natural ratio (`flags.ratio` holds only one that differs
-    // from it): of the content box, floored to the layout unit (Blink, measured:
-    // 100px through 16:9 is 177.765625).
+    // from it): of the content box (Blink, measured: 100px through 16:9 is
+    // 177.765625, `MulDiv` truncating).
     const node = subtree.items(.node)[box] orelse return null;
     if (layout.inputs.env.getNodeProperty(.replaced, node) != .object) return null;
     const r = replaced_layout.natural(layout.inputs.env, node, flags).ratio orelse return null;
-    return zss.math.unitsFromFloat(@floor(@as(f32, @floatFromInt(clamped)) * r)) +| edges_w;
+    return r.widthFor(clamped) +| edges_w;
 }
 
 /// §9.9.1 with §9.8: the max-content contribution of item `child` of the
@@ -823,7 +823,7 @@ fn mainLimits(f: *Flex, item: *Item) void {
         flags.specified_inline_size +| item.edges
     else
         intrinsic.contentBorderBoxSizes(layout, subtree, f.subtree_id, box).min;
-    if (flags.ratio.value != 0 and !replaced) {
+    if (!flags.ratio.none() and !replaced) {
         // The content size suggestion is kept within the definite min and max cross
         // sizes, converted through the ratio.
         if (max_h != infinity) minimum = @min(minimum, flags.ratio.inlineSize(max_h, item.edges, edges_h) +| item.edges);
