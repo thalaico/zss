@@ -1284,13 +1284,23 @@ fn evaluateSupportsCondition(allocator: Allocator, env: *Environment, text: []co
 /// property name and `value` parses for it. `value` must be a value alone:
 /// no `!important`, nothing that ends the declaration or its block.
 pub fn supportsPropertyValue(allocator: Allocator, env: *Environment, property: []const u8, value: []const u8) !bool {
+    const declaration = try propertyValueDeclaration(allocator, property, value) orelse return false;
+    defer allocator.free(declaration);
+    return declarationParses(allocator, env, declaration, .normal);
+}
+
+/// `property: value` as the text of one declaration (caller frees), or null when
+/// `property` is not one identifier or `value` would end or nest the declaration.
+/// The value is parsed as a list of component values (CSS Syntax 3 §5.3.10), where
+/// the end of the input closes the functions and blocks still open.
+pub fn propertyValueDeclaration(allocator: Allocator, property: []const u8, value: []const u8) !?[]u8 {
     // The property: one <ident-token>.
     {
-        const source = SourceCode.init(property) catch return false;
+        const source = SourceCode.init(property) catch return null;
         var tokenizer = zss.syntax.Tokenizer.init(source);
-        const first, _ = (tokenizer.next() catch return false) orelse return false;
-        if (first != .token_ident) return false;
-        if ((tokenizer.next() catch return false) != null) return false;
+        const first, _ = (tokenizer.next() catch return null) orelse return null;
+        if (first != .token_ident) return null;
+        if ((tokenizer.next() catch return null) != null) return null;
     }
     // The value: with no `;` and no `{}` block outside a function or block (they
     // would end or nest the declaration). It is parsed as a list of component values
@@ -1300,9 +1310,9 @@ pub fn supportsPropertyValue(allocator: Allocator, env: *Environment, property: 
     var closers: std.ArrayListUnmanaged(u8) = .empty;
     defer closers.deinit(allocator);
     {
-        const source = SourceCode.init(value) catch return false;
+        const source = SourceCode.init(value) catch return null;
         var tokenizer = zss.syntax.Tokenizer.init(source);
-        while (tokenizer.next() catch return false) |next| {
+        while (tokenizer.next() catch return null) |next| {
             const token, _ = next;
             switch (token) {
                 .token_left_paren, .token_function => try closers.append(allocator, ')'),
@@ -1310,19 +1320,17 @@ pub fn supportsPropertyValue(allocator: Allocator, env: *Environment, property: 
                 // A closer that does not end the innermost block is a token of it.
                 .token_right_paren, .token_right_square => {
                     const want: u8 = if (token == .token_right_paren) ')' else ']';
-                    if (closers.items.len == 0) return false;
+                    if (closers.items.len == 0) return null;
                     if (closers.items[closers.items.len - 1] == want) _ = closers.pop();
                 },
-                .token_left_curly, .token_right_curly => return false,
-                .token_semicolon => if (closers.items.len == 0) return false,
+                .token_left_curly, .token_right_curly => return null,
+                .token_semicolon => if (closers.items.len == 0) return null,
                 else => {},
             }
         }
     }
     std.mem.reverse(u8, closers.items);
-    const declaration = try std.fmt.allocPrint(allocator, "{s}:{s}{s}", .{ property, value, closers.items });
-    defer allocator.free(declaration);
-    return declarationParses(allocator, env, declaration, .normal);
+    return try std.fmt.allocPrint(allocator, "{s}:{s}{s}", .{ property, value, closers.items });
 }
 
 /// Handle @namespace at-rule (separated because it doesn't need RuleProcessor context).

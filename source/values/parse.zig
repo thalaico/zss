@@ -10,7 +10,7 @@ const Environment = zss.Environment;
 const Location = SourceCode.Location;
 const SourceCode = zss.syntax.SourceCode;
 
-/// CSS Level 3 Named Colors (147 colors) as key-value pairs
+/// CSS Color 4 §6.1 named colors (148: the 147 of CSS Color 3 and rebeccapurple)
 /// https://www.w3.org/TR/css-color-3/#svg-color
 /// Format: RRGGBBAA (big-endian u32)
 const namedColorKVs = [_]SourceCode.KV(u32){
@@ -20,6 +20,8 @@ const namedColorKVs = [_]SourceCode.KV(u32){
     .{ "fuchsia", 0xFF00FFFF }, .{ "green", 0x008000FF }, .{ "lime", 0x00FF00FF }, .{ "olive", 0x808000FF },
     .{ "yellow", 0xFFFF00FF }, .{ "navy", 0x000080FF }, .{ "blue", 0x0000FFFF }, .{ "teal", 0x008080FF },
     .{ "aqua", 0x00FFFFFF }, .{ "cyan", 0x00FFFFFF }, .{ "magenta", 0xFF00FFFF },
+    // CSS Color 4 §6.1 (added in Level 4)
+    .{ "rebeccapurple", 0x663399FF },
     // Extended colors (alphabetically)
     .{ "aliceblue", 0xF0F8FFFF }, .{ "antiquewhite", 0xFAEBD7FF }, .{ "aquamarine", 0x7FFFD4FF },
     .{ "azure", 0xF0FFFFFF }, .{ "beige", 0xF5F5DCFF }, .{ "bisque", 0xFFE4C4FF },
@@ -3475,14 +3477,19 @@ fn gridRepeat(ctx: *Context, env: *Environment, function: Ast.Index, builder: *G
     // One repetition, with its line names relative to its first line.
     var one: GridTrackListBuilder = .{ .allocator = builder.allocator };
     defer one.deinit();
+    // At most one <line-names> between two tracks (`[a] [b]` is invalid).
+    var after_names = false;
     while (ctx.next()) |item| {
         if (item.tag == .simple_block_square) {
+            if (after_names) return false;
             if (!try gridLineNames(ctx, env, item.index, &one)) return false;
+            after_names = true;
             continue;
         }
         ctx.resetPoint(item.index);
         const track = gridTrackSize(ctx) orelse return false;
         try one.current().append(one.allocator, track);
+        after_names = false;
     }
     const tracks = one.sections[0].items;
     if (tracks.len == 0) return false;
@@ -3526,15 +3533,21 @@ pub const GridTrackListOptions = struct {
 pub fn gridTrackList(ctx: *Context, env: *Environment, options: GridTrackListOptions) !?*const types.GridTrackList {
     var builder: GridTrackListBuilder = .{ .allocator = env.allocator };
     defer builder.deinit();
+    // §7.2: `[ <line-names>? [ <track-size> | <track-repeat> ] ]+ <line-names>?` — at
+    // most one <line-names> between two tracks (`[a] [b] auto` is invalid).
+    var after_names = false;
     while (ctx.next()) |item| {
         switch (item.tag) {
             .simple_block_square => {
+                if (after_names) return null;
                 if (!try gridLineNames(ctx, env, item.index, &builder)) return null;
+                after_names = true;
                 continue;
             },
             .function => if (ctx.source_code.mapIdentifierValue(item.index.location(ctx.ast), bool, &.{.{ "repeat", true }}) != null) {
                 if (!options.repeat) return null;
                 if (!try gridRepeat(ctx, env, item.index, &builder)) return null;
+                after_names = false;
                 continue;
             },
             else => {},
@@ -3542,6 +3555,7 @@ pub fn gridTrackList(ctx: *Context, env: *Environment, options: GridTrackListOpt
         ctx.resetPoint(item.index);
         if (isSlash(ctx, item)) break;
         const track = gridTrackSize(ctx) orelse break;
+        after_names = false;
         if (builder.total() >= types.grid_max_tracks) continue;
         try builder.current().append(builder.allocator, track);
     }

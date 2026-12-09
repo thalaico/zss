@@ -809,6 +809,23 @@ pub fn parseDeclarationsFromAst(
     return block;
 }
 
+/// Whether the one declaration at `declaration_index` gives its property a value: it
+/// is parsed into a declaration block of its own in `env` (`ctx.env` is `env`). CSSOM
+/// §6.6 "parse a CSS declaration block" keeps only such declarations; `CSS.supports`
+/// asks the same of one.
+pub fn declarationParses(env: *Environment, ctx: *ValueContext, buffer: []u8, urls: Urls.Managed, declaration_index: Ast.Index) !bool {
+    const importance: Importance = switch (declaration_index.tag(ctx.ast)) {
+        .declaration_important => .important,
+        .declaration_normal => .normal,
+        else => return false,
+    };
+    var fba = std.heap.FixedBufferAllocator.init(buffer);
+    const block = try env.decls.openBlock(env.allocator);
+    try parseDeclaration(env, ctx, &fba, urls, declaration_index, importance);
+    env.decls.closeBlock();
+    return env.decls.hasValues(block, importance);
+}
+
 /// Whether the component sequence contains a var() function (at any depth).
 fn containsVar(ctx: *ValueContext, sequence: Ast.Sequence) bool {
     var seq = sequence;
