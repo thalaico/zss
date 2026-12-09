@@ -442,6 +442,10 @@ pub fn intrinsicFlags(env: *const zss.Environment, specified: BlockComputedSizes
             .percentage => |v| v,
             else => null,
         },
+        .height_calc_percentage = switch (specified.content_height.height) {
+            .calc => |c| solve.calcHasPercentage(env, c),
+            else => false,
+        },
         .relative_height_limits = switch (specified.content_height.min_height) {
             .percentage => true,
             .calc => |c| solve.calcHasPercentage(env, c),
@@ -1139,15 +1143,19 @@ fn solveHeight(
             computed.height = .{ .percentage = value };
             if (containing_block_height) |h|
                 sizes.setValue(.block_size, solve.positivePercentage(value, h))
-            else
+            else {
                 sizes.setAuto(.block_size);
+                sizes.intrinsic.percent_height_auto = true;
+            }
         },
         .calc => |value| {
             computed.height = .{ .calc = value };
             if (solve.positiveCalc(env, value, containing_block_height)) |h|
                 sizes.setValue(.block_size, h)
-            else
+            else {
                 sizes.setAuto(.block_size);
+                sizes.intrinsic.percent_height_auto = true;
+            }
         },
         .auto => {
             computed.height = .auto;

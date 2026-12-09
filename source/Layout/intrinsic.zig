@@ -112,7 +112,7 @@ pub fn blockBorderBoxSizes(layout: *Layout, subtree: Subtree.View, subtree_id: S
     // A table's widths come from its columns (CSS 2.1 §17.5.2), not from
     // its rows as flow children.
     if (table.intrinsicSizes(layout, subtree, subtree_id, index)) |sizes| return sizes;
-    if (subtree.items(.node)[index]) |node| if (replacedBorderBoxSizes(layout, subtree, index, node)) |sizes| return sizes;
+    if (subtree.items(.node)[index]) |node| if (replacedBorderBoxSizes(layout, subtree, subtree_id, index, node)) |sizes| return sizes;
     // A length, or the `min-content` / `max-content` keyword (CSS Sizing 3 §3.2):
     // the box has that width whatever its containing block's (it was given the
     // keyword's when it was finished, `sizing.settleInline`), and contributes it.
@@ -162,10 +162,19 @@ pub fn blockBorderBoxSizes(layout: *Layout, subtree: Subtree.View, subtree_id: S
 /// minimum size of the other axis transferred through the ratio (§5.2.1's floor), a
 /// percentage `min-width` inside a math function, and the form controls §5.2.2 also
 /// counts as compressible (an `input`, `select`, `textarea`, …: not replaced here).
-fn replacedBorderBoxSizes(layout: *Layout, subtree: Subtree.View, index: Subtree.Size, node: zss.Environment.NodeId) ?Sizes {
+/// An image whose natural size is not known yet (`unsized_image`: not loaded, lazy,
+/// broken) is a replaced element too (tailwindcss.com, s127: lazy images with `width`
+/// / `height` attributes and `max-width: 100%` kept their columns at the attributes'
+/// widths, Chromium shrinks them): it is sized like an empty box, so its `auto` width
+/// is a fixed height through its preferred ratio, else its content's.
+fn replacedBorderBoxSizes(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id, index: Subtree.Size, node: zss.Environment.NodeId) ?Sizes {
     const env = layout.inputs.env;
     const flags = subtree.items(.intrinsic)[index];
-    if (replaced.naturalWidth(env, node, flags) == null) return null;
+    const natural_known = switch (env.getNodeProperty(.replaced, node)) {
+        .no => return null,
+        .object => true,
+        .unsized_image => false,
+    };
     const bo = subtree.items(.box_offsets)[index];
     const edges = bo.border_size.w -| bo.content_size.w;
     // The width `auto` gives it (CSS 2.1 §10.3.2): a definite height through the
@@ -185,8 +194,15 @@ fn replacedBorderBoxSizes(layout: *Layout, subtree: Subtree.View, index: Subtree
     // 400px flex row is 400 wide, not 300).
     const auto_w = if (flags.width_fills_cb)
         bo.content_size.w
+    else if (natural_known)
+        transferredHeightLimits(env, subtree, index, node, flags, preferred_ratio, height_definite, replaced.contentInlineSize(env, node, flags, if (height_definite) bo.content_size.h else null, preferred_ratio, .ofBox(bo)))
+    // (A percentage height does not give it a width: Chromium, measured on react.dev,
+    // a lazy `width: 100%; height: 100%; aspect-ratio: 4/3` image not loaded yet is
+    // 0×0 in its shrink-to-fit card.)
+    else if (height_definite and flags.height_percentage == null and !preferred_ratio.none())
+        math.unitsFromFloat(@round(replaced.widthThrough(preferred_ratio, @floatFromInt(bo.content_size.h), .ofBox(bo))))
     else
-        transferredHeightLimits(env, subtree, index, node, flags, preferred_ratio, height_definite, replaced.contentInlineSize(env, node, flags, if (height_definite) bo.content_size.h else null, preferred_ratio, .ofBox(bo)));
+        transferredHeightLimits(env, subtree, index, node, flags, preferred_ratio, height_definite, contentSizes(layout, subtree, subtree_id, index).max);
     const preferred: Sizes = switch (flags.width) {
         // A length (a content keyword too: box generation gave it the size `auto`
         // gives, `replaced.applyNaturalSize`); or `auto`, turned into that size there.

@@ -393,7 +393,8 @@ const Pass = struct {
         try pass.walk(index, index + subtree.items(.skip)[index], x0 + used.margin_left + bo.content_pos.x, used.content_w);
 
         const edges_bottom = bo.border_size.h -| bo.content_pos.y -| bo.content_size.h;
-        const height_auto = subtree.items(.intrinsic)[index].height_auto;
+        // (A percentage height that computes to `auto` too, CSS 2.1 §10.5.)
+        const height_auto = relayout.takesContentHeight(subtree.items(.intrinsic)[index]);
         const min_h = subtree.items(.min_block_size)[index];
         const max_h = subtree.items(.max_block_size)[index];
         if (pass.top(index).* == unresolved) {

@@ -432,6 +432,9 @@ fn relayoutContentAuto(layout: *Layout, subtree: Subtree.View, subtree_id: Subtr
     const box_tree = layout.box_tree.ptr;
     const bo = &subtree.items(.box_offsets)[index];
     const skip = subtree.items(.skip)[index];
+    // An `auto` height, or a percentage one that computes to `auto` (CSS 2.1 §10.5),
+    // is the content's.
+    const height_auto = takesContentHeight(subtree.items(.intrinsic)[index]);
 
     // A replaced element has no content to lay out; its ratio-derived height follows
     // the new width (CSS 2.1 §10.6.2).
@@ -452,20 +455,20 @@ fn relayoutContentAuto(layout: *Layout, subtree: Subtree.View, subtree_id: Subtr
     }
 
     if (layout.box_gen.grid_containers.getPtr(.{ .subtree_id = subtree_id, .block_idx = index })) |info| {
-        const container_height: ?Unit = if (subtree.items(.intrinsic)[index].height_auto) null else bo.content_size.h;
+        const container_height: ?Unit = if (height_auto) null else bo.content_size.h;
         const height = grid.layoutGrid(layout, subtree, subtree_id, index, skip, content_w, container_height, info);
         contentLaidOut(subtree, index, height);
-        if (subtree.items(.intrinsic)[index].height_auto) setAutoHeight(subtree, index, height);
+        if (height_auto) setAutoHeight(subtree, index, height);
         return;
     }
 
     if (layout.box_gen.flex_containers.getPtr(.{ .subtree_id = subtree_id, .block_idx = index })) |info| {
         // The flex algorithm sizes each item and lays out its content at
         // the size it was given (`resizeItem`).
-        const container_height: ?Unit = if (subtree.items(.intrinsic)[index].height_auto) null else bo.content_size.h;
+        const container_height: ?Unit = if (height_auto) null else bo.content_size.h;
         const height = flex.layoutFlex(layout, subtree, subtree_id, index, skip, content_w, container_height, subtree.items(.min_block_size)[index], subtree.items(.max_block_size)[index], info);
         contentLaidOut(subtree, index, height);
-        if (subtree.items(.intrinsic)[index].height_auto) setAutoHeight(subtree, index, height);
+        if (height_auto) setAutoHeight(subtree, index, height);
         return;
     }
 
@@ -479,7 +482,7 @@ fn relayoutContentAuto(layout: *Layout, subtree: Subtree.View, subtree_id: Subtr
         };
         contentLaidOut(subtree, index, height);
         flow.setContentExtent(subtree, index, height);
-        if (subtree.items(.intrinsic)[index].height_auto) setContentHeight(subtree, index, height);
+        if (height_auto) setContentHeight(subtree, index, height);
         return;
     }
 
@@ -499,16 +502,16 @@ fn relayoutContentAuto(layout: *Layout, subtree: Subtree.View, subtree_id: Subtr
     const clamp_lines = subtree.items(.intrinsic)[index].line_clamp;
     if (clamp_lines != 0) if (line_clamp.clamp(layout, subtree, index, line_clamp.stored(subtree, index), clamp_lines, true)) |h| {
         contentLaidOut(subtree, index, h);
-        if (subtree.items(.intrinsic)[index].height_auto) setAutoHeight(subtree, index, h);
+        if (height_auto) setAutoHeight(subtree, index, h);
         return;
     };
     // An outside list marker (CSS Lists 3 §3.5), against the new first line.
     const marker_floor = markers.place(layout, subtree, index, skip, subtree.items(.box_offsets)[index].content_pos.x);
     const end_edges = bo.border_size.h -| bo.content_pos.y -| bo.content_size.h;
-    const auto_height = @max(flow.autoHeight(bfc_root, subtree.items(.intrinsic)[index].height_auto, end_edges, result), marker_floor);
+    const auto_height = @max(flow.autoHeight(bfc_root, height_auto, end_edges, result), marker_floor);
     contentLaidOut(subtree, index, auto_height);
     flow.setContentExtent(subtree, index, auto_height);
-    if (!subtree.items(.intrinsic)[index].height_auto) return;
+    if (!height_auto) return;
     // The last child's bottom margin collapses with this block's (§8.3.1).
     if (marker_floor == 0 and flow.collapsesBottomMargin(bfc_root, subtree.items(.intrinsic)[index].ratio.none(), end_edges, result, subtree.items(.min_block_size)[index], subtree.items(.max_block_size)[index])) {
         setContentHeight(subtree, index, result.content_end);
@@ -516,6 +519,33 @@ fn relayoutContentAuto(layout: *Layout, subtree: Subtree.View, subtree_id: Subtr
         return;
     }
     setAutoHeight(subtree, index, auto_height);
+}
+
+/// Whether block `flags`' `height` resolves against its containing block's height: a
+/// percentage, or a math function with one (CSS 2.1 §10.5).
+pub fn hasPercentHeight(flags: Subtree.IntrinsicFlags) bool {
+    return flags.height_percentage != null or flags.height_calc_percentage;
+}
+
+/// The `height` of block `index` against a containing block `base` high (CSS 2.1
+/// §10.5), not yet clamped by its limits and of the box `box-sizing` names; null
+/// when it does not depend on the containing block's height.
+pub fn percentHeightAgainst(layout: *Layout, subtree: Subtree.View, index: Subtree.Size, base: Unit) ?Unit {
+    const flags = subtree.items(.intrinsic)[index];
+    if (flags.height_percentage) |p| return solve.positivePercentage(p, base);
+    if (!flags.height_calc_percentage) return null;
+    const node = subtree.items(.node)[index] orelse return null;
+    const heights = layout.computer.committedValue(.box_gen, .content_height, node) orelse return null;
+    return switch (heights.height) {
+        .calc => |c| solve.positiveCalc(layout.inputs.env, layout.computer.fontBasisForNode(.box_gen, node).calc(c), base),
+        else => null,
+    };
+}
+
+/// Whether block `flags`' height is its content's: `auto`, or a percentage that
+/// computes to `auto` (CSS 2.1 §10.5).
+pub fn takesContentHeight(flags: Subtree.IntrinsicFlags) bool {
+    return flags.height_auto or flags.percent_height_auto;
 }
 
 /// The content of block `index` was laid out and is `content_height` high: the
@@ -596,16 +626,16 @@ pub fn resolvePercentHeights(layout: *Layout, subtree: Subtree.View, subtree_id:
         if (flags.relative_height_limits) {
             // CSS 2.1 §10.7: percentage limits of the height that is definite now.
             resolveHeightLimits(layout, subtree, child, bo.content_size.h);
-            if (flags.height_percentage == null) {
+            if (!hasPercentHeight(flags)) {
                 any = true;
                 limitsChanged(layout, subtree, subtree_id, child);
                 continue;
             }
         }
-        const percentage = flags.height_percentage orelse continue;
+        const resolved = percentHeightAgainst(layout, subtree, child, bo.content_size.h) orelse continue;
         any = true;
+        subtree.items(.intrinsic)[child].percent_height_auto = false;
         const cbo = subtree.items(.box_offsets)[child];
-        const resolved = solve.positivePercentage(percentage, bo.content_size.h);
         const content = if (flags.border_box) @max(0, resolved -| (cbo.border_size.h -| cbo.content_size.h)) else resolved;
         setContentHeight(subtree, child, solve.clampSize(content, subtree.items(.min_block_size)[child], subtree.items(.max_block_size)[child]));
         if (laysOutItsOwnChildren(layout, subtree, subtree_id, child)) {
@@ -670,7 +700,7 @@ pub fn definiteHeightMatters(layout: *Layout, subtree: Subtree.View, subtree_id:
     var child = index + 1;
     while (child < index + skip) : (child += subtree.items(.skip)[child]) {
         if (subtree.items(.out_of_flow)[child] or subtree.items(.type)[child] != .block) continue;
-        if (subtree.items(.intrinsic)[child].height_percentage != null) return true;
+        if (hasPercentHeight(subtree.items(.intrinsic)[child])) return true;
         if (!column) continue;
         if (flex.basisDependsOnMainSize(layout, subtree, child)) return true;
         if (isFlexOrGridContainer(layout, subtree_id, child)) {
@@ -690,7 +720,7 @@ fn hasPercentHeightChild(subtree: Subtree.View, index: Subtree.Size) bool {
     var child = index + 1;
     while (child < index + skip) : (child += subtree.items(.skip)[child]) {
         if (subtree.items(.out_of_flow)[child] or subtree.items(.type)[child] != .block) continue;
-        if (subtree.items(.intrinsic)[child].height_percentage != null) return true;
+        if (hasPercentHeight(subtree.items(.intrinsic)[child])) return true;
     }
     return false;
 }
@@ -707,9 +737,12 @@ fn layOutInDefiniteHeight(layout: *Layout, subtree: Subtree.View, subtree_id: Su
     // height is not `auto`.
     const height = subtree.items(.box_offsets)[index].content_size.h;
     const was_auto = subtree.items(.intrinsic)[index].height_auto;
+    const was_percent_auto = subtree.items(.intrinsic)[index].percent_height_auto;
     subtree.items(.intrinsic)[index].height_auto = false;
+    subtree.items(.intrinsic)[index].percent_height_auto = false;
     relayoutContentAuto(layout, subtree, subtree_id, index, subtree.items(.box_offsets)[index].content_size.w);
     subtree.items(.intrinsic)[index].height_auto = was_auto;
+    subtree.items(.intrinsic)[index].percent_height_auto = was_percent_auto;
     setContentHeight(subtree, index, height);
 }
 
@@ -736,17 +769,16 @@ pub fn unresolvePercentHeights(layout: *Layout, subtree: Subtree.View, subtree_i
         const flags = subtree.items(.intrinsic)[child];
         if (flags.relative_height_limits) {
             resolveHeightLimits(layout, subtree, child, null);
-            if (flags.height_percentage == null) {
+            if (!hasPercentHeight(flags)) {
                 limitsChanged(layout, subtree, subtree_id, child);
                 continue;
             }
         }
-        if (flags.height_percentage == null) continue;
+        if (!hasPercentHeight(flags)) continue;
         unresolvePercentHeights(layout, subtree, subtree_id, child);
-        // `relayoutContentAuto` takes the content's height only for an `auto` one.
-        subtree.items(.intrinsic)[child].height_auto = true;
+        // Its percentage computes to `auto` until a definite height resolves it.
+        subtree.items(.intrinsic)[child].percent_height_auto = true;
         relayoutContentAuto(layout, subtree, subtree_id, child, subtree.items(.box_offsets)[child].content_size.w);
-        subtree.items(.intrinsic)[child].height_auto = false;
     }
 }
 

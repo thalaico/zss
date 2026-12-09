@@ -250,6 +250,8 @@ pub fn applyIntrinsicSizes(layout: *Layout, node: NodeId, sizes: *BlockUsedSizes
             sizes.intrinsic.height_auto = false;
             sizes.intrinsic.own_height_auto = true;
             sizes.intrinsic.height_percentage = null;
+            sizes.intrinsic.height_calc_percentage = false;
+            sizes.intrinsic.percent_height_auto = false;
         }
         return;
     }
@@ -326,6 +328,8 @@ pub fn applyIntrinsicSizes(layout: *Layout, node: NodeId, sizes: *BlockUsedSizes
         sizes.intrinsic.height_auto = false;
         sizes.intrinsic.own_height_auto = true;
         sizes.intrinsic.height_percentage = null;
+        sizes.intrinsic.height_calc_percentage = false;
+        sizes.intrinsic.percent_height_auto = false;
     }
 }
 

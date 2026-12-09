@@ -508,16 +508,17 @@ fn resolvePercentageHeights(f: *Flex) void {
         const flags = subtree.items(.intrinsic)[box];
         // CSS 2.1 §10.7: percentage `min-height` / `max-height` likewise.
         if (flags.relative_height_limits) relayout.resolveHeightLimits(layout, subtree, box, f.height);
-        const percentage = flags.height_percentage orelse continue;
+        if (!relayout.hasPercentHeight(flags)) continue;
         if (f.height) |h| {
             const bo = subtree.items(.box_offsets)[box];
-            const resolved = solve.positivePercentage(percentage, h);
+            const resolved = relayout.percentHeightAgainst(layout, subtree, box, h).?;
             const content = solve.clampSize(
                 if (flags.border_box) @max(0, resolved -| (bo.border_size.h -| bo.content_size.h)) else resolved,
                 subtree.items(.min_block_size)[box],
                 subtree.items(.max_block_size)[box],
             );
             subtree.items(.intrinsic)[box].percent_height_resolved = true;
+            subtree.items(.intrinsic)[box].percent_height_auto = false;
             if (content != bo.content_size.h) {
                 relayout.setContentHeight(subtree, box, content);
                 relayout.contentHeightBecameDefinite(layout, subtree, f.subtree_id, box);
@@ -525,6 +526,7 @@ fn resolvePercentageHeights(f: *Flex) void {
         } else if (flags.percent_height_resolved) {
             relayout.heightAsAuto(layout, subtree, f.subtree_id, box);
             subtree.items(.intrinsic)[box].percent_height_resolved = false;
+            subtree.items(.intrinsic)[box].percent_height_auto = true;
         }
     }
 }

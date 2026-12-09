@@ -243,6 +243,8 @@ pub fn applyNaturalSize(env: *const zss.Environment, node: NodeId, sizes: *Block
         sizes.intrinsic.height_auto = false;
         sizes.intrinsic.own_height_auto = true;
         sizes.intrinsic.height_percentage = null;
+        sizes.intrinsic.height_calc_percentage = false;
+        sizes.intrinsic.percent_height_auto = false;
     }
 }
 

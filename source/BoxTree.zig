@@ -525,6 +525,18 @@ pub const IntrinsicFlags = struct {
         /// container's definite height: when the container's height is indefinite
         /// the next time, the height is the content's again (CSS 2.1 §10.5).
         percent_height_resolved: bool = false,
+        /// The percentage `height` (or a math function with one) of this box computes
+        /// to `auto`: its containing block's height was indefinite when it was last
+        /// resolved (CSS 2.1 §10.5). Its height is its content's at every relayout,
+        /// as `height_auto`'s, until a definite base resolves it
+        /// (`relayout.resolvePercentHeights`, a flex or grid container). Without it a
+        /// relayout at a new width kept the content height of the first width
+        /// (tailwindcss.com, s127: a `height: 100%` row in a grid item, +59px).
+        percent_height_auto: bool = false,
+        /// `height` is a math function with a percentage in it: it resolves against
+        /// the containing block's height as a percentage does (CSS 2.1 §10.5, CSS
+        /// Values 4 §10.9), `relayout.percentHeightAgainst`.
+        height_calc_percentage: bool = false,
         /// The box is the ::marker of a list item outside its principal box (CSS
         /// Lists 3 §3.5 `outside`): out of flow, placed by its list item
         /// (`Layout/markers.zig`), not by `positioned.zig`.

@@ -346,6 +346,7 @@ fn layoutGridInner(
             const min_h = subtree.items(.min_block_size)[box];
             const max_h = subtree.items(.max_block_size)[box];
             if (areaDependentSize(&g, node, heights.height, area.size)) |resolved| {
+                subtree.items(.intrinsic)[box].percent_height_auto = false;
                 relayout.setContentHeight(subtree, box, solve.clampSize(@max(0, resolved -| box_edges), min_h, max_h));
                 // A box with a preferred aspect ratio and an automatic width that is
                 // not stretched takes its width from the height, now definite (CSS
