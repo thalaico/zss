@@ -467,11 +467,24 @@ pub fn webFontHinting(face: hb.FT_Face) Hinting {
     return if (uninstructedTrueType(face)) .normal else .light;
 }
 
+/// A TrueType font with hinting instructions: a font program, a control value program or
+/// glyph programs. Headless Chromium rasterizes such a web font with the TrueType
+/// interpreter, also when it has no glyph programs (Geist Sans: a 7-byte `prep` only, drawn
+/// unhinted), where FreeType would auto-hint it (measured, s125; ZenSurf passes
+/// `FT_LOAD_NO_AUTOHINT` for it).
+pub fn instructedTrueType(face: hb.FT_Face) bool {
+    return isTrueType(face) and !uninstructedTrueType(face);
+}
+
+fn isTrueType(face: hb.FT_Face) bool {
+    const format = FT_Get_Font_Format(face) orelse return false;
+    return std.mem.eql(u8, std.mem.span(format), "TrueType");
+}
+
 /// FreeType `FT_Load_Glyph`'s test for a TrueType font without hinting: glyph
 /// outlines, `maxp.maxSizeOfInstructions` 0, no font program, no control value program.
 fn uninstructedTrueType(face: hb.FT_Face) bool {
-    const format = FT_Get_Font_Format(face) orelse return false;
-    if (!std.mem.eql(u8, std.mem.span(format), "TrueType")) return false;
+    if (!isTrueType(face)) return false;
     // FT_SFNT_MAXP is 1.
     const maxp: *const TtMaxProfileStart = @ptrCast(@alignCast(FT_Get_Sfnt_Table(face, 1) orelse return false));
     if (maxp.maxSizeOfInstructions != 0) return false;
