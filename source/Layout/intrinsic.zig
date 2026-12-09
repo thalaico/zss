@@ -32,6 +32,9 @@
 //!   widths contribute their content size (CSS Sizing 3 §5.2.1: a cyclic
 //!   percentage behaves as `auto` for intrinsic contributions). `auto` inline
 //!   margins contribute zero.
+//! - A replaced element is compressible (§5.2.1, §5.2.2,
+//!   `replacedBorderBoxSizes`): a percentage `width` / `max-width` is `auto` /
+//!   `none` for its max-content contribution and zero for its min-content one.
 //! - A box with inline-size containment (a size query container, CSS Contain 2
 //!   §3.1) has the content sizes of an empty box.
 const std = @import("std");
@@ -47,6 +50,7 @@ const table = @import("./table.zig");
 const sizing = @import("./sizing.zig");
 const solve = @import("./solve.zig");
 const relayout = @import("./relayout.zig");
+const replaced = @import("./replaced.zig");
 
 /// The min- / max-content inline sizes of the content box of a box with size
 /// containment on the inline axis, whose subtree ends before `end`: its explicit
@@ -108,6 +112,7 @@ pub fn blockBorderBoxSizes(layout: *Layout, subtree: Subtree.View, subtree_id: S
     // A table's widths come from its columns (CSS 2.1 §17.5.2), not from
     // its rows as flow children.
     if (table.intrinsicSizes(layout, subtree, subtree_id, index)) |sizes| return sizes;
+    if (subtree.items(.node)[index]) |node| if (replacedBorderBoxSizes(layout, subtree, index, node)) |sizes| return sizes;
     // A length, or the `min-content` / `max-content` keyword (CSS Sizing 3 §3.2):
     // the box has that width whatever its containing block's (it was given the
     // keyword's when it was finished, `sizing.settleInline`), and contributes it.
@@ -136,19 +141,104 @@ pub fn blockBorderBoxSizes(layout: *Layout, subtree: Subtree.View, subtree_id: S
     }
     if (intrinsic.width == .fixed) return .{ .min = bo.border_size.w, .max = bo.border_size.w };
 
-    // A replaced element with a percentage width (CSS Sizing 3 §5.2.1, §5.2.2): the
-    // percentage behaves as `auto` for the max-content contribution, which is the
-    // natural width, and the element is compressible: its min-content contribution
-    // is that of a zero width.
-    if (intrinsic.width == .percentage) if (subtree.items(.node)[index]) |node| {
-        if (@import("./replaced.zig").naturalWidth(layout.inputs.env, node, intrinsic)) |natural| return .{ .min = edges, .max = natural +| edges };
-    };
     // CSS 2.1 §10.4 / CSS Sizing 3 §5.2: `min-width` and `max-width` limit the
     // contributions of a box of automatic width too.
     const content = contentSizes(layout, subtree, subtree_id, index);
     const min_w = subtree.items(.min_inline_size)[index];
     const max_w = subtree.items(.max_inline_size)[index];
     return .{ .min = solve.clampSize(content.min, min_w, max_w) +| edges, .max = solve.clampSize(content.max, min_w, max_w) +| edges };
+}
+
+/// The border-box contributions of block `index` if it is a replaced element (null:
+/// it is not one), CSS Sizing 3 §5.2.1's rules for a cyclic percentage in the box of
+/// a replaced element, which is compressible (§5.2.2):
+///  - max-content: a percentage `width` counts as `auto`, a percentage `max-width` as
+///    `none` (their initial values);
+///  - min-content: a percentage `width` or `max-width` is resolved against zero;
+///  - a percentage `min-width` is zero for both.
+/// Lengths size and limit as they are, a content keyword of `width` is the size
+/// `auto` gives the element (§3.2: it has no content to wrap), and the min-content
+/// contribution is floored by the minimum size (CSS 2.1 §10.4). Not done: the
+/// minimum size of the other axis transferred through the ratio (§5.2.1's floor), a
+/// percentage `min-width` inside a math function, and the form controls §5.2.2 also
+/// counts as compressible (an `input`, `select`, `textarea`, …: not replaced here).
+fn replacedBorderBoxSizes(layout: *Layout, subtree: Subtree.View, index: Subtree.Size, node: zss.Environment.NodeId) ?Sizes {
+    const env = layout.inputs.env;
+    const flags = subtree.items(.intrinsic)[index];
+    if (replaced.naturalWidth(env, node, flags) == null) return null;
+    const bo = subtree.items(.box_offsets)[index];
+    const edges = bo.border_size.w -| bo.content_size.w;
+    // The width `auto` gives it (CSS 2.1 §10.3.2): a definite height through the
+    // ratio, else the natural width, else the natural height through the ratio, else
+    // 300px — before `min-width` / `max-width`.
+    const height_definite = !flags.height_auto and !flags.own_height_auto and flags.height_keyword == .none;
+    // The preferred ratio from the computed value (`intrinsic.ratio` holds one only
+    // where the height follows the width), as `flex.replacedMinimum`.
+    const computed = layout.computer.committedValue(.box_gen, .content_width, node);
+    const preferred_ratio: Subtree.Ratio = if (computed) |cw|
+        replaced.preferredRatio(cw.aspect_ratio, cw.box_sizing, replaced.natural(env, node, flags).ratio) orelse .{}
+    else
+        flags.ratio;
+    // An element with a ratio and no natural size that `auto` made fill its
+    // containing block (`width_fills_cb`, `replaced.applyNaturalSize`) contributes
+    // that width (Chromium, measured: `replaced-items-probe`'s viewBox-only svg in a
+    // 400px flex row is 400 wide, not 300).
+    const auto_w = if (flags.width_fills_cb)
+        bo.content_size.w
+    else
+        transferredHeightLimits(env, subtree, index, node, flags, preferred_ratio, height_definite, replaced.contentInlineSize(env, node, flags, if (height_definite) bo.content_size.h else null, preferred_ratio, .ofBox(bo)));
+    const preferred: Sizes = switch (flags.width) {
+        // A length (a content keyword too: box generation gave it the size `auto`
+        // gives, `replaced.applyNaturalSize`); or `auto`, turned into that size there.
+        .fixed => if (flags.own_width_auto) .{ .min = auto_w, .max = auto_w } else blk: {
+            const w = if (flags.specified_inline_size >= 0) flags.specified_inline_size else bo.content_size.w;
+            break :blk .{ .min = w, .max = w };
+        },
+        // Chromium over the spec: zero for any width with a percentage in it, also
+        // one inside a math function (measured: `width: calc(50% + 50px)` on an img
+        // contributes 0 to a `min-content` box, where §5.2.1's example has 50px).
+        .percentage => .{ .min = 0, .max = auto_w },
+        .auto, .min_content, .max_content, .fit_content, .stretch => .{ .min = auto_w, .max = auto_w },
+    };
+    var limits = sizing.contributionLimits(subtree, index, .{ .min = auto_w, .max = auto_w });
+    // A `max-width` with a percentage, plain or in a math function (box generation
+    // resolved the latter to a length, `flow.zig`): `none` under a max-content
+    // constraint, zero under a min-content one (Chromium, measured: `max-width:
+    // calc(100% - 1px)` as `100%`).
+    const max_percent = flags.max_width_percentage != null or if (computed) |cw| switch (cw.max_width) {
+        .calc => |c| solve.calcHasPercentage(env, c),
+        else => false,
+    } else false;
+    if (max_percent) {
+        limits.max.min = 0;
+        if (flags.max_width_keyword == .none) limits.max.max = std.math.maxInt(Unit);
+    }
+    return .{
+        .min = solve.clampSize(preferred.min, limits.min.min, limits.max.min) +| edges,
+        .max = solve.clampSize(preferred.max, limits.min.max, limits.max.max) +| edges,
+    };
+}
+
+/// The `auto` content width `w` of replaced block `index` whose height is not
+/// definite, within its `min-height` / `max-height` through its ratio (CSS 2.1 §10.4's
+/// table for `auto` sizes, CSS Sizing 4 §5.1 transferred limits; measured by
+/// `image-as-flexitem-size-*.html`: a 16px image with `min-height: 34px` is 34 wide).
+/// A definite height already went through its limits.
+fn transferredHeightLimits(env: *const zss.Environment, subtree: Subtree.View, index: Subtree.Size, node: zss.Environment.NodeId, flags: Subtree.IntrinsicFlags, preferred: Subtree.Ratio, height_definite: bool, w: Unit) Unit {
+    if (height_definite) return w;
+    const ratio = replaced.ratioOf(preferred, replaced.natural(env, node, flags).ratio) orelse return w;
+    const edges: replaced.Edges = .ofBox(subtree.items(.box_offsets)[index]);
+    const min_h = subtree.items(.min_block_size)[index];
+    const max_h = subtree.items(.max_block_size)[index];
+    const through = struct {
+        fn width(r: Subtree.Ratio, h: Unit, e: replaced.Edges) Unit {
+            return math.unitsFromFloat(@round(replaced.widthThrough(r, @floatFromInt(h), e)));
+        }
+    };
+    var result = w;
+    if (max_h < std.math.maxInt(Unit) / 2) result = @min(result, through.width(ratio, max_h, edges));
+    if (min_h > 0) result = @max(result, through.width(ratio, min_h, edges));
+    return result;
 }
 
 /// Min/max-content border-box size of block `index` from its content alone,

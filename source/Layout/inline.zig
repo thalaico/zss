@@ -2577,6 +2577,21 @@ fn inlineBlockSolveSizes(
     replaced.applyNaturalSize(env, computer.current.node, &used, used.isAuto(.inline_size), flow.stretchWidth(used, containing_block_size.width), specified.content_width.aspect_ratio, specified.content_width.box_sizing);
     flow.applyAspectRatio(computer, specified, &used);
     flow.settleRatioBlockSize(&used);
+    // The specified width before its limits, as `flow.solveAllSizes` keeps it: a
+    // percentage `min-width` / `max-width` limits it anew against every containing
+    // block, and the box's intrinsic contributions take it with the limits of their
+    // constraint (CSS Sizing 3 §5.2.1, `intrinsic.zig`).
+    if (used.intrinsic.width == .fixed and !used.intrinsic.own_width_auto and used.get(.inline_size) != null) {
+        const w: ?Unit = switch (specified.content_width.width) {
+            .px => |value| solve.positiveLength(.px, value),
+            .calc => |value| solve.positiveCalc(env, value, containing_block_size.width),
+            else => null,
+        };
+        if (w) |width| used.intrinsic.specified_inline_size = if (specified.content_width.box_sizing == .border_box)
+            @max(0, width -| (used.border_inline_start +| used.border_inline_end +| used.padding_inline_start +| used.padding_inline_end))
+        else
+            width;
+    }
 
     computer.setComputedValue(.box_gen, .content_width, computed.content_width);
     computer.setComputedValue(.box_gen, .horizontal_edges, computed.horizontal_edges);
