@@ -1990,6 +1990,52 @@ pub const BoxShadow = union(enum) {
     },
 };
 
+/// One <filter-function> (CSS Filter Effects 1 §6.1) as computed (§6.2, Chromium
+/// measured): every argument present (an omitted one is its default), an amount as a
+/// number (a percentage / 100; grayscale, invert, opacity and sepia clamped to 1), the
+/// hue rotation in degrees (not normalized), lengths as shadow lengths (absolute against
+/// the list's font basis).
+pub const FilterFunction = union(enum) {
+    blur: ShadowLength,
+    brightness: f32,
+    contrast: f32,
+    drop_shadow: DropShadow,
+    grayscale: f32,
+    hue_rotate: f32,
+    invert: f32,
+    opacity: f32,
+    saturate: f32,
+    sepia: f32,
+
+    /// `drop-shadow(<color>? && <length>{2,3})`: the offsets and a standard deviation
+    /// (not a blur radius); the color `currentcolor` when omitted.
+    pub const DropShadow = struct { color: Color, x: ShadowLength, y: ShadowLength, std_dev: ShadowLength };
+};
+
+/// The functions of a `filter` value, in order, interned by the environment
+/// (`internFilterList`).
+pub const FilterList = struct {
+    functions: []const FilterFunction,
+};
+
+/// `filter` (CSS Filter Effects 1 §5): `none` or a list of filter functions. As
+/// `BoxShadow`, the computed value keeps the font sizes its lengths resolve against.
+/// `<url>` references are not done (rejected at parse: SVG filter elements are not
+/// implemented).
+pub const Filter = union(enum) {
+    none,
+    list: struct {
+        list: *const FilterList,
+        font_size: f32 = 0,
+        root_font_size: f32 = 0,
+        metrics: @import("calc.zig").MetricsRef = .none,
+
+        pub fn basis(l: @This()) FontBasis {
+            return .{ .font_size = l.font_size, .root_font_size = l.root_font_size, .metrics = l.metrics };
+        }
+    },
+};
+
 /// `<paint>` (SVG 2 §13.2: `fill`, `stroke`): `none | <color> | <url> [none |
 /// <color>]? | context-fill | context-stroke`. A color stays as given
 /// (`currentcolor` is resolved where it is used, against the element's `color`).

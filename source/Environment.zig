@@ -105,6 +105,8 @@ float_colors: std.StringHashMapUnmanaged(*const zss.values.types.FloatColor) = .
 color_mixes: std.StringHashMapUnmanaged(*const zss.values.types.ColorMix) = .empty,
 /// Interned `box-shadow` lists (`internShadowList`).
 shadow_lists: std.StringHashMapUnmanaged(*const zss.values.types.ShadowList) = .empty,
+/// Interned `filter` lists (`internFilterList`).
+filter_lists: std.StringHashMapUnmanaged(*const zss.values.types.FilterList) = .empty,
 /// `font-variation-settings` lists (`internVariationList`).
 variation_lists: std.StringHashMapUnmanaged(*const zss.values.types.VariationList) = .empty,
 /// `font-feature-settings` lists (`internFeatureList`).
@@ -387,6 +389,15 @@ pub fn deinit(env: *Environment) void {
             env.allocator.free(entry.key_ptr.*);
         }
         env.shadow_lists.deinit(env.allocator);
+    }
+    {
+        var it = env.filter_lists.iterator();
+        while (it.next()) |entry| {
+            env.allocator.free(entry.value_ptr.*.functions);
+            env.allocator.destroy(entry.value_ptr.*);
+            env.allocator.free(entry.key_ptr.*);
+        }
+        env.filter_lists.deinit(env.allocator);
     }
     {
         var it = env.variation_lists.iterator();
@@ -1133,6 +1144,52 @@ pub fn internQuotes(env: *Environment, value: zss.values.types.QuotePairs) !*con
     errdefer env.allocator.free(pairs);
     const copy = try env.allocator.create(zss.values.types.QuotePairs);
     copy.* = .{ .pairs = pairs };
+    entry.key_ptr.* = owned_key;
+    entry.value_ptr.* = copy;
+    return copy;
+}
+
+/// The environment's copy of the filter list `list` (as `internShadowList`).
+pub fn internFilterList(env: *Environment, list: zss.values.types.FilterList) !*const zss.values.types.FilterList {
+    var key: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer key.deinit(env.allocator);
+    const w = key.writer(env.allocator);
+    const writeLength = struct {
+        fn f(writer: anytype, l: zss.values.types.ShadowLength) !void {
+            try writer.print(" {x}/{x}/{x}", .{ @as(u32, @bitCast(l.px)), @as(u32, @bitCast(l.em)), @as(u32, @bitCast(l.rem)) });
+            if (l.calc) |id| try writer.print("/k{d}", .{@intFromEnum(id)});
+        }
+    }.f;
+    for (list.functions) |function| {
+        try w.print("{s}", .{@tagName(function)});
+        switch (function) {
+            .blur => |l| try writeLength(w, l),
+            .drop_shadow => |d| {
+                switch (d.color) {
+                    .rgba => |v| try w.print(" c{x}", .{v}),
+                    .current_color => try w.writeAll(" cc"),
+                    .transparent => try w.writeAll(" ct"),
+                    .float => |f| try w.print(" cf{x}", .{@intFromPtr(f)}),
+                    .mix => |m| try w.print(" cm{x}", .{@intFromPtr(m)}),
+                }
+                for ([_]zss.values.types.ShadowLength{ d.x, d.y, d.std_dev }) |l| try writeLength(w, l);
+            },
+            inline .brightness, .contrast, .grayscale, .hue_rotate, .invert, .opacity, .saturate, .sepia => |v| try w.print(" {x}", .{@as(u32, @bitCast(v))}),
+        }
+        try w.writeByte(';');
+    }
+    const entry = try env.filter_lists.getOrPut(env.allocator, key.items);
+    if (entry.found_existing) {
+        key.deinit(env.allocator);
+        return entry.value_ptr.*;
+    }
+    errdefer env.filter_lists.removeByPtr(entry.key_ptr);
+    const owned_key = try key.toOwnedSlice(env.allocator);
+    errdefer env.allocator.free(owned_key);
+    const functions = try env.allocator.dupe(zss.values.types.FilterFunction, list.functions);
+    errdefer env.allocator.free(functions);
+    const copy = try env.allocator.create(zss.values.types.FilterList);
+    copy.* = .{ .functions = functions };
     entry.key_ptr.* = owned_key;
     entry.value_ptr.* = copy;
     return copy;

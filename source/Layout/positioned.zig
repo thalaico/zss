@@ -98,7 +98,8 @@ fn visit(
     // §3.2 item 4, §3.4 item 2) make the containing block of fixed-position
     // descendants too.
     const flags = view.items(.intrinsic)[index];
-    const transformed = block_type == .block and (flags.transformed or flags.layout_contained or flags.paint_contained);
+    // So does a filter (CSS Filter Effects 1 §5).
+    const transformed = block_type == .block and (flags.transformed or flags.layout_contained or flags.paint_contained or flags.filtered);
     const positioned = block_type == .block and (out_of_flow or view.items(.creates_absolute_cb)[index] or transformed);
     const child_cb: Cb = if (positioned) blk: {
         const borders = view.items(.borders)[index];

@@ -1398,6 +1398,10 @@ fn writeBlockCosmetic(
         zss.values.transform.transformed(t)
     else
         zss.values.transform.transformed(layout.computer.getSpecifiedValueForNode(.box_gen, .transform, node));
+    // CSS Filter Effects 1 §5: a filter makes the containing block of absolutely
+    // positioned and fixed descendants, unless on the root element.
+    subtree.items(.intrinsic)[index].filtered = node.parent(layout.inputs.env) != null and
+        layout.computer.getSpecifiedValueForNode(.box_gen, .filter, node).filter != .none;
     // CSS Overflow 3 §3.3: the root element's overflow is propagated to the
     // viewport, and when the root's is visible the body element's is
     // instead; the element it is propagated from has a used value of

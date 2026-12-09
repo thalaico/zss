@@ -4451,6 +4451,135 @@ pub fn shadowList(ctx: *Context, declaration_index: Ast.Index, env: *Environment
     return .{ .list = .{ .list = try env.internShadowList(.{ .shadows = shadows.items }), .metrics = metrics } };
 }
 
+/// `none | <filter-value-list>` (CSS Filter Effects 1 §5) up to the end of the value:
+/// `.none`, an interned list, or null when it is not valid. `<url>` is not done: a list
+/// with one is rejected (SVG filter elements are not implemented).
+pub fn filter(ctx: *Context, env: *Environment) !?types.Filter {
+    if (keyword(ctx, bool, &.{.{ "none", true }}) != null) return if (ctx.empty()) .none else null;
+    const Name = std.meta.Tag(types.FilterFunction);
+    var functions: std.ArrayListUnmanaged(types.FilterFunction) = .empty;
+    defer functions.deinit(env.allocator);
+    while (ctx.next()) |item| {
+        if (item.tag != .function) return null;
+        const name = ctx.source_code.mapIdentifierValue(item.index.location(ctx.ast), Name, &.{
+            .{ "blur", .blur },           .{ "brightness", .brightness }, .{ "contrast", .contrast },
+            .{ "drop-shadow", .drop_shadow }, .{ "grayscale", .grayscale }, .{ "hue-rotate", .hue_rotate },
+            .{ "invert", .invert },       .{ "opacity", .opacity },       .{ "saturate", .saturate },
+            .{ "sepia", .sepia },
+        }) orelse return null;
+        const state = ctx.enterSequence(item.index);
+        const f = filterArguments(ctx, name);
+        ctx.resetState(state);
+        try functions.append(env.allocator, f orelse return null);
+    }
+    if (functions.items.len == 0) return null;
+    var metrics: zss.values.calc.MetricsRef = .none;
+    for (functions.items) |f| {
+        var buf: [3]types.ShadowLength = undefined;
+        const lengths: []const types.ShadowLength = switch (f) {
+            .blur => |l| blk: {
+                buf[0] = l;
+                break :blk buf[0..1];
+            },
+            .drop_shadow => |d| blk: {
+                buf = .{ d.x, d.y, d.std_dev };
+                break :blk &buf;
+            },
+            else => &.{},
+        };
+        for (lengths) |l| if (l.calc) |id| if (env.calc.hasMetrics(id)) {
+            metrics = .pending;
+        };
+    }
+    return .{ .list = .{ .list = try env.internFilterList(.{ .functions = functions.items }), .metrics = metrics } };
+}
+
+/// Whether a literal shadow length (not a math function) is negative: invalid where the
+/// grammar asks for a non-negative one; a math function's is clamped where it is used
+/// (CSS Values 4 §10.12).
+fn negativeLiteralLength(ctx: *Context, l: anytype) bool {
+    if (l.math) return false;
+    if (l.value.calc) |id| {
+        const env = ctx.env orelse return false;
+        const linear = env.calc.linearOf(id) orelse return false;
+        return std.mem.min(f32, &linear.metric) < 0;
+    }
+    return l.value.resolvePx(1, 1) < 0;
+}
+
+/// The arguments of one filter function (§6.1), the whole sequence. Amounts: a
+/// <number-percentage>, negative invalid (a math function's clamped to 0); hue-rotate an
+/// <angle> or a literal 0; blur a non-negative <length> (no percentage).
+fn filterArguments(ctx: *Context, name: std.meta.Tag(types.FilterFunction)) ?types.FilterFunction {
+    switch (name) {
+        .blur => {
+            if (ctx.empty()) return .{ .blur = .{} };
+            const l = shadowLength(ctx) orelse return null;
+            if (!ctx.empty() or negativeLiteralLength(ctx, l)) return null;
+            return .{ .blur = l.value };
+        },
+        .drop_shadow => {
+            var color_value: ?types.Color = null;
+            var lengths: [3]types.ShadowLength = .{ .{}, .{}, .{} };
+            var count: usize = 0;
+            while (!ctx.empty()) {
+                if (count == 0) if (shadowLength(ctx)) |first| {
+                    lengths[0] = first.value;
+                    count = 1;
+                    while (count < 3) : (count += 1) {
+                        const next = shadowLength(ctx) orelse break;
+                        if (count == 2 and negativeLiteralLength(ctx, next)) return null;
+                        lengths[count] = next.value;
+                    }
+                    if (count < 2) return null;
+                    continue;
+                };
+                if (color_value == null) if (color(ctx)) |v| {
+                    color_value = v;
+                    continue;
+                };
+                return null;
+            }
+            if (count == 0) return null;
+            return .{ .drop_shadow = .{ .color = color_value orelse .current_color, .x = lengths[0], .y = lengths[1], .std_dev = lengths[2] } };
+        },
+        .hue_rotate => {
+            if (ctx.empty()) return .{ .hue_rotate = 0 };
+            const first = ctx.next() orelse return null;
+            const literal = first.tag != .function;
+            ctx.resetPoint(first.index);
+            const ch = channel(ctx) orelse return null;
+            if (!ctx.empty()) return null;
+            return switch (ch) {
+                .degrees => |d| .{ .hue_rotate = @floatCast(d) },
+                // `<zero>`: the unit may be omitted from a literal zero.
+                .number => |n| if (literal and n == 0) .{ .hue_rotate = 0 } else null,
+                .percentage, .none => null,
+            };
+        },
+        inline .brightness, .contrast, .grayscale, .invert, .opacity, .saturate, .sepia => |tag| {
+            const clamped = tag == .grayscale or tag == .invert or tag == .opacity or tag == .sepia;
+            if (ctx.empty()) return @unionInit(types.FilterFunction, @tagName(tag), 1);
+            const first = ctx.next() orelse return null;
+            const math = first.tag == .function;
+            ctx.resetPoint(first.index);
+            const ch = channel(ctx) orelse return null;
+            if (!ctx.empty()) return null;
+            var v: f64 = switch (ch) {
+                .number => |n| n,
+                .percentage => |p| p / 100,
+                .degrees, .none => return null,
+            };
+            if (v < 0) {
+                if (!math) return null;
+                v = 0;
+            }
+            if (clamped) v = @min(v, 1);
+            return @unionInit(types.FilterFunction, @tagName(tag), @floatCast(v));
+        },
+    }
+}
+
 const identity16 = [16]f32{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
 
 /// `none | <transform-list>` (Transforms 1 §3) up to the end of the value: `.none`,

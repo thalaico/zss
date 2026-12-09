@@ -3631,6 +3631,14 @@ pub fn @"object-position"(ctx: *Context, declaration_index: Ast.Index) ?ReturnTy
     return .{ .object = .{ .position_x = .{ .declared = value.x }, .position_y = .{ .declared = value.y } } };
 }
 
+/// CSS Filter Effects 1 §5 `filter` (`values.parse.filter`).
+pub fn filter(ctx: *Context, declaration_index: Ast.Index, env: *Environment) !?ReturnType(.filter) {
+    ctx.initDecl(declaration_index);
+    const value = (try values.parse.filter(ctx, env)) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .filter = .{ .filter = .{ .declared = value } } };
+}
+
 /// CSS Masking 1 §5.1 `clip-path` (`values.parse.clipPath`).
 pub fn @"clip-path"(ctx: *Context, declaration_index: Ast.Index, env: *Environment) !?ReturnType(.@"clip-path") {
     ctx.initDecl(declaration_index);

@@ -43,6 +43,7 @@ pub const Tag = enum {
     text_shadow,
     object,
     clip_path,
+    filter,
 
     fn Value(comptime tag: Tag) type {
         return switch (tag) {
@@ -75,6 +76,7 @@ pub const Tag = enum {
             .text_shadow => TextShadow,
             .object => Object,
             .clip_path => ClipPath,
+            .filter => Filter,
         };
     }
 
@@ -107,6 +109,7 @@ pub const Tag = enum {
             .outline,
             .object,
             .clip_path,
+            .filter,
             => .not_inherited,
 
             .color,
@@ -147,6 +150,7 @@ pub const Tag = enum {
             .text_shadow,
             .object,
             .clip_path,
+            .filter,
             => .single,
 
             .background_clip,
@@ -814,6 +818,18 @@ pub const ClipPath = struct {
 
     pub const initial_values = ClipPath{
         .clip_path = .none,
+    };
+};
+
+/// CSS Filter Effects 1 §5 (not inherited). A group of its own: a change of it is a
+/// layout change for `cascade.classifyChange` (a filtered box is a containing block of
+/// absolutely positioned and fixed descendants).
+/// filter -> filter
+pub const Filter = struct {
+    filter: types.Filter,
+
+    pub const initial_values = Filter{
+        .filter = .none,
     };
 };
 

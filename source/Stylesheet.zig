@@ -1270,27 +1270,35 @@ pub fn supportsPropertyValue(allocator: Allocator, env: *Environment, property: 
         if (first != .token_ident) return false;
         if ((tokenizer.next() catch return false) != null) return false;
     }
-    // The value: balanced, with no `;` and no `{}` block outside a function
-    // or block (they would end or nest the declaration).
+    // The value: with no `;` and no `{}` block outside a function or block (they
+    // would end or nest the declaration). It is parsed as a list of component values
+    // (CSS Syntax 3 §5.3.10), where the end of the input closes the functions and
+    // blocks still open: their closers are appended, innermost first, so that the
+    // block the value is wrapped in is not taken into them.
+    var closers: std.ArrayListUnmanaged(u8) = .empty;
+    defer closers.deinit(allocator);
     {
         const source = SourceCode.init(value) catch return false;
         var tokenizer = zss.syntax.Tokenizer.init(source);
-        var depth: usize = 0;
         while (tokenizer.next() catch return false) |next| {
             const token, _ = next;
             switch (token) {
-                .token_left_paren, .token_left_square, .token_function => depth += 1,
+                .token_left_paren, .token_function => try closers.append(allocator, ')'),
+                .token_left_square => try closers.append(allocator, ']'),
+                // A closer that does not end the innermost block is a token of it.
                 .token_right_paren, .token_right_square => {
-                    if (depth == 0) return false;
-                    depth -= 1;
+                    const want: u8 = if (token == .token_right_paren) ')' else ']';
+                    if (closers.items.len == 0) return false;
+                    if (closers.items[closers.items.len - 1] == want) _ = closers.pop();
                 },
                 .token_left_curly, .token_right_curly => return false,
-                .token_semicolon => if (depth == 0) return false,
+                .token_semicolon => if (closers.items.len == 0) return false,
                 else => {},
             }
         }
     }
-    const declaration = try std.fmt.allocPrint(allocator, "{s}:{s}", .{ property, value });
+    std.mem.reverse(u8, closers.items);
+    const declaration = try std.fmt.allocPrint(allocator, "{s}:{s}{s}", .{ property, value, closers.items });
     defer allocator.free(declaration);
     return declarationParses(allocator, env, declaration, .normal);
 }

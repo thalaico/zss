@@ -102,6 +102,9 @@ const BoxGenComputedValues = struct {
     /// CSS Images 3 §5.5, §5.6 (read by the painter and getComputedStyle).
     object: ?ComputedValues(.object) = null,
     clip_path: ?ComputedValues(.clip_path) = null,
+    /// CSS Filter Effects 1 §5 (read by the painter, `paint_order`, box generation and
+    /// getComputedStyle).
+    filter: ?ComputedValues(.filter) = null,
 };
 
 const Current = struct {
@@ -256,6 +259,8 @@ pub fn refreshPaintValues(sc: *StyleComputer, comptime stage: Stage, node: NodeI
     entry.mask = sc.getSpecifiedValueForElement(stage, .mask, node, cascaded);
     entry.object = sc.getSpecifiedValueForElement(stage, .object, node, cascaded);
     entry.clip_path = computeClipPath(sc.getSpecifiedValueForElement(stage, .clip_path, node, cascaded), sc.fontBasisForNode(stage, node));
+    const filter = sc.getSpecifiedValueForElement(stage, .filter, node, cascaded);
+    entry.filter = computeFilter(filter, sc.filterBasis(stage, node, entry.font, filter.filter));
     const font_px: f32 = if (entry.font) |f| f.font_size.px_val() else 16;
     const box_shadow = sc.getSpecifiedValueForElement(stage, .box_shadow, node, cascaded);
     entry.box_shadow = computeBoxShadow(box_shadow, sc.shadowBasis(stage, node, entry.font, box_shadow.box_shadow));
@@ -411,6 +416,7 @@ fn completeComputedValues(sc: *StyleComputer, comptime stage: Stage) void {
     // As a mask's position, the object position is resolved by the painter.
     if (cur.object == null) cur.object = sc.getSpecifiedValue(stage, .object);
     if (cur.clip_path == null) cur.clip_path = computeClipPath(sc.getSpecifiedValue(stage, .clip_path), basis);
+    if (cur.filter == null) cur.filter = computeFilter(sc.getSpecifiedValue(stage, .filter), basis);
     if (cur.box_shadow == null) cur.box_shadow = computeBoxShadow(sc.getSpecifiedValue(stage, .box_shadow), basis);
     if (cur.svg_paint == null) cur.svg_paint = computeSvgPaint(sc.getSpecifiedValue(stage, .svg_paint), font_px, root_px);
     if (cur.text_decoration == null) cur.text_decoration = computeTextDecoration(sc.getSpecifiedValue(stage, .text_decoration), .of(font_px, root_px));
@@ -473,6 +479,33 @@ pub fn computeBoxShadow(specified: SpecifiedValues(.box_shadow), basis: types.Fo
         },
     }
     return v;
+}
+
+/// CSS Filter Effects 1 §6.2: lengths made absolute (as `computeBoxShadow`: the list
+/// records the font basis); a `drop-shadow()` color stays (`currentcolor` is the
+/// element's color where it is read).
+pub fn computeFilter(specified: SpecifiedValues(.filter), basis: types.FontBasis) ComputedValues(.filter) {
+    var v = specified;
+    switch (v.filter) {
+        .none => {},
+        .list => |*l| {
+            l.font_size = basis.font_size;
+            l.root_font_size = basis.root_font_size;
+            if (l.metrics == .pending) l.metrics = basis.metrics;
+        },
+    }
+    return v;
+}
+
+/// What a filter list resolves against (as `shadowBasis`).
+fn filterBasis(sc: *const StyleComputer, comptime stage: Stage, node: NodeId, font: ?ComputedValues(.font), filter: types.Filter) types.FontBasis {
+    const root_px = rootFontSizePx(stage, sc, node);
+    const f = font orelse return .of(16, root_px);
+    const pending = switch (filter) {
+        .none => false,
+        .list => |l| l.metrics == .pending,
+    };
+    return if (pending) sc.fontBasisOf(stage, node, f) else .of(f.font_size.px_val(), root_px);
 }
 
 /// What a shadow list resolves against: the element's metrics record is made only
@@ -1171,6 +1204,7 @@ fn specifiedToComputed(comptime stage: Stage, comptime group: groups.Tag, specif
         },
         .transform => return computeTransform(specified, sc.fontBasisForNode(stage, node)),
         .clip_path => return computeClipPath(specified, sc.fontBasisForNode(stage, node)),
+        .filter => return computeFilter(specified, sc.fontBasisForNode(stage, node)),
         .box_shadow => return computeBoxShadow(specified, sc.fontBasisForNode(stage, node)),
         .svg_paint => return computeSvgPaint(specified, sc.resolvedFontSizePxForNode(stage, node), rootFontSizePx(stage, sc, node)),
         .text_decoration => return computeTextDecoration(specified, .of(sc.resolvedFontSizePxForNode(stage, node), rootFontSizePx(stage, sc, node))),

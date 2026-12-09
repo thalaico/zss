@@ -536,6 +536,11 @@ pub const IntrinsicFlags = struct {
         /// overflow clip edge (the host), the containing block of absolutely
         /// positioned and fixed-position descendants, a stacking context.
         paint_contained: bool = false,
+        /// A `filter` other than `none` on an element other than the root (CSS Filter
+        /// Effects 1 §5): the containing block of absolutely positioned and
+        /// fixed-position descendants, and a stacking context — nothing else of
+        /// containment (it keeps its baseline).
+        filtered: bool = false,
         /// The explicit intrinsic inner size of a size-contained box (CSS Sizing 4
         /// §5.2 `contain-intrinsic-*`), in layout units; -1: none. Width applies with
         /// size containment on the inline axis, height with it on both.
