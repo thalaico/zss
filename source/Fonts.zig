@@ -1253,13 +1253,18 @@ pub const DesignMetrics = struct {
 };
 
 /// Per-font character widths at a given size, as Blink reads them for text
-/// control sizing (`SimpleFontData::PlatformInit`): the OS/2 table's
-/// `xAvgCharWidth` (the advance of "0" when the table is missing or zero —
-/// Blink's "invalid average char width" fallback) and the face bounding
-/// box's width, each rounded to whole pixels.
+/// control sizing (`layout_text_control.cc GetAvgCharWidth`, `HasValidAvgCharWidth`):
+/// - `avg`: the OS/2 table's `xAvgCharWidth` at the size, rounded only when its
+///   fractional part is at least .5 (`std::max(width, roundf(width))`);
+/// - `max`: the face bounding box's width rounded to whole pixels, the `+ max − avg`
+///   term of a single-line control.
+/// Both are null when the average is not valid — Blink's heuristic: it exceeds 1.7 ×
+/// the advance of "0" (a font whose average is a CJK full width), or the face has no
+/// OS/2 average (not measured: no such face on the host) —: the caller then takes the
+/// shaped width of "0" as the average and no max term.
 pub const CharWidthMetrics = struct {
-    avg: f32,
-    max: f32,
+    avg: ?f32,
+    max: ?f32,
 };
 
 // FreeType's SFNT table access (freetype/tttables.h), declared here because
@@ -1538,10 +1543,14 @@ fn overriddenMetrics(face: FT_Face, font_size_px: f32, metrics: LineMetrics) Lin
     return m;
 }
 
-pub fn getCharWidthMetrics(fonts: *const Fonts, handle: Handle, font_size_px: f32) CharWidthMetrics {
-    const entry = fonts.entryFor(handle) orelse return .{ .avg = 0, .max = 0 };
-    const face = entry.ft_face;
-    if (face.*.units_per_EM == 0) return .{ .avg = 0, .max = 0 };
+/// Of the primary font's face for `weight` / `style` (Blink's `PrimaryFont`: a bold
+/// control reads the bold face's table — measured, Liberation Sans Bold 16px 219 vs 207).
+pub fn getCharWidthMetrics(fonts: *const Fonts, handle: Handle, weight: types.FontWeight, style: types.FontStyle, font_size_px: f32) CharWidthMetrics {
+    const invalid: CharWidthMetrics = .{ .avg = null, .max = null };
+    const entry = fonts.entryFor(handle) orelse return invalid;
+    const variant = fonts.variantOf(entry, handle, weight, style);
+    const face = variant.ft_face;
+    if (face.*.units_per_EM == 0) return invalid;
     const scale = font_size_px / @as(f32, @floatFromInt(face.*.units_per_EM));
 
     var avg_units: i32 = 0;
@@ -1549,15 +1558,18 @@ pub fn getCharWidthMetrics(fonts: *const Fonts, handle: Handle, font_size_px: f3
         const os2: *const TT_OS2_Head = @ptrCast(@alignCast(os2_ptr));
         avg_units = os2.xAvgCharWidth;
     }
-    if (avg_units <= 0) {
-        const zero_index = hb.FT_Get_Char_Index(face, '0');
-        if (zero_index != 0 and hb.FT_Load_Glyph(face, zero_index, hb.FT_LOAD_NO_SCALE) == 0) {
-            avg_units = @intCast(face.*.glyph.*.advance.x);
-        }
-    }
+    if (avg_units <= 0) return invalid;
+    // Blink's `FontMetrics::ZeroWidth`: the glyph advance of "0" (`hmtx`, from the
+    // parent font in font units), not shaped.
+    const zero_index = hb.FT_Get_Char_Index(face, '0');
+    if (zero_index != 0) if (hb.hb_font_get_parent(variant.hb_font)) |parent| {
+        const zero_units = hb.hb_font_get_glyph_h_advance(parent, zero_index);
+        if (@as(f32, @floatFromInt(avg_units)) > @as(f32, @floatFromInt(zero_units)) * 1.7) return invalid;
+    };
+    const avg = @as(f32, @floatFromInt(avg_units)) * scale;
     const max_units: i32 = @intCast(@max(0, face.*.bbox.xMax - face.*.bbox.xMin));
     return .{
-        .avg = @round(@as(f32, @floatFromInt(avg_units)) * scale),
+        .avg = @max(avg, @round(avg)),
         .max = @round(@as(f32, @floatFromInt(max_units)) * scale),
     };
 }

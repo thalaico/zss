@@ -5,10 +5,11 @@
 //! `LayoutTextControlMultiLine`, `LayoutMenuList`), checked against headless
 //! Chromium's `getBoundingClientRect` on the host's font stack:
 //!
-//! - text entry `<input>`: content width = ceil(avg × size) + (max − avg),
-//!   where avg is the font's rounded average character width (OS/2
-//!   `xAvgCharWidth`, or the width of "0" when the table is missing) and max
-//!   the rounded width of its bounding box; `size` defaults to 20. Content
+//! - text entry `<input>`: content width = ceil(avg × size + max − avg), where
+//!   avg is the font's average character width (OS/2 `xAvgCharWidth`, rounded
+//!   only up: `max(w, roundf(w))`) and max the rounded width of its bounding box;
+//!   for an invalid average (`Fonts.CharWidthMetrics`) avg is the width of "0" and
+//!   the max term is dropped; `size` defaults to 20. Content
 //!   height = the font's normal line height.
 //! - `<textarea>`: content width = ceil(avg × cols) + the scrollbar
 //!   reservation, height = rows × line height (cols 20, rows 2 by default).
@@ -41,8 +42,9 @@ const solve = @import("./solve.zig");
 const flow = @import("./flow.zig");
 
 /// Chromium reserves its non-overlay vertical scrollbar in a textarea's
-/// intrinsic width (measured: 16px at 100% zoom on Linux).
-const textarea_scrollbar_reserve_px: f32 = 16;
+/// intrinsic width (measured: 15px at 100% zoom on Linux; ceil(avg × cols) + 15 for
+/// every face and size tried, s128 — 16 compensated for the average rounded down).
+const textarea_scrollbar_reserve_px: f32 = 15;
 /// Chromium's menulist arrow + inner padding beyond the widest option.
 const select_arrow_area_px: f32 = 20;
 /// Chromium's menulist inner block padding (1px above and below the text).
@@ -273,20 +275,32 @@ pub fn applyIntrinsicSizes(layout: *Layout, node: NodeId, sizes: *BlockUsedSizes
     const font_size_px = font.size_px;
     const fonts = layout.inputs.fonts;
     const handle = font.handle;
-    const chars = fonts.getCharWidthMetrics(handle, font_size_px);
+    const chars = fonts.getCharWidthMetrics(handle, font_props.font_weight, font_props.font_style, font_size_px);
+    // An invalid average: the shaped width of "0" (Blink `ComputeTextWidth`; Noto Serif
+    // CJK JP's "0" is 557 units in `hmtx`, 550 shaped — Chromium's 8.8 px at 16 px).
+    const avg: f32 = chars.avg orelse blk: {
+        if (kind != .text_input and kind != .textarea) break :blk 0;
+        fonts.setFontSizeVariant(handle, font_props.font_weight, font_props.font_style, font_size_px);
+        const hb_font = fonts.getVariant(handle, font_props.font_weight, font_props.font_style) orelse break :blk 0;
+        break :blk textAdvancePx(hb_font, "0");
+    };
 
     var width_px: f32 = 0;
     var height_px: f32 = 0;
     switch (kind) {
         .text_input => {
             const size = attributeInteger(env, node, "size", default_input_size);
-            width_px = @ceil(chars.avg * @as(f32, @floatFromInt(size))) + (chars.max - chars.avg);
+            // Blink: avg × size, plus (max − avg) when the average is valid, the sum
+            // rounded up to a whole pixel (measured: Liberation Sans 16px, size=8 is 95,
+            // 8 × 9.2734 + 30 − 9.2734 = 94.91; ceiling the product first gives 96).
+            const n: f32 = @floatFromInt(size);
+            width_px = @ceil(avg * n + if (chars.max) |m| m - avg else 0);
             height_px = textLineHeightPx(layout, node, font);
         },
         .textarea => {
             const cols = attributeInteger(env, node, "cols", default_textarea_cols);
             const rows = attributeInteger(env, node, "rows", default_textarea_rows);
-            width_px = @ceil(chars.avg * @as(f32, @floatFromInt(cols))) + textarea_scrollbar_reserve_px;
+            width_px = @ceil(avg * @as(f32, @floatFromInt(cols))) + textarea_scrollbar_reserve_px;
             // Each row is a line of the used line-height, with no minimum
             // (measured: `line-height: 5px` makes two rows 10px).
             height_px = usedLineHeightPx(layout, node, font) * @as(f32, @floatFromInt(rows));
