@@ -392,15 +392,25 @@ var shared_tables: std.AutoHashMapUnmanaged(FontIdentity, *AdvanceTable) = .empt
 const max_shared_tables = 128;
 
 /// The process's advance table for the font `face` was opened from, if the face
-/// reads its file from memory (every web font does) and there is room for one.
+/// reads its file from memory (every web font does, and FreeType maps a font file
+/// into memory) and there is room for one.
+///
+/// A font in memory is named by its bytes; a font file by its path (and length): its
+/// bytes are a mapping of the file, and hashing them read the whole file into the
+/// process — NotoSansCJK-Regular.ttc, the fallback for a few Chinese characters on
+/// example.com, cost 18.6 MB PSS for the hash alone where shaping and drawing them
+/// touch 3.3 MB (s127, measured).
 fn sharedAdvanceTable(face: hb.FT_Face, hinting: Hinting) ?*AdvanceTable {
     const stream = face.*.stream orelse return null;
     const base = stream.*.base orelse return null;
     const len: usize = @intCast(stream.*.size);
     if (len == 0) return null;
-    const bytes = base[0..len];
+    // FT_Stream_Open sets the path and a close function; FT_Stream_OpenMemory neither.
+    const path: ?[*:0]const u8 = if (stream.*.close != null) @ptrCast(stream.*.pathname.pointer) else null;
+    const bytes = if (path) |p| std.mem.span(p) else base[0..len];
+    const seed: u64 = if (path != null) 0x66696c65 else 0; // a path never names the bytes of a font in memory
     const identity: FontIdentity = .{
-        .hash = .{ std.hash.Wyhash.hash(0, bytes), std.hash.Wyhash.hash(0x9e3779b97f4a7c15, bytes) },
+        .hash = .{ std.hash.Wyhash.hash(seed, bytes), std.hash.Wyhash.hash(seed ^ 0x9e3779b97f4a7c15, bytes) },
         .len = len,
         .face_index = face.*.face_index,
         .hinting = hinting,
