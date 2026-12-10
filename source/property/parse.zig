@@ -909,6 +909,14 @@ pub fn @"mix-blend-mode"(ctx: *Context, declaration_index: Ast.Index) ?ReturnTyp
     return .{ .box_style = .{ .mix_blend_mode = .{ .declared = value } } };
 }
 
+/// `text-overflow: clip | ellipsis` (CSS Overflow 3 §6.1).
+pub fn @"text-overflow"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"text-overflow") {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.textOverflow(ctx) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .box_style = .{ .text_overflow = .{ .declared = value } } };
+}
+
 pub fn isolation(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.isolation) {
     ctx.initDecl(declaration_index);
     const value = values.parse.isolation(ctx) orelse return null;

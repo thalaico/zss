@@ -445,6 +445,10 @@ pub const BoxStyle = struct {
     content_visibility: types.ContentVisibility,
     /// CSS Compositing 1 §3.2 (not inherited): `isolate` makes a stacking context.
     isolation: types.Isolation,
+    /// CSS Overflow 3 §6.1 (not inherited): applied by the painter to the lines of a
+    /// block container whose `overflow-x` is not `visible` (`InlineFormattingContext.
+    /// text_overflow_ellipsis`).
+    text_overflow: types.TextOverflow,
     /// CSS Will Change 1 (not inherited): the names as written and what they make the
     /// element (`types.WillChange`).
     will_change: types.WillChange,
@@ -498,6 +502,7 @@ pub const BoxStyle = struct {
         .container_name = .none,
         .content_visibility = .visible,
         .isolation = .auto,
+        .text_overflow = .clip,
         .will_change = .{},
         .mix_blend_mode = .normal,
         .scrollbar_gutter = .{},

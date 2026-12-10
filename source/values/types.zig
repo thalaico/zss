@@ -173,6 +173,10 @@ pub const BoxSizing = enum {
 /// and so a stacking context.
 pub const Isolation = enum { auto, isolate };
 
+/// `text-overflow` (CSS Overflow 3 §6.1, = CSS UI 3 §5.2): `clip | ellipsis`, one value,
+/// as Chromium (Overflow 4's `<string>`, `fade` and the two-value form are rejected).
+pub const TextOverflow = enum { clip, ellipsis };
+
 /// `mix-blend-mode` (CSS Compositing 1 §3.4.1, `<blend-mode>`; Compositing 2 adds
 /// `plus-lighter`): a value other than `normal` makes a stacking context whose group is
 /// blended with the content of the stacking context it belongs to.

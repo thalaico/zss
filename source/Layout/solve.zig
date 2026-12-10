@@ -197,6 +197,7 @@ pub fn boxStyle(specified_in: SpecifiedValues(.box_style), comptime is_root: zss
         .container_name = specified.container_name,
         .content_visibility = specified.content_visibility,
         .isolation = specified.isolation,
+        .text_overflow = specified.text_overflow,
         .will_change = specified.will_change,
         .mix_blend_mode = specified.mix_blend_mode,
         .scrollbar_gutter = specified.scrollbar_gutter,

@@ -96,8 +96,27 @@ pub fn beginMode(box_gen: *BoxGen, size_mode: SizeMode, containing_block_size: C
                 _, const used_color = solve.colorProperty(color_specified);
                 ifc.font_color = used_color;
             }
+            if (bgc.box_style) |box_style| ifc.text_overflow_ellipsis = box_style.text_overflow == .ellipsis and box_style.overflow_x != .visible;
+            if (ifc.text_overflow_ellipsis) if (bgc.font) |font| {
+                ifc.ellipsis = ellipsisOf(layout, font);
+            };
         }
     }
+}
+
+/// U+2026 in `font` (the block container's): the first face of its font chain that has
+/// it (CSS Fonts 4 §5.3, the system fallback last).
+fn ellipsisOf(layout: *Layout, font: zss.values.groups.Tag.ComputedValues(.font)) ?Ifc.Ellipsis {
+    const fonts = layout.inputs.fonts;
+    const handle: Fonts.Handle = switch (font.font) {
+        .default => fonts.queryFamily(font.font_family),
+        .none => return null,
+    };
+    const chain = layout.computer.env.fontChain(font.font_chain);
+    const choice = fonts.faceFor(chain, handle, font.font_weight, font.font_style, 0x2026, 0) orelse return null;
+    var glyph: hb.hb_codepoint_t = 0;
+    if (hb.hb_font_get_nominal_glyph(choice.hb_font, 0x2026, &glyph) == 0) return null;
+    return .{ .ft_face = choice.ft_face, .glyph = glyph, .font_size = font.font_size.px_val() };
 }
 
 fn endMode(box_gen: *BoxGen) !Result {

@@ -1783,6 +1783,13 @@ pub fn blendMode(ctx: *Context) ?types.BlendMode {
     });
 }
 
+pub fn textOverflow(ctx: *Context) ?types.TextOverflow {
+    return keyword(ctx, types.TextOverflow, &.{
+        .{ "clip", .clip },
+        .{ "ellipsis", .ellipsis },
+    });
+}
+
 pub fn isolation(ctx: *Context) ?types.Isolation {
     return keyword(ctx, types.Isolation, &.{
         .{ "auto", .auto },

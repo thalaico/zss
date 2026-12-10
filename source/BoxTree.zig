@@ -854,6 +854,15 @@ pub const InlineFormattingContext = struct {
     /// has it and content follows it (CSS Overflow 4 §5.1.1, `Layout/line_clamp.zig`):
     /// the host paints Blink's ellipsis at its end. Null: none.
     clamp_line: ?u32 = null,
+    /// Its block container (the element: an anonymous block takes its container's
+    /// value, CSS Overflow 4 §4.1) has `text-overflow: ellipsis` and an `overflow-x`
+    /// other than `visible` (CSS Overflow 3 §6.1): the host paints an ellipsis at the end
+    /// of each line whose content overflows the line box. Rendering only.
+    text_overflow_ellipsis: bool = false,
+    /// The ellipsis of `text_overflow_ellipsis`: U+2026 in the block container's font
+    /// (CSS UI 3 §5.2 "ellipsing details"; Blink: the line's style), from the first face
+    /// of its font chain that has it. Null: no face has it (nothing is drawn).
+    ellipsis: ?Ellipsis = null,
     /// The glyphs include inline-block glyphs (`Special.Kind.InlineBlock`).
     has_inline_blocks: bool = false,
     /// Some special glyph is the static position of an out-of-flow box
@@ -1036,6 +1045,12 @@ pub const InlineFormattingContext = struct {
     pub const MarginsInline = struct {
         start: math.Unit = 0,
         end: math.Unit = 0,
+    };
+
+    pub const Ellipsis = struct {
+        ft_face: zss.Fonts.FT_Face,
+        glyph: u32,
+        font_size: f32,
     };
 
     pub const LineBox = struct {
