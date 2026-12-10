@@ -1535,6 +1535,15 @@ pub fn setContentAlignment(computer: *const StyleComputer, flags: *BoxTree.Subtr
         flags.align_content_overflow = .none;
         return;
     }
+    // A single-line text control centres its line in its content box, overflowing
+    // it on both sides when the box is shorter (HTML §15.5.14 leaves the rendering to
+    // the UA; Chromium measured: Blink centres the inner editor — a 40px input puts a
+    // 16px line 11px down, a 14px one with a 19px line 3.5px above its content box).
+    if (form_controls.isTextInput(env, computer.current.node) and env.pseudoLink(computer.current.node) == null) {
+        flags.align_content = .center;
+        flags.align_content_overflow = .unsafe;
+        return;
+    }
     flags.align_content = box_style.align_content;
     flags.align_content_overflow = box_style.align_content_overflow;
 }

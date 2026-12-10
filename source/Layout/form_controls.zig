@@ -344,6 +344,11 @@ pub fn isToggle(env: *const Environment, node: NodeId) bool {
     return kindOf(env, node) == .toggle;
 }
 
+/// An `<input>` with a single-line text entry widget (HTML §15.5.14).
+pub fn isTextInput(env: *const Environment, node: NodeId) bool {
+    return kindOf(env, node) == .text_input;
+}
+
 fn kindOf(env: *const Environment, node: NodeId) ?Kind {
     if (env.nodeTagEql(node, "textarea")) return .textarea;
     if (env.nodeTagEql(node, "select")) return if (zss.select.isDropDown(env, node)) .select else .list_box;
