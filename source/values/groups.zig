@@ -45,6 +45,7 @@ pub const Tag = enum {
     clip_path,
     filter,
     transition,
+    svg_stop,
 
     pub fn Value(comptime tag: Tag) type {
         return switch (tag) {
@@ -79,6 +80,7 @@ pub const Tag = enum {
             .clip_path => ClipPath,
             .filter => Filter,
             .transition => Transition,
+            .svg_stop => SvgStop,
         };
     }
 
@@ -113,6 +115,7 @@ pub const Tag = enum {
             .clip_path,
             .filter,
             .transition,
+            .svg_stop,
             => .not_inherited,
 
             .color,
@@ -155,6 +158,7 @@ pub const Tag = enum {
             .clip_path,
             .filter,
             .transition,
+            .svg_stop,
             => .single,
 
             .background_clip,
@@ -956,6 +960,19 @@ pub const Object = struct {
         .fit = .fill,
         .position_x = .{ .side = .start, .offset = .{ .percentage = .{ .number = 50 } } },
         .position_y = .{ .side = .start, .offset = .{ .percentage = .{ .number = 50 } } },
+    };
+};
+
+/// A gradient stop's color and opacity (SVG 2 Pservers §6.4 "stop-color", "stop-opacity"),
+/// neither inherited. The color is kept as given (`currentcolor` is resolved where it is
+/// used, against the stop's `color`); the opacity is clamped to [0, 1] when parsed.
+pub const SvgStop = struct {
+    stop_color: types.Color,
+    stop_opacity: f32,
+
+    pub const initial_values = SvgStop{
+        .stop_color = .black,
+        .stop_opacity = 1,
     };
 };
 

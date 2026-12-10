@@ -101,6 +101,8 @@ const BoxGenComputedValues = struct {
     mask: ?ComputedValues(.mask) = null,
     /// CSS Images 3 §5.5, §5.6 (read by the painter and getComputedStyle).
     object: ?ComputedValues(.object) = null,
+    /// SVG 2 Pservers §6.4 (read by the SVG writer and getComputedStyle).
+    svg_stop: ?ComputedValues(.svg_stop) = null,
     clip_path: ?ComputedValues(.clip_path) = null,
     /// CSS Filter Effects 1 §5 (read by the painter, `paint_order`, box generation and
     /// getComputedStyle).
@@ -258,6 +260,7 @@ pub fn refreshPaintValues(sc: *StyleComputer, comptime stage: Stage, node: NodeI
     entry.opacity = sc.getSpecifiedValueForElement(stage, .opacity, node, cascaded);
     entry.mask = sc.getSpecifiedValueForElement(stage, .mask, node, cascaded);
     entry.object = sc.getSpecifiedValueForElement(stage, .object, node, cascaded);
+    entry.svg_stop = sc.getSpecifiedValueForElement(stage, .svg_stop, node, cascaded);
     entry.clip_path = computeClipPath(sc.getSpecifiedValueForElement(stage, .clip_path, node, cascaded), sc.fontBasisForNode(stage, node));
     const filter = sc.getSpecifiedValueForElement(stage, .filter, node, cascaded);
     entry.filter = computeFilter(filter, sc.filterBasis(stage, node, entry.font, filter.filter));
@@ -415,6 +418,7 @@ fn completeComputedValues(sc: *StyleComputer, comptime stage: Stage) void {
     if (cur.mask == null) cur.mask = sc.getSpecifiedValue(stage, .mask);
     // As a mask's position, the object position is resolved by the painter.
     if (cur.object == null) cur.object = sc.getSpecifiedValue(stage, .object);
+    if (cur.svg_stop == null) cur.svg_stop = sc.getSpecifiedValue(stage, .svg_stop);
     if (cur.clip_path == null) cur.clip_path = computeClipPath(sc.getSpecifiedValue(stage, .clip_path), basis);
     if (cur.filter == null) cur.filter = computeFilter(sc.getSpecifiedValue(stage, .filter), basis);
     if (cur.box_shadow == null) cur.box_shadow = computeBoxShadow(sc.getSpecifiedValue(stage, .box_shadow), basis);

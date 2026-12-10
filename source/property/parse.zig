@@ -587,6 +587,20 @@ fn alphaValue(ctx: *Context, declaration_index: Ast.Index) ?f32 {
     return value;
 }
 
+/// `stop-color: <color>` (SVG 2 Pservers §6.4).
+pub fn @"stop-color"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"stop-color") {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.color(ctx) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .svg_stop = .{ .stop_color = .{ .declared = value } } };
+}
+
+/// `stop-opacity: <alpha-value>` (SVG 2 Pservers §6.4).
+pub fn @"stop-opacity"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"stop-opacity") {
+    const value = alphaValue(ctx, declaration_index) orelse return null;
+    return .{ .svg_stop = .{ .stop_opacity = .{ .declared = value } } };
+}
+
 pub fn fill(ctx: *Context, declaration_index: Ast.Index, fba: *Fba, urls: zss.values.parse.Urls.Managed) !?ReturnType(.fill) {
     _ = fba;
     const value = (try svgPaint(ctx, declaration_index, urls)) orelse return null;
