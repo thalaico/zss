@@ -40,6 +40,7 @@ const markers = @import("./markers.zig");
 const flex = @import("./flex.zig");
 const table = @import("./table.zig");
 const bfc = @import("./bfc.zig");
+const multicol = @import("./multicol.zig");
 const line_clamp = @import("./line_clamp.zig");
 const inline_layout = @import("./inline.zig");
 const replaced = @import("./replaced.zig");
@@ -471,6 +472,29 @@ fn relayoutContentAuto(layout: *Layout, subtree: Subtree.View, subtree_id: Subtr
         if (height_auto) setAutoHeight(subtree, index, height);
         return;
     }
+
+    // A fieldset's rendered legend, and the content box below it (HTML §15.3.12).
+    if (subtree.items(.intrinsic)[index].fieldset_legend) @import("./fieldset.zig").relayoutLegend(layout, subtree, subtree_id, index, skip, content_w);
+
+    // A multicol container (CSS Multi-column 1, `multicol.zig`): its children at the
+    // column width, in one strip, cut into columns.
+    if (subtree.items(.intrinsic)[index].multicol) if (subtree.items(.node)[index]) |node| if (multicol.styleOf(layout, node)) |m| {
+        const cols = multicol.columns(layout.inputs.env, m.multicol, m.gap, m.basis, content_w);
+        var child = index + 1;
+        while (child < index + skip) : (child += subtree.items(.skip)[child]) {
+            if (subtree.items(.out_of_flow)[child]) continue;
+            relayoutChild(layout, subtree, subtree_id, child, cols.width);
+        }
+        const strip_end = if (subtree.items(.bfc_floats)[index]) parts: {
+            const parts = bfc.layoutBfcParts(layout, subtree, subtree_id, index, skip, cols.width);
+            break :parts @max(parts.content, parts.floats);
+        } else flow.offsetChildBlocks(subtree, index, skip, cols.width, 1, box_tree).auto_height;
+        const height = multicol.layOut(layout, subtree, index, skip, cols, strip_end, if (height_auto) null else bo.content_size.h, subtree.items(.max_block_size)[index]);
+        contentLaidOut(subtree, index, height);
+        flow.setContentExtent(subtree, index, height);
+        if (height_auto) setAutoHeight(subtree, index, height);
+        return;
+    };
 
     // A formatting context with floats is laid out top-down (bfc.zig).
     if (subtree.items(.bfc_floats)[index]) {

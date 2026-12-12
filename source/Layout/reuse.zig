@@ -419,6 +419,10 @@ pub fn tryReuse(box_gen: *BoxGen, node: NodeId, box_style: BoxTree.BoxStyle) !bo
         }
     }
 
+    // A fieldset's child: which of them is its rendered legend is decided as they are
+    // generated (HTML §15.3.12, `fieldset.zig`).
+    if (infos.top.?.fieldset != .no) return false;
+
     const previous = inc.previous;
     const ref = switch (previous.node_to_generated_box.get(node) orelse return false) {
         .block_ref => |r| r,
@@ -515,7 +519,7 @@ fn selfContainedIfcCount(previous: *const BoxTree, view: Subtree.View, index: Su
     var cb_until: usize = 0;
     for (index..index + skip) |i| {
         if (floats[i] != .none or fixed[i]) return null;
-        if (out_of_flow[i] and !view.items(.intrinsic)[i].marker) {
+        if (out_of_flow[i] and !view.items(.intrinsic)[i].placedByParent()) {
             if (!(inside_cb or i < cb_until)) return null;
             holds_out_of_flow.* = true;
         }

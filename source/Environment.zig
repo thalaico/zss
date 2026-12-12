@@ -88,7 +88,7 @@ table_wrapped: std.AutoHashMapUnmanaged(usize, NodeId) = .empty,
 /// wrapper), by its value, in order.
 table_wrapper_children: std.AutoHashMapUnmanaged(usize, TableWrapperList) = .empty,
 /// The UA declaration blocks of `zss.table_fixup`, parsed once.
-table_wrapper_ua_blocks: ?[3]zss.Declarations.Block = null,
+table_wrapper_ua_blocks: ?[4]zss.Declarations.Block = null,
 next_url_id: ?UrlId.Int,
 urls_to_images: std.AutoArrayHashMapUnmanaged(UrlId, zss.Images.Handle),
 /// The text of a declaration's `url()`, as written (the host records and resolves it):
@@ -1917,7 +1917,7 @@ pub const TableWrapper = struct {
     /// The box-tree children it holds, in order (in the view without wrappers).
     run: std.ArrayListUnmanaged(NodeId),
 
-    pub const Kind = enum(u2) { table, row, cell };
+    pub const Kind = enum(u2) { table, row, cell, inline_table };
 };
 
 pub const TableWrapperList = struct {
@@ -2320,7 +2320,7 @@ pub const NodeProperty = struct {
     category: NodeCategory = .text,
     type: ElementType = .{ .namespace = .none, .name = .anonymous },
     text: TextId = .empty_string,
-    /// HTML `colspan` (1..1000) and `rowspan` (0..65534; 0 = to the end of
+    /// HTML `colspan` of a cell, or `span` of a `col` / `colgroup` (1..1000), and `rowspan` (0..65534; 0 = to the end of
     /// the row group), parsed by the host with the HTML rules.
     colspan: u16 = 1,
     rowspan: u16 = 1,

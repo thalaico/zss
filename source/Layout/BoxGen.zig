@@ -20,6 +20,8 @@ const flow = @import("flow.zig");
 const form_controls = @import("form_controls.zig");
 const grid = @import("grid.zig");
 const markers = @import("./markers.zig");
+const fieldset = @import("./fieldset.zig");
+const multicol = @import("./multicol.zig");
 const flex = @import("flex.zig");
 const intrinsic = @import("intrinsic.zig");
 const bfc = @import("bfc.zig");
@@ -213,7 +215,7 @@ pub fn run(box_gen: *BoxGen) !void {
 fn analyzeAllNodes(box_gen: *BoxGen) !void {
     {
         try initial.beginMode(box_gen);
-        const root_node, const root_box_style = (try analyzeNode(box_gen.getLayout(), .root, false)) orelse {
+        const root_node, const root_box_style = (try analyzeNode(box_gen.getLayout(), .root, false, null)) orelse {
             try box_gen.dispatchNullNode(.root, {});
             return;
         };
@@ -225,8 +227,13 @@ fn analyzeAllNodes(box_gen: *BoxGen) !void {
             parent_info.is_flex_container or parent_info.is_grid_container
         else
             false;
+        // A fieldset whose rendered legend is still to come (HTML §15.3.12).
+        const legend_parent: ?NodeId = if (box_gen.stacks.block_info.top) |parent_info|
+            (if (parent_info.fieldset == .awaiting_legend) parent_info.node else null)
+        else
+            null;
         const t0 = Layout.now();
-        const analyzed = try analyzeNode(box_gen.getLayout(), .not_root, parent_blockifies);
+        const analyzed = try analyzeNode(box_gen.getLayout(), .not_root, parent_blockifies, legend_parent);
         const t1 = Layout.now();
         Layout.profile.analyze_node_ns +|= t1 -| t0;
         const node, const box_style = analyzed orelse {
@@ -244,7 +251,8 @@ fn analyzeAllNodes(box_gen: *BoxGen) !void {
 /// Returns the next node and its box style, or `null` if there is no next node.
 /// `parent_blockifies` is true when the parent block is a flex or grid
 /// container, triggering CSS Display §2.7 blockification.
-fn analyzeNode(layout: *Layout, comptime is_root: IsRoot, parent_blockifies: bool) !?struct { NodeId, BoxTree.BoxStyle } {
+/// `legend_parent` is a fieldset parent block that has no rendered legend yet.
+fn analyzeNode(layout: *Layout, comptime is_root: IsRoot, parent_blockifies: bool, legend_parent: ?NodeId) !?struct { NodeId, BoxTree.BoxStyle } {
     const node = (try layout.currentNode()) orelse return null;
     try layout.computer.setCurrentNode(.box_gen, node);
 
@@ -272,6 +280,13 @@ fn analyzeNode(layout: *Layout, comptime is_root: IsRoot, parent_blockifies: boo
             // or `position` (Chromium measured: `display: block` too).
             if (used_box_style.outer != .none and layout.inputs.env.nodeTagEql(node, "br"))
                 used_box_style = .{ .outer = .{ .@"inline" = .@"inline" }, .position = .static };
+            // A fieldset's rendered legend is blockified, its computed `display` kept
+            // (HTML §15.3.12).
+            if (legend_parent) |f| if (used_box_style.outer == .@"inline" and
+                fieldset.isRenderedLegend(layout.inputs.env, f, node, used_box_style, computed_box_style.float))
+            {
+                used_box_style = fieldset.blockified(used_box_style);
+            };
             return .{ node, used_box_style };
         },
     }
@@ -292,10 +307,14 @@ fn dispatch(
             // No box, but the element still has computed values
             // (CSS-CASCADE-4§4.4 — computation does not depend on box
             // generation): commit them so `BoxTree.computed_styles` covers it.
-            // Its descendants are not visited.
+            // Its descendants are not visited — but for a column group's columns:
+            // a column element of a table gives its widths to the table's columns
+            // (`table.recordColumn`, CSS Tables 3 §3.9.2).
             const layout = box_gen.getLayout();
+            const column = table.columnOf(box_gen, node);
             layout.computer.stageCosmeticValues(.box_gen);
             layout.computer.commitNode(.box_gen);
+            if (column) |c| try table.recordColumn(box_gen, node, c);
             layout.advanceNode();
         },
         .block => try box_gen.dispatchBlockElement(is_root, current_mode, node, box_style),
@@ -640,6 +659,11 @@ pub const BlockInfo = struct {
     /// A float was generated in this BFC root's formatting context:
     /// `bfc.zig` lays the context out when the root is finished.
     bfc_has_floats: bool = false,
+    /// A fieldset (HTML §15.3.12, `fieldset.zig`): whether its rendered legend was
+    /// generated yet.
+    fieldset: fieldset.State = .no,
+    /// A multicol container's used columns (CSS Multi-column 1 §3.4, `multicol.zig`).
+    multicol: ?multicol.Columns = null,
 
 };
 
@@ -890,6 +914,8 @@ pub fn popFlowBlock(
     }
 
     const subtree = layout.box_tree.ptr.getSubtree(box_gen.currentSubtree()).view();
+    // A fieldset's block-start border, when its box is generated with the legend's space.
+    var fieldset_border_top: ?math.Unit = null;
     const auto_height = if (block_info.is_flex_container) blk: {
         const key = FlexContainerKey{
             .subtree_id = box_gen.currentSubtree(),
@@ -927,7 +953,7 @@ pub fn popFlowBlock(
     } else if (block_info.table_role == .table)
         // CSS 2.1 §17.5 / CSS Tables 3: columns, the table's used width,
         // cell relayout, rows and positions. Sets the used inline size.
-        table.layoutTable(box_gen, subtree, box_gen.currentSubtree(), block.index, &block_info.sizes)
+        table.layoutTable(box_gen, subtree, box_gen.currentSubtree(), block.index, &block_info.sizes, block_info.inline_level)
     else if (block_info.table_role == .row or block_info.table_role == .row_group)
         // Sized and positioned by the table's layout when the table closes.
         0
@@ -936,12 +962,35 @@ pub fn popFlowBlock(
             .normal => block_info.sizes.get(.inline_size).?,
             .stf => |aw| aw,
         };
+        // A fieldset's content starts below its rendered legend (HTML §15.3.12): the
+        // block-start space is its border while the box is generated (`fieldset.finish`
+        // gives the border back), a specified block size loses the legend's spill.
+        if (block_info.fieldset == .has_legend) {
+            const space = fieldset.blockStartSpace(subtree, block.index, block.skip, block_info.sizes.border_block_start);
+            const spill = space -| block_info.sizes.border_block_start;
+            fieldset_border_top = block_info.sizes.border_block_start;
+            block_info.sizes.border_block_start = space;
+            if (spill > 0) {
+                block_info.sizes.min_block_size = @max(0, block_info.sizes.min_block_size -| spill);
+                if (block_info.sizes.max_block_size != std.math.maxInt(math.Unit)) block_info.sizes.max_block_size = @max(0, block_info.sizes.max_block_size -| spill);
+                if (block_info.sizes.get(.block_size)) |h| block_info.sizes.setValue(.block_size, @max(0, h -| spill));
+            }
+        }
         var parent_edge = block_info.sizes.border_block_start +| block_info.sizes.padding_block_start;
         // BFC roots (absolutely positioned boxes among them) prevent
         // parent-child margin collapsing (CSS 2.1 §8.3.1, §9.4.1).
         const bfc_root = block_info.is_bfc or block_info.out_of_flow;
         if (bfc_root and parent_edge == 0) parent_edge = 1;
         const result = flow.offsetChildBlocks(subtree, block.index, block.skip, container_width, parent_edge, layout.box_tree.ptr);
+        // A multicol container: the strip just laid out, cut into columns (CSS
+        // Multi-column 1, `multicol.zig`). (Its floats stay in the strip.)
+        if (block_info.multicol) |cols| {
+            const strip_end = if (block_info.bfc_has_floats) parts: {
+                const parts = bfc.layoutBfcParts(layout, subtree, box_gen.currentSubtree(), block.index, block.skip, cols.width);
+                break :parts @max(parts.content, parts.floats);
+            } else result.auto_height;
+            break :blk multicol.layOut(layout, subtree, block.index, block.skip, cols, strip_end, block_info.sizes.get(.block_size), block_info.sizes.max_block_size);
+        }
         // A formatting context with floats is laid out top-down instead.
         if (block_info.bfc_has_floats) {
             const parts = bfc.layoutBfcParts(layout, subtree, box_gen.currentSubtree(), block.index, block.skip, container_width);
@@ -1002,6 +1051,7 @@ pub fn popFlowBlock(
     const inner_block: BoxTree.BoxStyle.InnerBlock =
         if (block_info.is_flex_container) .flex else if (block_info.is_grid_container) .grid else .flow;
     setDataBlock(subtree, block.index, block_info.sizes, block.skip, width, height, block_info.node, block_info.out_of_flow, inner_block);
+    if (fieldset_border_top) |top| fieldset.finish(subtree, block.index, block.skip, top);
     // CSS Box Alignment 3 §5.1.1: the contents as a unit in the content box.
     if (inner_block == .flow) flow.setContentExtent(subtree, block.index, natural_height);
     subtree.items(.block_margins)[block.index] = .{ specified_margin_top, specified_margin_bottom };
@@ -1039,7 +1089,9 @@ pub fn popFlowBlock(
     // it again if the space it has there is another (`sizing.zig`). A table and
     // its parts are sized by the table's layout.
     if (block_info.sizes.intrinsic.hasInlineKeyword() and block_info.table_role == .none) {
-        const atomic = block_info.inline_level or block_info.out_of_flow or block_info.float_side != .none or parent_was_flex_or_grid or
+        // (A fieldset's rendered legend is placed in the inline direction as a block is,
+        // HTML §15.3.12.)
+        const atomic = block_info.inline_level or (block_info.out_of_flow and !block_info.sizes.intrinsic.legend) or block_info.float_side != .none or parent_was_flex_or_grid or
             switch (auto_width) {
                 .normal => false,
                 .stf => true,
@@ -1150,6 +1202,20 @@ pub const BlockUsedSizes = struct {
     intrinsic: BoxTree.Subtree.IntrinsicFlags = .{},
     percent_width: BoxTree.Subtree.PercentWidth = .{ .percentage = .{ .number = 0 } },
     specified_margins: [2]math.Unit = .{ 0, 0 },
+    /// `box-sizing: border-box`: the sizes as border-box sizes, before they were made
+    /// content sizes (floored at 0 there, which loses a size smaller than the box's own
+    /// padding and border). A table in the collapsing model, whose border is then not
+    /// its own (CSS 2.1 §17.6.2), takes its content sizes from these.
+    border_box_sizes: BorderBoxSizes = .{},
+
+    pub const BorderBoxSizes = struct {
+        inline_size: ?math.Unit = null,
+        min_inline_size: math.Unit = 0,
+        max_inline_size: math.Unit = std.math.maxInt(math.Unit),
+        block_size: ?math.Unit = null,
+        min_block_size: math.Unit = 0,
+        max_block_size: math.Unit = std.math.maxInt(math.Unit),
+    };
 
     pub const Flags = packed struct {
         inline_size: IsAutoTag,

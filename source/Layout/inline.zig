@@ -20,6 +20,7 @@ const ContainingBlockSize = BoxGen.ContainingBlockSize;
 const SizeMode = BoxGen.SizeMode;
 
 const flow = @import("./flow.zig");
+const table = @import("./table.zig");
 const form_controls = @import("./form_controls.zig");
 const solve = @import("./solve.zig");
 const replaced = @import("./replaced.zig");
@@ -449,6 +450,8 @@ pub fn inlineElement(box_gen: *BoxGen, node: NodeId, inner_inline: BoxStyle.Inne
         },
         .block => |block_inner| switch (block_inner) {
             .flow, .flex, .grid => {
+                if (block_inner == .flow) if (layout.computer.getComputedValue(.box_gen, .box_style)) |v| if (v.display == .inline_table)
+                    return inlineTableElement(box_gen, node, position);
                 var sizes = inlineBlockSolveSizes(&layout.computer, position, ifc.containing_block_size);
                 form_controls.applyIntrinsicSizes(layout, node, &sizes);
                 flow.commitZIndex(&layout.computer);
@@ -530,6 +533,45 @@ pub fn inlineElement(box_gen: *BoxGen, node: NodeId, inner_inline: BoxStyle.Inne
             },
         },
     }
+}
+
+/// An inline-level table (`display: inline-table`; CSS 2.1 §17.4, CSS Tables 3 §2.1): an
+/// atomic inline whose box is the table wrapper box. It is generated as a block-level
+/// table is (`table.beginTable`): sized against its containing block as a block in
+/// normal flow would be, its `auto` width the space it has there, which the table
+/// algorithm shrinks to the table's width (`table.layoutTable`: min(max-content,
+/// available), at least the min-content width — CSS 2.1 §17.5.2.2, the shrink-to-fit
+/// width of §10.3.9); `auto` margins are 0 (§10.3.9). Its baseline is its first row's
+/// (`table.baseline`); the line places it as an inline-block (`inlineBlockPlacement`).
+fn inlineTableElement(box_gen: *BoxGen, node: NodeId, position: BoxTree.BoxStyle.Position) !void {
+    const layout = box_gen.getLayout();
+    const computer = &layout.computer;
+    const ctx = &box_gen.inline_context;
+    const cb = ctx.ifc.top.?.containing_block_size;
+    // (Solved as an item's: no over-constrained rule, `auto` margins 0, an `auto`
+    // width the space the margins, borders and padding leave.)
+    const sizes = flow.solveAllSizes(computer, position, .{ .normal = cb.width }, cb.height, true);
+    flow.commitZIndex(computer);
+    const style = table.styleOf(layout);
+    computer.setComputedValue(.box_gen, .font, style.font);
+    computer.setComputedValue(.box_gen, .color, computer.getSpecifiedValue(.box_gen, .color));
+    computer.setComputedValue(.box_gen, .border_colors, computer.getSpecifiedValue(.box_gen, .border_colors));
+    computer.setComputedValue(.box_gen, .border_radii, computer.computedBorderRadii(.box_gen));
+    computer.setComputedValue(.box_gen, .background_color, computer.getSpecifiedValue(.box_gen, .background_color));
+    computer.setComputedValue(.box_gen, .background_clip, computer.getSpecifiedValue(.box_gen, .background_clip));
+    computer.setComputedValue(.box_gen, .background, computer.getSpecifiedValue(.box_gen, .background));
+    computer.setComputedValue(.box_gen, .opacity, computer.getSpecifiedValue(.box_gen, .opacity));
+    computer.commitNode(.box_gen);
+
+    const box_style = BoxTree.BoxStyle{ .outer = .{ .block = .flow }, .position = position };
+    const ref = try box_gen.pushFlowBlock(box_style, sizes, .normal, node);
+    box_gen.stacks.block_info.top.?.inline_level = true;
+    try table.beginTable(box_gen, node, style);
+    try layout.box_tree.setGeneratedBox(node, .{ .block_ref = ref });
+    ctx.ifc.top.?.has_visible_content = true;
+    try addAtomicInline(box_gen, ref.index);
+    try layout.pushNode();
+    return box_gen.beginFlowMode(.not_root);
 }
 
 /// A block-level box inside an inline box (CSS 2.1 §9.2.1.1): the inline
@@ -1966,14 +2008,14 @@ fn setDataInlineBox(computer: *StyleComputer, ifc: Ifc.Slice, inline_box_index: 
     }
     {
         const multiplier = solve.borderWidthMultiplier(specified.border_styles.left);
-        switch (specified.horizontal_edges.border_left) {
+        switch (solve.borderWidthCalcPx(computer.env, specified.horizontal_edges.border_left)) {
             .px => |value| {
                 const width = solve.snapBorderWidth(value) * multiplier;
                 computed.horizontal_edges.border_left = .{ .px = width };
                 used.border_inline_start = solve.positiveLength(.px, width);
             },
             // Font-relative widths were resolved with the other edges.
-            .em, .rem => unreachable,
+            .em, .rem, .calc => unreachable,
             inline .thin, .medium, .thick => |_, tag| {
                 const width = solve.borderWidth(tag) * multiplier;
                 computed.horizontal_edges.border_left = .{ .px = width };
@@ -2019,14 +2061,14 @@ fn setDataInlineBox(computer: *StyleComputer, ifc: Ifc.Slice, inline_box_index: 
     }
     {
         const multiplier = solve.borderWidthMultiplier(specified.border_styles.right);
-        switch (specified.horizontal_edges.border_right) {
+        switch (solve.borderWidthCalcPx(computer.env, specified.horizontal_edges.border_right)) {
             .px => |value| {
                 const width = solve.snapBorderWidth(value) * multiplier;
                 computed.horizontal_edges.border_right = .{ .px = width };
                 used.border_inline_end = solve.positiveLength(.px, width);
             },
             // Font-relative widths were resolved with the other edges.
-            .em, .rem => unreachable,
+            .em, .rem, .calc => unreachable,
             inline .thin, .medium, .thick => |_, tag| {
                 const width = solve.borderWidth(tag) * multiplier;
                 computed.horizontal_edges.border_right = .{ .px = width };
@@ -2053,14 +2095,14 @@ fn setDataInlineBox(computer: *StyleComputer, ifc: Ifc.Slice, inline_box_index: 
 
     {
         const multiplier = solve.borderWidthMultiplier(specified.border_styles.top);
-        switch (specified.vertical_edges.border_top) {
+        switch (solve.borderWidthCalcPx(computer.env, specified.vertical_edges.border_top)) {
             .px => |value| {
                 const width = solve.snapBorderWidth(value) * multiplier;
                 computed.vertical_edges.border_top = .{ .px = width };
                 used.border_block_start = solve.positiveLength(.px, width);
             },
             // Font-relative widths were resolved with the other edges.
-            .em, .rem => unreachable,
+            .em, .rem, .calc => unreachable,
             inline .thin, .medium, .thick => |_, tag| {
                 const width = solve.borderWidth(tag) * multiplier;
                 computed.vertical_edges.border_top = .{ .px = width };
@@ -2086,14 +2128,14 @@ fn setDataInlineBox(computer: *StyleComputer, ifc: Ifc.Slice, inline_box_index: 
     }
     {
         const multiplier = solve.borderWidthMultiplier(specified.border_styles.bottom);
-        switch (specified.vertical_edges.border_bottom) {
+        switch (solve.borderWidthCalcPx(computer.env, specified.vertical_edges.border_bottom)) {
             .px => |value| {
                 const width = solve.snapBorderWidth(value) * multiplier;
                 computed.vertical_edges.border_bottom = .{ .px = width };
                 used.border_block_end = solve.positiveLength(.px, width);
             },
             // Font-relative widths were resolved with the other edges.
-            .em, .rem => unreachable,
+            .em, .rem, .calc => unreachable,
             inline .thin, .medium, .thick => |_, tag| {
                 const width = solve.borderWidth(tag) * multiplier;
                 computed.vertical_edges.border_bottom = .{ .px = width };
@@ -2191,14 +2233,14 @@ fn inlineBlockSolveSizes(
 
     {
         const multiplier = solve.borderWidthMultiplier(border_styles.left);
-        switch (specified.horizontal_edges.border_left) {
+        switch (solve.borderWidthCalcPx(computer.env, specified.horizontal_edges.border_left)) {
             .px => |value| {
                 const width = solve.snapBorderWidth(value) * multiplier;
                 computed.horizontal_edges.border_left = .{ .px = width };
                 used.border_inline_start = solve.positiveLength(.px, width);
             },
             // Font-relative widths were resolved with the other edges.
-            .em, .rem => unreachable,
+            .em, .rem, .calc => unreachable,
             inline .thin, .medium, .thick => |_, tag| {
                 const width = solve.borderWidth(tag) * multiplier;
                 computed.horizontal_edges.border_left = .{ .px = width };
@@ -2208,14 +2250,14 @@ fn inlineBlockSolveSizes(
     }
     {
         const multiplier = solve.borderWidthMultiplier(border_styles.right);
-        switch (specified.horizontal_edges.border_right) {
+        switch (solve.borderWidthCalcPx(computer.env, specified.horizontal_edges.border_right)) {
             .px => |value| {
                 const width = solve.snapBorderWidth(value) * multiplier;
                 computed.horizontal_edges.border_right = .{ .px = width };
                 used.border_inline_end = solve.positiveLength(.px, width);
             },
             // Font-relative widths were resolved with the other edges.
-            .em, .rem => unreachable,
+            .em, .rem, .calc => unreachable,
             inline .thin, .medium, .thick => |_, tag| {
                 const width = solve.borderWidth(tag) * multiplier;
                 computed.horizontal_edges.border_right = .{ .px = width };
@@ -2375,14 +2417,14 @@ fn inlineBlockSolveSizes(
 
     {
         const multiplier = solve.borderWidthMultiplier(border_styles.top);
-        switch (specified.vertical_edges.border_top) {
+        switch (solve.borderWidthCalcPx(computer.env, specified.vertical_edges.border_top)) {
             .px => |value| {
                 const width = solve.snapBorderWidth(value) * multiplier;
                 computed.vertical_edges.border_top = .{ .px = width };
                 used.border_block_start = solve.positiveLength(.px, width);
             },
             // Font-relative widths were resolved with the other edges.
-            .em, .rem => unreachable,
+            .em, .rem, .calc => unreachable,
             inline .thin, .medium, .thick => |_, tag| {
                 const width = solve.borderWidth(tag) * multiplier;
                 computed.vertical_edges.border_top = .{ .px = width };
@@ -2392,14 +2434,14 @@ fn inlineBlockSolveSizes(
     }
     {
         const multiplier = solve.borderWidthMultiplier(border_styles.bottom);
-        switch (specified.vertical_edges.border_bottom) {
+        switch (solve.borderWidthCalcPx(computer.env, specified.vertical_edges.border_bottom)) {
             .px => |value| {
                 const width = solve.snapBorderWidth(value) * multiplier;
                 computed.vertical_edges.border_bottom = .{ .px = width };
                 used.border_block_end = solve.positiveLength(.px, width);
             },
             // Font-relative widths were resolved with the other edges.
-            .em, .rem => unreachable,
+            .em, .rem, .calc => unreachable,
             inline .thin, .medium, .thick => |_, tag| {
                 const width = solve.borderWidth(tag) * multiplier;
                 computed.vertical_edges.border_bottom = .{ .px = width };
@@ -4192,6 +4234,9 @@ fn inlineBlockBaseline(layout: *Layout, subtree: Subtree.View, index: Subtree.Si
     if (subtree.items(.node)[index]) |node| {
         if (form_controls.baseline(layout, node, subtree.items(.box_offsets)[index])) |b| return b;
     }
+    // An inline-level table: its first row's (`table.baseline`).
+    if (subtree.items(.node)[index]) |node| if (layout.computer.committedValue(.box_gen, .box_style, node)) |v| if (v.display == .inline_table)
+        return table.baseline(layout, subtree, index);
     return switch (subtree.items(.inner_block)[index]) {
         .flex, .grid => boxBaseline(layout, subtree, index, .first),
         .flow => if (subtree.items(.overflow)[index].scrollContainer()) null else boxBaseline(layout, subtree, index, .last),

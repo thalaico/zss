@@ -20,7 +20,9 @@
 //!   children that are not cells an anonymous table-cell.
 //! - Stage 3, generate missing parents: in any other block container each run of
 //!   table-non-root children (cells, rows, row groups, columns, column groups,
-//!   captions: all misparented there) gets an anonymous table. The table's own
+//!   captions: all misparented there) gets an anonymous table, in an inline box an
+//!   anonymous inline-table (CSS Tables 3 §2.2.1 3.2: "If the box's parent is an
+//!   inline box, then an inline-table box must be generated"). The table's own
 //!   `update` then wraps its cells in anonymous rows (stage 3.1 and 3.2 together: the
 //!   runs are the same).
 //!
@@ -32,9 +34,7 @@
 //! the inherited ones come from its parent (§2.2.2; `PseudoLink.parent` is the
 //! box it is in).
 //!
-//! Not done: an anonymous inline-table (a table part in an inline box stays a
-//! block-level box in the inline: `inline-table` is not supported), the children of
-//! a `display: contents` element (the element is left out of the runs: neither
+//! Not done: the children of a `display: contents` element (the element is left out of the runs: neither
 //! wrapped nor seen through), the children of columns and column groups (stage 1
 //! rules 1-2), ruby.
 
@@ -50,7 +50,7 @@ const Kind = Environment.TableWrapper.Kind;
 
 /// The UA styles of the anonymous boxes: their display only.
 const Ua = struct {
-    const css = [3][]const u8{ "display: table", "display: table-row", "display: table-cell" };
+    const css = [4][]const u8{ "display: table", "display: table-row", "display: table-cell", "display: inline-table" };
 };
 
 /// A box-tree child as the fixup sees it.
@@ -83,8 +83,9 @@ const Cat = enum {
     }
 };
 
-/// What a box's children are fixed up as.
-const Context = enum { none, table, row_group, row, block };
+/// What a box's children are fixed up as: `block` a block container's, `inline` an
+/// inline box's (stage 3 in both).
+const Context = enum { none, table, row_group, row, block, @"inline" };
 
 /// One box: a run of text nodes (an anonymous inline) or an element.
 const Item = struct {
@@ -125,14 +126,14 @@ pub fn tableDisplayIgnored(env: *const Environment, node: NodeId) bool {
 
 fn contextOf(display: types.Display) Context {
     return switch (display) {
-        .table => .table,
+        .table, .inline_table => .table,
         .table_row_group, .table_header_group, .table_footer_group => .row_group,
         .table_row => .row,
         .block, .inline_block, .table_cell, .table_caption, .list_item, .flow_root => .block,
-        // An inline would take an anonymous inline-table (not supported); a flex or
-        // grid container's children are blockified; a column's or column group's
-        // children are not rendered.
-        .@"inline", .flex, .inline_flex, .webkit_box, .webkit_inline_box, .grid, .inline_grid, .table_column, .table_column_group, .contents, .none => .none,
+        .@"inline" => .@"inline",
+        // A flex or grid container's children are blockified; a column's or column
+        // group's children are not rendered.
+        .flex, .inline_flex, .webkit_box, .webkit_inline_box, .grid, .inline_grid, .table_column, .table_column_group, .contents, .none => .none,
     };
 }
 
@@ -172,7 +173,7 @@ pub fn update(
 ) !void {
     const own = env.table_wrappers.get(parent.value);
     const context: Context = if (own) |w| switch (w.kind) {
-        .table => .table,
+        .table, .inline_table => .table,
         .row => .row,
         .cell => .block,
     } else if (env.getNodeProperty(.replaced, parent) != .no)
@@ -182,9 +183,9 @@ pub fn update(
         else => .block,
     } else blk: {
         const c = contextOf(display);
-        if (c == .none and display != .@"inline") break :blk .none;
+        if (c == .none) break :blk .none;
         if (blockified(env.cascade_db.getStorage(parent), parent_display)) break :blk switch (display) {
-            .table => .table,
+            .table, .inline_table => .table,
             .flex, .inline_flex, .grid, .inline_grid, .contents, .none => .none,
             else => .block,
         };
@@ -192,8 +193,8 @@ pub fn update(
     };
 
     const existing: []const NodeId = if (env.table_wrapper_children.get(parent.value)) |l| l.list.items else &.{};
-    // A block container: nothing to do unless a child is a table part.
-    if (context == .block and existing.len == 0 and own == null) {
+    // A block container or an inline box: nothing to do unless a child is a table part.
+    if ((context == .block or context == .@"inline") and existing.len == 0 and own == null) {
         var child = env.rawBoxFirstChild(parent);
         const any = while (child) |c| : (child = env.rawBoxNextSibling(c)) {
             if (env.getNodeProperty(.category, c) != .element) continue;
@@ -281,10 +282,10 @@ fn findRuns(
             },
         }
     }
-    if (context == .block and !any_table_part) return;
+    if ((context == .block or context == .@"inline") and !any_table_part) return;
 
     // Stage 1.
-    const tabular = context != .block;
+    const tabular = context == .table or context == .row_group or context == .row;
     for (items.items, 0..) |*item, i| {
         if (item.cat != .white_space) continue;
         const prev: ?Cat = if (i > 0) items.items[i - 1].cat else null;
@@ -305,6 +306,7 @@ fn findRuns(
         .table, .row_group => .row,
         .row => .cell,
         .block => .table,
+        .@"inline" => .inline_table,
         .none => unreachable,
     };
     var run: ?Wanted = null;
@@ -314,7 +316,7 @@ fn findRuns(
             .table => !item.cat.properTableChild() and item.cat != .contents,
             .row_group => item.cat != .row and item.cat != .contents,
             .row => item.cat != .cell and item.cat != .contents,
-            .block => item.cat.tableNonRoot(),
+            .block, .@"inline" => item.cat.tableNonRoot(),
             .none => unreachable,
         };
         if (want) {
@@ -327,9 +329,9 @@ fn findRuns(
     if (run) |r| try wanted.append(arena, r);
 }
 
-fn uaBlocks(env: *Environment) ![3]zss.Declarations.Block {
+fn uaBlocks(env: *Environment) ![4]zss.Declarations.Block {
     if (env.table_wrapper_ua_blocks) |b| return b;
-    var blocks: [3]zss.Declarations.Block = undefined;
+    var blocks: [4]zss.Declarations.Block = undefined;
     inline for (Ua.css, 0..) |css, i| blocks[i] = try zss.counters.parseBlock(env, css);
     env.table_wrapper_ua_blocks = blocks;
     return blocks;

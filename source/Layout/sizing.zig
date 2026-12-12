@@ -206,7 +206,11 @@ pub fn atomicInlineSize(layout: *Layout, subtree: Subtree.View, subtree_id: Subt
             break :blk @max(0, if (flags.border_box) resolved -| edges else resolved);
         },
         .auto => blk: {
-            const content: intrinsic.Sizes = if (flags.contain != .normal) intrinsic.containedSizes(layout, subtree, subtree_id, index, index + subtree.items(.skip)[index], flags) else contentSizes(layout, subtree, subtree_id, index);
+            // An inline-level table's sizes are its columns' (CSS 2.1 §17.5.2;
+            // `table.intrinsicSizes`, border box), not its rows' as flow content.
+            const content: intrinsic.Sizes = if (@import("./table.zig").intrinsicSizes(layout, subtree, subtree_id, index)) |t|
+                .{ .min = @max(0, t.min -| edges), .max = @max(0, t.max -| edges) }
+            else if (flags.contain != .normal) intrinsic.containedSizes(layout, subtree, subtree_id, index, index + subtree.items(.skip)[index], flags) else contentSizes(layout, subtree, subtree_id, index);
             break :blk keywordSize(.fit_content, content, stretchFit(cb_width, edges, inlineMargins(subtree, index)));
         },
         .min_content, .max_content, .fit_content, .stretch => unreachable,

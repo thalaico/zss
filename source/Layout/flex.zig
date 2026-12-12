@@ -396,6 +396,9 @@ fn collectItems(f: *Flex, skip: Subtree.Size) !void {
 pub fn itemAlignment(self: types.AlignSelf, align_items: types.AlignItems, wrap_reverse: bool) Alignment {
     const value: types.AlignItems = switch (self) {
         .auto => align_items,
+        // (`justify-self` values: no `align-self` has them.)
+        .left => .start,
+        .right => .end,
         .normal => .normal,
         .stretch => .stretch,
         .flex_start => .flex_start,

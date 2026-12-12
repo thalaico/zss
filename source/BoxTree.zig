@@ -541,6 +541,20 @@ pub const IntrinsicFlags = struct {
         /// Lists 3 §3.5 `outside`): out of flow, placed by its list item
         /// (`Layout/markers.zig`), not by `positioned.zig`.
         marker: bool = false,
+        /// The box is the rendered legend of its parent fieldset (HTML §15.3.12): out
+        /// of the fieldset's flow, placed by it (`Layout/fieldset.zig`), not by
+        /// `positioned.zig`; its contributions are the fieldset's content's.
+        legend: bool = false,
+        /// The box is a fieldset with a rendered legend (`Layout/fieldset.zig`): its
+        /// content box starts below the block-start space the legend takes.
+        fieldset_legend: bool = false,
+        /// A multicol container (CSS Multi-column 1 §2, `Layout/multicol.zig`): its
+        /// children are laid out at the column width and cut into columns.
+        multicol: bool = false,
+        /// A forced column break before / after the box (CSS Fragmentation 3 §3.1:
+        /// `break-before` / `break-after: column`), read by its multicol container.
+        break_before_column: bool = false,
+        break_after_column: bool = false,
         /// Size containment (CSS Contain 2 §3.1, CSS Contain 3 `inline-size`; from
         /// `contain`, `container-type` or `content-visibility`:
         /// `types.Containment.of`): the box's intrinsic size on the contained axes is
@@ -633,6 +647,12 @@ pub const IntrinsicFlags = struct {
         /// 2.1 §10.6.5 sizes it by §10.6.2, `stretchesBlock`.)
         pub fn stretchesBlockAsItem(self: IntrinsicFlags) bool {
             return (self.height_auto or self.own_height_auto) and !self.height_keyword.intrinsic();
+        }
+
+        /// An out-of-flow box placed by its parent (a list marker, a fieldset's rendered
+        /// legend), not absolutely positioned.
+        pub fn placedByParent(self: IntrinsicFlags) bool {
+            return self.marker or self.legend;
         }
 
         /// Any sizing property of the inline axis holds a `<box-size>` keyword.
@@ -749,6 +769,11 @@ pub const IntrinsicFlags = struct {
         /// The border colors were resolved by a table's collapsing border
         /// model (CSS 2.1 §17.6.2), not taken from this block's own style.
         collapsed_borders: bool = false,
+        /// A table: the height of its captions above and below its grid (CSS Tables 3
+        /// §2.1, the table wrapper box). They are part of the box's vertical edges, as
+        /// its border box is the wrapper's; its background, border and box-shadow are
+        /// the grid box's, that much smaller (`Layout/table.zig`).
+        caption_extents: [2]math.Unit = .{ 0, 0 },
     };
     pub const List = MultiArrayList(Block);
     pub const View = List.Slice;

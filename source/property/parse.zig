@@ -153,9 +153,10 @@ pub fn @"align-self"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@
     return .{ .box_style = .{ .align_self = .{ .declared = value } } };
 }
 
-// CSS Box Alignment 3 §6.1: justify-items / justify-self take the values align-items /
-// align-self do here (`left`, `right`, `legacy`, `self-start`, `self-end` and the
-// overflow-position keywords are not parsed: such a declaration is invalid).
+// CSS Box Alignment 3 §6.1: justify-items takes the values align-items does here,
+// justify-self those of align-self and `left` / `right` (`legacy`, `self-start`,
+// `self-end` and the overflow-position keywords are not parsed: such a declaration is
+// invalid).
 pub fn @"justify-items"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"justify-items") {
     ctx.initDecl(declaration_index);
     const value = values.parse.alignItems(ctx) orelse return null;
@@ -165,7 +166,7 @@ pub fn @"justify-items"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType
 
 pub fn @"justify-self"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"justify-self") {
     ctx.initDecl(declaration_index);
-    const value = values.parse.alignSelf(ctx) orelse return null;
+    const value = values.parse.justifySelf(ctx) orelse return null;
     if (!ctx.empty()) return null;
     return .{ .box_style = .{ .justify_self = .{ .declared = value } } };
 }
@@ -183,7 +184,7 @@ pub fn @"place-items"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.
 pub fn @"place-self"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"place-self") {
     ctx.initDecl(declaration_index);
     const a = values.parse.alignSelf(ctx) orelse return null;
-    const j = if (ctx.empty()) a else values.parse.alignSelf(ctx) orelse return null;
+    const j = if (ctx.empty()) a else values.parse.justifySelf(ctx) orelse return null;
     if (!ctx.empty()) return null;
     return .{ .box_style = .{ .align_self = .{ .declared = a }, .justify_self = .{ .declared = j } } };
 }
@@ -2318,6 +2319,13 @@ pub fn @"text-indent"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.
     return .{ .font = .{ .text_indent = .{ .declared = value } } };
 }
 
+pub fn @"table-layout"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"table-layout") {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.tableLayout(ctx) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .box_style = .{ .table_layout = .{ .declared = value } } };
+}
+
 pub fn @"vertical-align"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"vertical-align") {
     ctx.initDecl(declaration_index);
     const value = values.parse.verticalAlign(ctx) orelse return null;
@@ -2719,6 +2727,13 @@ pub fn @"border-spacing"(ctx: *Context, declaration_index: Ast.Index) ?ReturnTyp
     const value = values.parse.borderSpacing(ctx) orelse return null;
     if (!ctx.empty()) return null;
     return .{ .font = .{ .border_spacing = .{ .declared = value } } };
+}
+
+pub fn @"caption-side"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"caption-side") {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.captionSide(ctx) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .font = .{ .caption_side = .{ .declared = value } } };
 }
 
 pub fn @"border-collapse"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"border-collapse") {
@@ -3957,4 +3972,116 @@ pub fn @"transform-box"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType
     const value = values.parse.transformBox(ctx) orelse return null;
     if (!ctx.empty()) return null;
     return .{ .transform = .{ .box = .{ .declared = value } } };
+}
+
+// CSS Multi-column 1 §3–§7 and CSS Fragmentation 3 §3.
+
+pub fn @"column-width"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"column-width") {
+    return .{ .multicol = .{ .column_width = single(ctx, declaration_index, types.ColumnWidth, values.parse.columnWidth) orelse return null } };
+}
+pub fn @"column-count"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"column-count") {
+    return .{ .multicol = .{ .column_count = single(ctx, declaration_index, types.ColumnCount, values.parse.columnCount) orelse return null } };
+}
+/// §3.3 `columns: <'column-width'> || <'column-count'>`: an `auto` fills either slot
+/// (`auto auto`, `auto 3`); an omitted longhand is `auto`.
+pub fn columns(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.columns) {
+    ctx.initDecl(declaration_index);
+    var column_width: ?types.ColumnWidth = null;
+    var column_count: ?types.ColumnCount = null;
+    var n: u8 = 0;
+    while (!ctx.empty()) : (n += 1) {
+        if (n == 2) return null;
+        if (values.parse.keyword(ctx, enum { auto }, &.{.{ "auto", .auto }}) != null) continue;
+        if (column_width == null) if (values.parse.columnWidth(ctx)) |v| {
+            column_width = v;
+            continue;
+        };
+        if (column_count == null) if (values.parse.columnCount(ctx)) |v| {
+            column_count = v;
+            continue;
+        };
+        return null;
+    }
+    if (n == 0) return null;
+    return .{ .multicol = .{
+        .column_width = .{ .declared = column_width orelse .auto },
+        .column_count = .{ .declared = column_count orelse .auto },
+    } };
+}
+pub fn @"column-fill"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"column-fill") {
+    return .{ .multicol = .{ .column_fill = single(ctx, declaration_index, types.ColumnFill, values.parse.columnFill) orelse return null } };
+}
+pub fn @"column-span"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"column-span") {
+    return .{ .multicol = .{ .column_span = single(ctx, declaration_index, types.ColumnSpan, values.parse.columnSpan) orelse return null } };
+}
+pub fn @"column-rule-color"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"column-rule-color") {
+    return .{ .multicol = .{ .rule_color = single(ctx, declaration_index, types.Color, values.parse.color) orelse return null } };
+}
+pub fn @"column-rule-style"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"column-rule-style") {
+    return .{ .multicol = .{ .rule_style = single(ctx, declaration_index, types.BorderStyle, values.parse.borderStyle) orelse return null } };
+}
+pub fn @"column-rule-width"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"column-rule-width") {
+    return .{ .multicol = .{ .rule_width = single(ctx, declaration_index, types.BorderWidth, values.parse.columnRuleWidth) orelse return null } };
+}
+/// §4.4 `column-rule: <'column-rule-width'> || <'column-rule-style'> || <'column-rule-color'>`;
+/// an omitted longhand is reset to its initial value.
+pub fn @"column-rule"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"column-rule") {
+    ctx.initDecl(declaration_index);
+    var style: ?types.BorderStyle = null;
+    var line_width: ?types.BorderWidth = null;
+    var color_value: ?types.Color = null;
+    while (!ctx.empty()) {
+        if (line_width == null) if (values.parse.columnRuleWidth(ctx)) |v| {
+            line_width = v;
+            continue;
+        };
+        if (style == null) if (values.parse.borderStyle(ctx)) |v| {
+            style = v;
+            continue;
+        };
+        if (color_value == null) if (values.parse.color(ctx)) |v| {
+            color_value = v;
+            continue;
+        };
+        return null;
+    }
+    if (style == null and line_width == null and color_value == null) return null;
+    return .{ .multicol = .{
+        .rule_width = .{ .declared = line_width orelse .medium },
+        .rule_style = .{ .declared = style orelse .none },
+        .rule_color = .{ .declared = color_value orelse .current_color },
+    } };
+}
+pub fn @"break-before"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"break-before") {
+    return .{ .multicol = .{ .break_before = single(ctx, declaration_index, types.BreakBetween, values.parse.breakBetween) orelse return null } };
+}
+pub fn @"break-after"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"break-after") {
+    return .{ .multicol = .{ .break_after = single(ctx, declaration_index, types.BreakBetween, values.parse.breakBetween) orelse return null } };
+}
+pub fn @"break-inside"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"break-inside") {
+    return .{ .multicol = .{ .break_inside = single(ctx, declaration_index, types.BreakInside, values.parse.breakInside) orelse return null } };
+}
+pub fn @"page-break-before"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"page-break-before") {
+    return .{ .multicol = .{ .break_before = single(ctx, declaration_index, types.BreakBetween, values.parse.pageBreakBetween) orelse return null } };
+}
+pub fn @"page-break-after"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"page-break-after") {
+    return .{ .multicol = .{ .break_after = single(ctx, declaration_index, types.BreakBetween, values.parse.pageBreakBetween) orelse return null } };
+}
+pub fn @"page-break-inside"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"page-break-inside") {
+    return .{ .multicol = .{ .break_inside = single(ctx, declaration_index, types.BreakInside, values.parse.pageBreakInside) orelse return null } };
+}
+pub fn @"-webkit-column-break-before"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"-webkit-column-break-before") {
+    return .{ .multicol = .{ .break_before = single(ctx, declaration_index, types.BreakBetween, values.parse.webkitColumnBreakBetween) orelse return null } };
+}
+pub fn @"-webkit-column-break-after"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"-webkit-column-break-after") {
+    return .{ .multicol = .{ .break_after = single(ctx, declaration_index, types.BreakBetween, values.parse.webkitColumnBreakBetween) orelse return null } };
+}
+pub fn @"-webkit-column-break-inside"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"-webkit-column-break-inside") {
+    return .{ .multicol = .{ .break_inside = single(ctx, declaration_index, types.BreakInside, values.parse.webkitColumnBreakInside) orelse return null } };
+}
+pub fn orphans(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.orphans) {
+    return .{ .font = .{ .orphans = single(ctx, declaration_index, types.LineCount, values.parse.lineCount) orelse return null } };
+}
+pub fn widows(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.widows) {
+    return .{ .font = .{ .widows = single(ctx, declaration_index, types.LineCount, values.parse.lineCount) orelse return null } };
 }

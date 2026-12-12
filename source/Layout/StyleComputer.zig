@@ -88,6 +88,8 @@ const BoxGenComputedValues = struct {
     text_decoration: ?ComputedValues(.text_decoration) = null,
     /// CSS UI 4 §5 (read by the painter and getComputedStyle).
     outline: ?ComputedValues(.outline) = null,
+    /// CSS Multi-column 1 / CSS Fragmentation 3 (read by getComputedStyle).
+    multicol: ?ComputedValues(.multicol) = null,
     text_shadow: ?ComputedValues(.text_shadow) = null,
     // Cosmetic groups (merged from CosmeticComputedValues to avoid second pass)
     border_colors: ?ComputedValues(.border_colors) = null,
@@ -270,7 +272,7 @@ pub fn refreshPaintValues(sc: *StyleComputer, comptime stage: Stage, node: NodeI
     entry.transform = computeTransform(sc.getSpecifiedValueForElement(stage, .transform, node, cascaded), if (entry.font) |f| sc.fontBasisOf(stage, node, f) else .of(16, rootFontSizePx(stage, sc, node)));
     entry.svg_paint = computeSvgPaint(sc.getSpecifiedValueForElement(stage, .svg_paint, node, cascaded), font_px, rootFontSizePx(stage, sc, node));
     entry.text_decoration = computeTextDecoration(sc.getSpecifiedValueForElement(stage, .text_decoration, node, cascaded), .of(font_px, rootFontSizePx(stage, sc, node)));
-    entry.outline = computeOutline(sc.getSpecifiedValueForElement(stage, .outline, node, cascaded), .of(font_px, rootFontSizePx(stage, sc, node)));
+    entry.outline = computeOutline(sc.env, sc.getSpecifiedValueForElement(stage, .outline, node, cascaded), .of(font_px, rootFontSizePx(stage, sc, node)));
     const text_shadow = sc.getSpecifiedValueForElement(stage, .text_shadow, node, cascaded);
     entry.text_shadow = computeTextShadow(text_shadow, sc.shadowBasis(stage, node, entry.font, text_shadow.text_shadow));
 }
@@ -328,7 +330,8 @@ pub fn stageCosmeticValues(sc: *StyleComputer, comptime stage: Stage) void {
     if (cur.counters == null) cur.counters = sc.getSpecifiedValue(stage, .counters);
     if (cur.svg_paint == null) cur.svg_paint = computeSvgPaint(sc.getSpecifiedValue(stage, .svg_paint), cur.font.?.font_size.px_val(), rootFontSizePx(stage, sc, sc.current.node));
     if (cur.text_decoration == null) cur.text_decoration = computeTextDecoration(sc.getSpecifiedValue(stage, .text_decoration), .of(cur.font.?.font_size.px_val(), rootFontSizePx(stage, sc, sc.current.node)));
-    if (cur.outline == null) cur.outline = computeOutline(sc.getSpecifiedValue(stage, .outline), .of(cur.font.?.font_size.px_val(), rootFontSizePx(stage, sc, sc.current.node)));
+    if (cur.outline == null) cur.outline = computeOutline(sc.env, sc.getSpecifiedValue(stage, .outline), .of(cur.font.?.font_size.px_val(), rootFontSizePx(stage, sc, sc.current.node)));
+    if (cur.multicol == null) cur.multicol = computeMulticol(sc.env, sc.getSpecifiedValue(stage, .multicol), sc.fontBasis(stage));
     if (cur.text_shadow == null) {
         const specified = sc.getSpecifiedValue(stage, .text_shadow);
         cur.text_shadow = if (specified.text_shadow == .none)
@@ -403,7 +406,7 @@ fn completeComputedValues(sc: *StyleComputer, comptime stage: Stage) void {
 
     inline for (.{ .content_width, .content_height, .horizontal_edges, .vertical_edges, .insets }) |group| {
         if (@field(cur, @tagName(group)) == null) {
-            @field(cur, @tagName(group)) = resolveEmLengths(group, sc.getSpecifiedValue(stage, group), basis);
+            @field(cur, @tagName(group)) = resolveEmLengths(sc.env, group, sc.getSpecifiedValue(stage, group), basis);
         }
     }
     if (cur.z_index == null) cur.z_index = sc.getSpecifiedValue(stage, .z_index);
@@ -424,23 +427,48 @@ fn completeComputedValues(sc: *StyleComputer, comptime stage: Stage) void {
     if (cur.box_shadow == null) cur.box_shadow = computeBoxShadow(sc.getSpecifiedValue(stage, .box_shadow), basis);
     if (cur.svg_paint == null) cur.svg_paint = computeSvgPaint(sc.getSpecifiedValue(stage, .svg_paint), font_px, root_px);
     if (cur.text_decoration == null) cur.text_decoration = computeTextDecoration(sc.getSpecifiedValue(stage, .text_decoration), .of(font_px, root_px));
-    if (cur.outline == null) cur.outline = computeOutline(sc.getSpecifiedValue(stage, .outline), .of(font_px, root_px));
+    if (cur.outline == null) cur.outline = computeOutline(sc.env, sc.getSpecifiedValue(stage, .outline), basis);
+    if (cur.multicol == null) cur.multicol = computeMulticol(sc.env, sc.getSpecifiedValue(stage, .multicol), basis);
     if (cur.text_shadow == null) cur.text_shadow = computeTextShadow(sc.getSpecifiedValue(stage, .text_shadow), basis);
 }
 
 /// CSS UI 4 §5.2 / §5.4: the width an absolute length snapped as a border width (Chromium
 /// measured: 2.7px is 2px), zero when the style is `none`; the offset in px.
-pub fn computeOutline(specified: SpecifiedValues(.outline), basis: zss.values.types.FontBasis) ComputedValues(.outline) {
+pub fn computeOutline(env: *const zss.Environment, specified: SpecifiedValues(.outline), basis: zss.values.types.FontBasis) ComputedValues(.outline) {
     var v = specified;
-    const px: f32 = switch (v.width.resolveEm(basis)) {
+    const px: f32 = switch (solve.resolveBorderWidth(env, v.width, basis)) {
         .px => |p| solve.snapBorderWidth(p),
         .thin => 1,
         .medium => 3,
         .thick => 5,
-        .em, .rem => unreachable,
+        .em, .rem, .calc => unreachable,
     };
     v.width = .{ .px = if (v.style == .none) 0 else px };
     v.offset = v.offset.resolveEm(basis);
+    return v;
+}
+
+/// CSS Multi-column 1 §3.1, §4.3: `column-width` an absolute length, a math function
+/// included (it takes no percentage), clamped at zero (`<length [0,∞]>`, CSS Values 4
+/// §10.12; Chromium: `calc(-5px)` computes to 0px); so `inherit` takes the parent's
+/// length, not its tree re-resolved against the child's font; `column-rule-width` an absolute length snapped as a
+/// border width, zero when the rule style is `none` or `hidden` (Chromium measured:
+/// `column-rule-width: 5px` alone computes to 0px).
+pub fn computeMulticol(env: *const zss.Environment, specified: SpecifiedValues(.multicol), basis: zss.values.types.FontBasis) ComputedValues(.multicol) {
+    var v = specified;
+    v.column_width = switch (v.column_width.resolveEm(basis)) {
+        .px => |p| .{ .px = @max(0, p) },
+        .calc => |c| .{ .px = @max(0, env.calc.evalCalc(c, null) orelse 0) },
+        else => |w| w,
+    };
+    const px: f32 = switch (solve.resolveBorderWidth(env, v.rule_width, basis)) {
+        .px => |p| solve.snapBorderWidth(p),
+        .thin => 1,
+        .medium => 3,
+        .thick => 5,
+        .em, .rem, .calc => unreachable,
+    };
+    v.rule_width = .{ .px = if (v.rule_style == .none or v.rule_style == .hidden) 0 else px };
     return v;
 }
 
@@ -744,7 +772,7 @@ pub fn resolvedFontSizePx(sc: *const StyleComputer, comptime stage: Stage) f32 {
 /// the font size computed (`computeFont`).
 /// The current element's insets with `em` / `rem` resolved (CSS Values 4 §6.1.1).
 pub fn computedInsets(sc: *const StyleComputer, comptime stage: Stage) ComputedValues(.insets) {
-    return resolveEmLengths(.insets, sc.getSpecifiedValue(stage, .insets), sc.fontBasis(stage));
+    return resolveEmLengths(sc.env, .insets, sc.getSpecifiedValue(stage, .insets), sc.fontBasis(stage));
 }
 
 /// The current element's border radii with `em` / `rem` resolved (CSS Values 4 §6.1).
@@ -1184,7 +1212,7 @@ fn fontRootFontSizePx(comptime stage: Stage, sc: *const StyleComputer, node: Nod
 /// The length fields of the groups whose computed values differ from their specified
 /// values only by `em` / `rem` (CSS-VALUES-4 §6.1.2: against the element's own font
 /// size; percentages and `auto` stay).
-fn resolveEmLengths(comptime group: groups.Tag, specified: SpecifiedValues(group), basis: types.FontBasis) ComputedValues(group) {
+fn resolveEmLengths(env: *const zss.Environment, comptime group: groups.Tag, specified: SpecifiedValues(group), basis: types.FontBasis) ComputedValues(group) {
     const fields = comptime switch (group) {
         .content_width => .{ "width", "min_width", "max_width" },
         .content_height => .{ "height", "min_height", "max_height" },
@@ -1194,7 +1222,14 @@ fn resolveEmLengths(comptime group: groups.Tag, specified: SpecifiedValues(group
         else => @compileError("no em lengths in " ++ @tagName(group)),
     };
     var v = specified;
-    inline for (fields) |name| @field(v, name) = @field(v, name).resolveEm(basis);
+    inline for (fields) |name| {
+        // A border width is an absolute length (CSS Backgrounds 3 §3.3): its math
+        // function too.
+        if (@TypeOf(@field(v, name)) == types.BorderWidth)
+            @field(v, name) = solve.resolveBorderWidth(env, @field(v, name), basis)
+        else
+            @field(v, name) = @field(v, name).resolveEm(basis);
+    }
     return v;
 }
 
@@ -1219,7 +1254,7 @@ fn specifiedToComputed(comptime stage: Stage, comptime group: groups.Tag, specif
         },
         .font => return computeFont(stage, specified, sc, node),
         .content_width, .content_height, .horizontal_edges, .vertical_edges, .insets => {
-            return resolveEmLengths(group, specified, sc.fontBasisForNode(stage, node));
+            return resolveEmLengths(sc.env, group, specified, sc.fontBasisForNode(stage, node));
         },
         .transform => return computeTransform(specified, sc.fontBasisForNode(stage, node)),
         .clip_path => return computeClipPath(specified, sc.fontBasisForNode(stage, node)),
@@ -1227,7 +1262,8 @@ fn specifiedToComputed(comptime stage: Stage, comptime group: groups.Tag, specif
         .box_shadow => return computeBoxShadow(specified, sc.fontBasisForNode(stage, node)),
         .svg_paint => return computeSvgPaint(specified, sc.resolvedFontSizePxForNode(stage, node), rootFontSizePx(stage, sc, node)),
         .text_decoration => return computeTextDecoration(specified, .of(sc.resolvedFontSizePxForNode(stage, node), rootFontSizePx(stage, sc, node))),
-        .outline => return computeOutline(specified, .of(sc.resolvedFontSizePxForNode(stage, node), rootFontSizePx(stage, sc, node))),
+        .outline => return computeOutline(sc.env, specified, .of(sc.resolvedFontSizePxForNode(stage, node), rootFontSizePx(stage, sc, node))),
+        .multicol => return computeMulticol(sc.env, specified, sc.fontBasisForNode(stage, node)),
         .text_shadow => return computeTextShadow(specified, sc.fontBasisForNode(stage, node)),
         .border_radii => {
             var v = specified;

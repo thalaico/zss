@@ -314,7 +314,8 @@ fn contentSizesTo(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id
     var items: Unit = 0;
     var child = index + 1;
     while (child < end) : (child += skips[child]) {
-        if (subtree.items(.out_of_flow)[child]) continue;
+        // (A fieldset's rendered legend contributes as its content does, HTML §15.3.12.)
+        if (subtree.items(.out_of_flow)[child] and !subtree.items(.intrinsic)[child].legend) continue;
         var sizes = switch (types[child]) {
             .ifc_container => |ifc_id| blk: {
                 const ifc = box_tree.getIfc(ifc_id);

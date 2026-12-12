@@ -95,6 +95,25 @@ pub fn clampSize(size: Unit, min_size: Unit, max_size: Unit) Unit {
     return @max(min_size, @min(size, max_size));
 }
 
+/// A `<line-width>` with its font-relative lengths and math functions resolved to px
+/// (computed value: an absolute length, CSS Backgrounds 3 §3.3); a math function is
+/// clamped at zero (`<length [0,∞]>`, CSS Values 4 §10.12). Keywords are kept.
+pub fn resolveBorderWidth(env: *const zss.Environment, value: types.BorderWidth, basis: types.FontBasis) types.BorderWidth {
+    return switch (value.resolveEm(basis)) {
+        .calc => |c| .{ .px = @max(0, zss.values.calc.clampPx(env.calc.evalCalc(c, null) orelse 0)) },
+        else => |v| v,
+    };
+}
+
+/// A border width whose font-relative lengths were resolved (`resolveEm`) with a math
+/// function evaluated to px, clamped at zero (`<length [0,∞]>`, CSS Values 4 §10.12).
+pub fn borderWidthCalcPx(env: *const zss.Environment, value: types.BorderWidth) types.BorderWidth {
+    return switch (value) {
+        .calc => |c| .{ .px = @max(0, zss.values.calc.clampPx(env.calc.evalCalc(c, null) orelse 0)) },
+        else => value,
+    };
+}
+
 pub fn borderWidth(comptime thickness: std.meta.Tag(types.BorderWidth)) f32 {
     return switch (thickness) {
         // TODO: Let these values be user-customizable.
@@ -193,6 +212,8 @@ pub fn boxStyle(specified_in: SpecifiedValues(.box_style), comptime is_root: zss
         .grid_row_end = specified.grid_row_end,
         .grid_column_end = specified.grid_column_end,
         .vertical_align = specified.vertical_align,
+        // CSS 2.1 §17.5.2: as specified.
+        .table_layout = specified.table_layout,
         .container_type = specified.container_type,
         .container_name = specified.container_name,
         .content_visibility = specified.content_visibility,
@@ -266,6 +287,7 @@ pub fn boxStyle(specified_in: SpecifiedValues(.box_style), comptime is_root: zss
                 // never flex/grid children but share the function.
                 computed.display = switch (specified.display) {
                     .@"inline", .inline_block => .block,
+                    .inline_table => .table,
                     .inline_flex => .flex,
                     .webkit_inline_box => .webkit_box,
                     .inline_grid => .grid,
@@ -295,6 +317,8 @@ pub fn boxStyle(specified_in: SpecifiedValues(.box_style), comptime is_root: zss
             .@"inline" => .{ .@"inline" = .@"inline" },
             .inline_block => .{ .@"inline" = .{ .block = .flow } },
             .table => .{ .block = .flow },
+            // An atomic inline whose inner display is a table (`inline.zig`, `table.zig`).
+            .inline_table => .{ .@"inline" = .{ .block = .flow } },
             .table_row => .{ .block = .flow },
             .table_row_group, .table_header_group, .table_footer_group => .{ .block = .flow },
             .table_cell, .table_caption => .{ .block = .flow },
@@ -347,7 +371,7 @@ fn blockify(display: types.Display) types.Display {
         .block, .list_item => .block,
         .flow_root => .flow_root,
         .@"inline", .inline_block => .block,
-        .table => .table,
+        .table, .inline_table => .table,
         .table_row, .table_cell, .table_caption, .table_column, .table_column_group => .block,
             .table_row_group, .table_header_group, .table_footer_group => .block,
         .flex, .inline_flex => .flex,
@@ -367,7 +391,7 @@ fn innerBlockType(computed_display: types.Display) BoxTree.BoxStyle.InnerBlock {
         .table_cell, .table_caption, .table_column, .table_column_group => .flow,
         .flex, .inline_flex, .webkit_box, .webkit_inline_box => .flex,
         .grid, .inline_grid => .grid,
-        .@"inline", .inline_block, .contents, .none => unreachable,
+        .@"inline", .inline_block, .inline_table, .contents, .none => unreachable,
             .table_row_group, .table_header_group, .table_footer_group => .flow,
     };
 }

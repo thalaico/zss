@@ -20,6 +20,8 @@ const @"inline" = @import("./inline.zig");
 const form_controls = @import("./form_controls.zig");
 const relayout = @import("./relayout.zig");
 const intrinsic = @import("./intrinsic.zig");
+const fieldset = @import("./fieldset.zig");
+const multicol = @import("./multicol.zig");
 
 const groups = zss.values.groups;
 const types = zss.values.types;
@@ -106,11 +108,28 @@ fn blockElementIn(box_gen: *BoxGen, node: NodeId, inner_block: BoxStyle.InnerBlo
             };
             var sizes = solveAllSizesIn(computer, position, layout_width, containing_height, parent_is_flex_or_grid, stretch_margins);
             form_controls.applyIntrinsicSizes(box_gen.getLayout(), node, &sizes);
+            // A fieldset's rendered legend (HTML §15.3.12, `fieldset.zig`): out of the
+            // fieldset's flow, fit-content wide when its width is `auto`.
+            const rendered_legend = if (box_gen.stacks.block_info.top) |parent| parent.fieldset == .awaiting_legend and
+                fieldset.isRenderedLegend(box_gen.getLayout().inputs.env, parent.node, node, .{ .outer = .{ .block = inner_block }, .position = position }, box_style_specified.float)
+            else
+                false;
+            if (rendered_legend) {
+                box_gen.stacks.block_info.top.?.fieldset = .has_legend;
+                sizes.intrinsic.legend = true;
+                if (sizes.intrinsic.width == .auto) sizes.intrinsic.width = .fit_content;
+            }
             // An outside list marker (`zss.counters`, `markers.zig`): out of the
             // item's flow, placed by it.
             const outside_marker = box_gen.getLayout().inputs.env.marker(node) != null;
             if (outside_marker) sizes.intrinsic.marker = true;
             sizes.intrinsic.line_clamp = solve.lineClampOf(box_style_specified);
+            {
+                // (Kept on the box: the `multicol` group is committed after box generation.)
+                const breaks = computer.getSpecifiedValue(.box_gen, .multicol);
+                sizes.intrinsic.break_before_column = breaks.break_before == .column;
+                sizes.intrinsic.break_after_column = breaks.break_after == .column;
+            }
             if (!parent_is_flex_or_grid and position != .absolute) {
                 if (box_gen.stacks.block_info.top) |parent| alignToParentTextAlign(&sizes, containing_block_size.width, parent.text_align);
             }
@@ -134,7 +153,8 @@ fn blockElementIn(box_gen: *BoxGen, node: NodeId, inner_block: BoxStyle.InnerBlo
                 },
                 .@"inline" => try pushInlineFloat(box_gen, node, sizes, position),
             };
-            if (outside_marker) box_gen.stacks.block_info.top.?.out_of_flow = true;
+            if (outside_marker or rendered_legend) box_gen.stacks.block_info.top.?.out_of_flow = true;
+            if (rendered_legend) box_gen.stacks.block_info.top.?.is_bfc = true;
             box_gen.stacks.block_info.top.?.text_align = font_specified.text_align;
             setupContainer(box_gen, inner_block, box_style_specified);
             // Store per-block flex item properties and float/clear/BFC state
@@ -182,6 +202,28 @@ fn blockElementIn(box_gen: *BoxGen, node: NodeId, inner_block: BoxStyle.InnerBlo
 /// here, inline-level ones from `inline.inlineElement`.
 pub fn setupContainer(box_gen: *BoxGen, inner_block: BoxStyle.InnerBlock, box_style_specified: anytype) void {
     const computer = &box_gen.getLayout().computer;
+    // A fieldset establishes a new block formatting context and may have a rendered
+    // legend (HTML §15.3.12; not done for a flex or grid fieldset, `fieldset.zig`).
+    if (inner_block == .flow) {
+        const info = &box_gen.stacks.block_info.top.?;
+        if (fieldset.isFieldset(computer.env, info.node)) {
+            info.fieldset = .awaiting_legend;
+            info.is_bfc = true;
+        }
+        // A multicol container establishes an independent formatting context (CSS
+        // Multi-column 1 §2); its content is generated at the column width (§3.4).
+        // (The element's `multicol` values are committed after its box is generated.)
+        const basis = computer.fontBasis(.box_gen);
+        const m = zss.Layout.StyleComputer.computeMulticol(computer.env, computer.getSpecifiedValue(.box_gen, .multicol), basis);
+        if (multicol.isContainer(m)) {
+            const cb = &box_gen.stacks.containing_block_size.top.?;
+            const cols = multicol.columns(computer.env, m, box_style_specified.column_gap, basis, cb.width);
+            cb.width = cols.width;
+            info.multicol = cols;
+            info.is_bfc = true;
+            info.sizes.intrinsic.multicol = true;
+        }
+    }
     if (inner_block == .flex) {
         const info = &box_gen.stacks.block_info.top.?;
         info.is_flex_container = true;
@@ -651,11 +693,13 @@ pub fn solveAllSizesIn(
         // limits are the content box's.
         borderBoxMinMax(&sizes);
         if (sizes.get(.inline_size)) |w| {
+            sizes.border_box_sizes.inline_size = w;
             const h_adjustment = sizes.border_inline_start +| sizes.border_inline_end +|
                 sizes.padding_inline_start +| sizes.padding_inline_end;
             sizes.setValue(.inline_size, @max(0, w -| h_adjustment));
         }
         if (sizes.get(.block_size)) |h| {
+            sizes.border_box_sizes.block_size = h;
             const v_adjustment = sizes.border_block_start +| sizes.border_block_end +|
                 sizes.padding_block_start +| sizes.padding_block_end;
             sizes.setValue(.block_size, @max(0, h -| v_adjustment));
@@ -1001,14 +1045,14 @@ fn solveHorizontalBorderPadding(
 
     {
         const multiplier = solve.borderWidthMultiplier(border_styles.left);
-        switch (specified.border_left) {
+        switch (solve.borderWidthCalcPx(env, specified.border_left)) {
             .px => |value| {
                 const width = solve.snapBorderWidth(value) * multiplier;
                 computed.border_left = .{ .px = width };
                 sizes.border_inline_start = solve.positiveLength(.px, width);
             },
             // Font-relative widths were resolved with the other edges.
-            .em, .rem => unreachable,
+            .em, .rem, .calc => unreachable,
             inline .thin, .medium, .thick => |_, tag| {
                 const width = solve.borderWidth(tag) * multiplier;
                 computed.border_left = .{ .px = width };
@@ -1018,14 +1062,14 @@ fn solveHorizontalBorderPadding(
     }
     {
         const multiplier = solve.borderWidthMultiplier(border_styles.right);
-        switch (specified.border_right) {
+        switch (solve.borderWidthCalcPx(env, specified.border_right)) {
             .px => |value| {
                 const width = solve.snapBorderWidth(value) * multiplier;
                 computed.border_right = .{ .px = width };
                 sizes.border_inline_end = solve.positiveLength(.px, width);
             },
             // Font-relative widths were resolved with the other edges.
-            .em, .rem => unreachable,
+            .em, .rem, .calc => unreachable,
             inline .thin, .medium, .thick => |_, tag| {
                 const width = solve.borderWidth(tag) * multiplier;
                 computed.border_right = .{ .px = width };
@@ -1187,14 +1231,14 @@ fn solveVerticalEdges(
 
     {
         const multiplier = solve.borderWidthMultiplier(border_styles.top);
-        switch (specified.border_top) {
+        switch (solve.borderWidthCalcPx(env, specified.border_top)) {
             .px => |value| {
                 const width = solve.snapBorderWidth(value) * multiplier;
                 computed.border_top = .{ .px = width };
                 sizes.border_block_start = solve.positiveLength(.px, width);
             },
             // Font-relative widths were resolved with the other edges.
-            .em, .rem => unreachable,
+            .em, .rem, .calc => unreachable,
             inline .thin, .medium, .thick => |_, tag| {
                 const width = solve.borderWidth(tag) * multiplier;
                 computed.border_top = .{ .px = width };
@@ -1204,14 +1248,14 @@ fn solveVerticalEdges(
     }
     {
         const multiplier = solve.borderWidthMultiplier(border_styles.bottom);
-        switch (specified.border_bottom) {
+        switch (solve.borderWidthCalcPx(env, specified.border_bottom)) {
             .px => |value| {
                 const width = solve.snapBorderWidth(value) * multiplier;
                 computed.border_bottom = .{ .px = width };
                 sizes.border_block_end = solve.positiveLength(.px, width);
             },
             // Font-relative widths were resolved with the other edges.
-            .em, .rem => unreachable,
+            .em, .rem, .calc => unreachable,
             inline .thin, .medium, .thick => |_, tag| {
                 const width = solve.borderWidth(tag) * multiplier;
                 computed.border_bottom = .{ .px = width };
@@ -1440,6 +1484,10 @@ pub fn borderBoxMinMax(sizes: *BlockUsedSizes) void {
     const none = std.math.maxInt(Unit);
     const h = sizes.border_inline_start +| sizes.border_inline_end +| sizes.padding_inline_start +| sizes.padding_inline_end;
     const v = sizes.border_block_start +| sizes.border_block_end +| sizes.padding_block_start +| sizes.padding_block_end;
+    sizes.border_box_sizes.min_inline_size = sizes.min_inline_size;
+    sizes.border_box_sizes.max_inline_size = sizes.max_inline_size;
+    sizes.border_box_sizes.min_block_size = sizes.min_block_size;
+    sizes.border_box_sizes.max_block_size = sizes.max_block_size;
     sizes.min_inline_size = @max(0, sizes.min_inline_size -| h);
     if (sizes.max_inline_size != none) sizes.max_inline_size = @max(0, sizes.max_inline_size -| h);
     sizes.min_block_size = @max(0, sizes.min_block_size -| v);
@@ -1578,7 +1626,14 @@ pub fn alignBlockContent(subtree: Subtree.View, index: Subtree.Size) void {
     const flags = &subtree.items(.intrinsic)[index];
     if (flags.align_content == .normal and flags.content_shift == 0) return;
     const free = subtree.items(.box_offsets)[index].content_size.h -| flags.content_extent;
-    const target = contentAlignmentOffset(flags.align_content, flags.align_content_overflow, free);
+    shiftBlockContent(subtree, index, contentAlignmentOffset(flags.align_content, flags.align_content_overflow, free));
+}
+
+/// Move the children of block `index` so that its contents sit `target` below where
+/// its layout put them (`content_shift` is what is applied now): content alignment,
+/// or a table cell's alignment to its row's baseline (`table.zig`).
+pub fn shiftBlockContent(subtree: Subtree.View, index: Subtree.Size, target: Unit) void {
+    const flags = &subtree.items(.intrinsic)[index];
     const delta = target -| flags.content_shift;
     if (delta == 0) return;
     const skips = subtree.items(.skip);
@@ -1848,8 +1903,9 @@ pub fn offsetChildBlocks(
     while (child < end) {
         if (out_of_flow_flags[child]) {
             // The static position (CSS 2.1 §10.3.7): where the box's margin
-            // box would start in flow; `positioned.run` reads it.
-            subtree.items(.offset)[child] = .{ .x = 0, .y = cursor + strut.sum() };
+            // box would start in flow; `positioned.run` reads it. (A fieldset's
+            // rendered legend is placed by the fieldset, `fieldset.place`.)
+            if (!subtree.items(.intrinsic)[child].legend) subtree.items(.offset)[child] = .{ .x = 0, .y = cursor + strut.sum() };
         } else if (float_sides[child] == .none) {
             const box_offsets = subtree.items(.box_offsets)[child];
             const margins = subtree.items(.margins)[child];

@@ -17,6 +17,7 @@ pub const BoxGen = @import("Layout/BoxGen.zig");
 pub const BoxTreeManaged = @import("Layout/BoxTreeManaged.zig");
 pub const StyleComputer = @import("Layout/StyleComputer.zig");
 pub const reuse = @import("Layout/reuse.zig");
+pub const fieldset = @import("Layout/fieldset.zig");
 pub const Incremental = reuse.Incremental;
 
 box_tree: BoxTreeManaged,

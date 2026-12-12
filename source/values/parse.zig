@@ -1402,7 +1402,7 @@ pub fn display(ctx: *Context) ?types.Display {
         .{ "list-item", .list_item },
         .{ "inline-block", .inline_block },
         .{ "table", .table },
-        // .{ "inline-table", .inline_table },
+        .{ "inline-table", .inline_table },
         .{ "table-row-group", .table_row_group },
         .{ "table-header-group", .table_header_group },
         .{ "table-footer-group", .table_footer_group },
@@ -1558,6 +1558,16 @@ pub fn alignSelf(ctx: *Context) ?types.AlignSelf {
         .{ "end", .end },
         .{ "center", .center },
         .{ "baseline", .baseline },
+    });
+}
+
+/// CSS-ALIGN-3 §6.1 `justify-self`: the `align-self` values and `left | right`
+/// (`legacy`, `self-start`, `self-end` and the overflow-position keywords are not
+/// parsed: such a declaration is invalid).
+pub fn justifySelf(ctx: *Context) ?types.AlignSelf {
+    return alignSelf(ctx) orelse keyword(ctx, types.AlignSelf, &.{
+        .{ "left", .left },
+        .{ "right", .right },
     });
 }
 
@@ -2301,11 +2311,20 @@ pub fn outlineStyle(ctx: *Context) ?types.OutlineStyle {
 /// CSS UI 4 §5.2: `<line-width>` (non-negative).
 pub fn outlineWidth(ctx: *Context) ?types.BorderWidth {
     const start = ctx.savePoint();
-    const value = borderWidth(ctx) orelse return null;
+    // A math function out of `<length [0,∞]>` is clamped, not invalid (CSS Values 4
+    // §10.12; Chromium: `calc(-1px)` computes to 0px). One that does not fold to a
+    // single unit (`calc(1em + 2px)`) is kept (`BorderWidth.calc`) and clamped where it
+    // is resolved (`solve.resolveBorderWidth`).
+    const math = if (ctx.next()) |item| item.tag == .function and zss.values.calc.isMathFunction(ctx.source_code, ctx.ast, item.index) else false;
+    ctx.resetPoint(start);
+    var value = borderWidth(ctx) orelse return null;
     switch (value) {
-        .px, .em, .rem => |v| if (v < 0) {
-            ctx.resetPoint(start);
-            return null;
+        .px, .em, .rem => |*v| if (v.* < 0) {
+            if (!math) {
+                ctx.resetPoint(start);
+                return null;
+            }
+            v.* = 0;
         },
         else => {},
     }
@@ -2411,6 +2430,125 @@ pub fn textAlign(ctx: *Context) ?types.TextAlign {
         .{ "-webkit-left", .@"-webkit-left" },
         .{ "-webkit-right", .@"-webkit-right" },
         .{ "-webkit-center", .@"-webkit-center" },
+    });
+}
+
+pub fn tableLayout(ctx: *Context) ?types.TableLayout {
+    return keyword(ctx, types.TableLayout, &.{
+        .{ "auto", .auto },
+        .{ "fixed", .fixed },
+    });
+}
+
+/// CSS Multi-column 1 §3.1 `column-width: auto | <length [0,∞]>`: a negative literal
+/// length is invalid; a math function is valid whatever it gives (clamped where read,
+/// CSS Values 4 §10.12); percentages are not lengths here.
+pub fn columnWidth(ctx: *Context) ?types.ColumnWidth {
+    if (keyword(ctx, types.ColumnWidth, &.{.{ "auto", .auto }})) |v| return v;
+    const start = ctx.savePoint();
+    const first = ctx.next() orelse return null;
+    ctx.resetPoint(first.index);
+    const value = length(ctx, types.ColumnWidth) orelse return null;
+    if (first.tag != .function) switch (value) {
+        .px, .em, .rem => |v| if (v < 0) {
+            ctx.resetPoint(start);
+            return null;
+        },
+        else => {},
+    };
+    return value;
+}
+
+/// CSS Multi-column 1 §3.2 `column-count: auto | <integer [1,∞]>`: a literal below 1 is
+/// invalid; a math function is rounded, then clamped to at least 1 (CSS Values 4 §10.12).
+pub fn columnCount(ctx: *Context) ?types.ColumnCount {
+    if (keyword(ctx, types.ColumnCount, &.{.{ "auto", .auto }})) |v| return v;
+    const start = ctx.savePoint();
+    if (integer(ctx)) |i| {
+        if (i < 1) {
+            ctx.resetPoint(start);
+            return null;
+        }
+        return .{ .integer = @intCast(i) };
+    }
+    const i = integerValue(ctx) orelse return null;
+    return .{ .integer = @intCast(@max(i, 1)) };
+}
+
+/// CSS Multi-column 1 §7 `column-fill: auto | balance`.
+pub fn columnFill(ctx: *Context) ?types.ColumnFill {
+    return keyword(ctx, types.ColumnFill, &.{ .{ "auto", .auto }, .{ "balance", .balance } });
+}
+
+/// CSS Multi-column 1 §6 `column-span: none | all`.
+pub fn columnSpan(ctx: *Context) ?types.ColumnSpan {
+    return keyword(ctx, types.ColumnSpan, &.{ .{ "none", .none }, .{ "all", .all } });
+}
+
+/// CSS Multi-column 1 §4.3 `column-rule-width: <line-width>` (non-negative).
+pub fn columnRuleWidth(ctx: *Context) ?types.BorderWidth {
+    return outlineWidth(ctx);
+}
+
+/// CSS Fragmentation 3 §3.1 `break-before` / `break-after`.
+pub fn breakBetween(ctx: *Context) ?types.BreakBetween {
+    return keyword(ctx, types.BreakBetween, &.{
+        .{ "auto", .auto },           .{ "avoid", .avoid }, .{ "avoid-page", .avoid_page }, .{ "page", .page },
+        .{ "left", .left },           .{ "right", .right }, .{ "recto", .recto },           .{ "verso", .verso },
+        .{ "avoid-column", .avoid_column }, .{ "column", .column },
+    });
+}
+
+/// CSS Fragmentation 3 §3.2 `break-inside`.
+pub fn breakInside(ctx: *Context) ?types.BreakInside {
+    return keyword(ctx, types.BreakInside, &.{
+        .{ "auto", .auto }, .{ "avoid", .avoid }, .{ "avoid-page", .avoid_page }, .{ "avoid-column", .avoid_column },
+    });
+}
+
+/// CSS 2.1 §13.3.1 / CSS Fragmentation 3 §3.1, legacy `page-break-before` /
+/// `page-break-after`: `auto | always | avoid | left | right`, `always` being `page`.
+pub fn pageBreakBetween(ctx: *Context) ?types.BreakBetween {
+    return keyword(ctx, types.BreakBetween, &.{
+        .{ "auto", .auto }, .{ "always", .page }, .{ "avoid", .avoid }, .{ "left", .left }, .{ "right", .right },
+    });
+}
+
+/// Legacy `page-break-inside: auto | avoid` (CSS Fragmentation 3 §3.1).
+pub fn pageBreakInside(ctx: *Context) ?types.BreakInside {
+    return keyword(ctx, types.BreakInside, &.{ .{ "auto", .auto }, .{ "avoid", .avoid } });
+}
+
+/// Legacy `-webkit-column-break-before` / `-after`: `auto | always | avoid`, `always`
+/// being `column` and `avoid` being `avoid` (Chromium 145 measured: not `avoid-column`).
+pub fn webkitColumnBreakBetween(ctx: *Context) ?types.BreakBetween {
+    return keyword(ctx, types.BreakBetween, &.{ .{ "auto", .auto }, .{ "always", .column }, .{ "avoid", .avoid } });
+}
+
+/// Legacy `-webkit-column-break-inside: auto | avoid` (`avoid` is `avoid`, as Chromium:
+/// measured `break-inside=avoid`).
+pub fn webkitColumnBreakInside(ctx: *Context) ?types.BreakInside {
+    return keyword(ctx, types.BreakInside, &.{ .{ "auto", .auto }, .{ "avoid", .avoid } });
+}
+
+/// CSS Fragmentation 3 §3.3 `orphans` / `widows`: `<integer [1,∞]>`.
+pub fn lineCount(ctx: *Context) ?types.LineCount {
+    const start = ctx.savePoint();
+    if (integer(ctx)) |i| {
+        if (i < 1) {
+            ctx.resetPoint(start);
+            return null;
+        }
+        return @intCast(i);
+    }
+    const i = integerValue(ctx) orelse return null;
+    return @intCast(@max(i, 1));
+}
+
+pub fn captionSide(ctx: *Context) ?types.CaptionSide {
+    return keyword(ctx, types.CaptionSide, &.{
+        .{ "top", .top },
+        .{ "bottom", .bottom },
     });
 }
 

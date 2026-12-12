@@ -46,6 +46,7 @@ pub fn appendBlockBox(box_tree: BoxTreeManaged, subtree: *Subtree) !Subtree.Size
     blocks.items(.creates_absolute_cb)[new_len - 1] = false;
     blocks.items(.fixed_position)[new_len - 1] = false;
     blocks.items(.collapsed_borders)[new_len - 1] = false;
+    blocks.items(.caption_extents)[new_len - 1] = .{ 0, 0 };
     return new_len - 1;
 }
 

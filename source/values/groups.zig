@@ -40,6 +40,7 @@ pub const Tag = enum {
     svg_paint,
     text_decoration,
     outline,
+    multicol,
     text_shadow,
     object,
     clip_path,
@@ -75,6 +76,7 @@ pub const Tag = enum {
             .svg_paint => SvgPaint,
             .text_decoration => TextDecoration,
             .outline => Outline,
+            .multicol => Multicol,
             .text_shadow => TextShadow,
             .object => Object,
             .clip_path => ClipPath,
@@ -111,6 +113,7 @@ pub const Tag = enum {
             .counters,
             .text_decoration,
             .outline,
+            .multicol,
             .object,
             .clip_path,
             .filter,
@@ -152,6 +155,7 @@ pub const Tag = enum {
             .counters,
             .text_decoration,
             .outline,
+            .multicol,
             .svg_paint,
             .text_shadow,
             .object,
@@ -323,6 +327,10 @@ pub const Font = struct {
     visibility: types.Visibility,
     border_spacing: types.BorderSpacing,
     border_collapse: types.BorderCollapse,
+    caption_side: types.CaptionSide,
+    /// CSS Fragmentation 3 §3.3 (inherited).
+    orphans: types.LineCount,
+    widows: types.LineCount,
     line_height: types.LineHeight,
     letter_spacing: types.Spacing,
     word_spacing: types.Spacing,
@@ -377,6 +385,9 @@ pub const Font = struct {
         .visibility = .visible,
         .border_spacing = .{ .h = .{ .px = 0 }, .v = .{ .px = 0 } }, // CSS initial value; the UA sheet sets 2px on tables
         .border_collapse = .separate,
+        .caption_side = .top,
+        .orphans = 2,
+        .widows = 2,
         .line_height = .normal,
         .letter_spacing = .normal,
         .word_spacing = .normal,
@@ -444,6 +455,8 @@ pub const BoxStyle = struct {
     /// Not inherited (CSS 2.1 §10.8.1) — it lived in the inherited font
     /// group until s106, so a cell's `middle` leaked into its content.
     vertical_align: types.VerticalAlign,
+    /// CSS 2.1 §17.5.2 / CSS Tables 3 §3.5.1 (not inherited).
+    table_layout: types.TableLayout,
     container_type: types.ContainerType,
     container_name: types.ContainerNames,
     content_visibility: types.ContentVisibility,
@@ -502,6 +515,7 @@ pub const BoxStyle = struct {
         .grid_row_end = .auto,
         .grid_column_end = .auto,
         .vertical_align = .baseline,
+        .table_layout = .auto,
         .container_type = .normal,
         .container_name = .none,
         .content_visibility = .visible,
@@ -1034,6 +1048,40 @@ pub const Outline = struct {
         .width = .medium,
         .offset = .{ .px = 0 },
     };
+};
+
+/// CSS Multi-column 1 §3, §4.2–§4.4, §6, §7 and CSS Fragmentation 3 §3.1–§3.2: the
+/// column properties and the breaks between and inside boxes (none inherited).
+pub const Multicol = struct {
+    column_width: types.ColumnWidth,
+    column_count: types.ColumnCount,
+    column_fill: types.ColumnFill,
+    column_span: types.ColumnSpan,
+    rule_color: types.Color,
+    rule_style: types.BorderStyle,
+    rule_width: types.BorderWidth,
+    break_before: types.BreakBetween,
+    break_after: types.BreakBetween,
+    break_inside: types.BreakInside,
+
+    pub const initial_values = Multicol{
+        .column_width = .auto,
+        .column_count = .auto,
+        .column_fill = .balance,
+        .column_span = .none,
+        .rule_color = .current_color,
+        .rule_style = .none,
+        .rule_width = .medium,
+        .break_before = .auto,
+        .break_after = .auto,
+        .break_inside = .auto,
+    };
+
+    /// Whether the element is a multi-column container (§2: `column-count` or
+    /// `column-width` is not `auto`).
+    pub fn isContainer(m: Multicol) bool {
+        return m.column_count != .auto or m.column_width != .auto;
+    }
 };
 
 /// CSS Lists 3 §4.1–§4.2.

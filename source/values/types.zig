@@ -25,6 +25,9 @@ pub const Display = enum {
     @"inline",
     inline_block,
     table,
+    /// CSS 2.1 §17.2 / CSS Display 3 §2.2: an inline-level table (its box is the table
+    /// wrapper box, an atomic inline; `Layout/table.zig`).
+    inline_table,
     table_row,
     table_cell,
     table_row_group,
@@ -450,7 +453,7 @@ pub const ContainerType = enum {
     /// and the element's size features are unknown to a query.
     pub fn containment(self: ContainerType, display: Display) ContainerType {
         return switch (display) {
-            .table, .table_row, .table_cell, .table_row_group, .table_header_group, .table_footer_group, .table_column_group, .table_column, .@"inline", .contents, .none => .normal,
+            .table, .inline_table, .table_row, .table_cell, .table_row_group, .table_header_group, .table_footer_group, .table_column_group, .table_column, .@"inline", .contents, .none => .normal,
             .block, .inline_block, .table_caption, .flex, .inline_flex, .webkit_box, .webkit_inline_box, .inline_grid, .grid, .list_item, .flow_root => self,
         };
     }
@@ -644,11 +647,18 @@ pub const AlignSelf = enum {
     end,
     center,
     baseline,
+    /// `justify-self` only (CSS-ALIGN-3 §6.1: `left | right`): the line-left /
+    /// line-right edge. zss lays out left-to-right only, where they are `start` /
+    /// `end` (`resolve`).
+    left,
+    right,
 
     /// The value used for the item: `auto` is the container's `align-items` /
     /// `justify-items` (CSS-ALIGN-3 §6.1, §6.2).
     pub fn resolve(self: AlignSelf, items: AlignItems) AlignItems {
         return switch (self) {
+            .left => .start,
+            .right => .end,
             .auto => items,
             .normal => .normal,
             .stretch => .stretch,
@@ -1180,6 +1190,9 @@ pub const BorderWidth = union(enum) {
     /// Font-relative lengths (CSS Values 4 §6.1), resolved to px for the computed value.
     em: f32,
     rem: f32,
+    /// A math function that did not fold to one unit (`calc(1em + 2px)`, CSS Values 4
+    /// §10); resolved to px with the font-relative units (`solve.resolveBorderWidth`).
+    calc: Calc,
     thin,
     medium,
     thick,
@@ -1188,6 +1201,7 @@ pub const BorderWidth = union(enum) {
         return switch (self) {
             .em => |v| .{ .px = v * basis.font_size },
             .rem => |v| .{ .px = v * basis.root_font_size },
+            .calc => |c| .{ .calc = basis.calc(c) },
             else => self,
         };
     }
@@ -1810,6 +1824,58 @@ pub const Visibility = enum {
 /// CSS border-spacing: stored as layout units (4 units = 1px).
 /// CSS 2.1 §17.6 `border-collapse` (inherited).
 pub const BorderCollapse = enum { separate, collapse };
+
+/// CSS 2.1 §17.4.1 `caption-side` (inherited). CSS Tables 3 lists no other value; the
+/// logical ones of CSS Logical 1 are not parsed (as Chromium).
+pub const CaptionSide = enum { top, bottom };
+
+/// CSS 2.1 §17.5.2 / CSS Tables 3 §3.5.1 `table-layout` (not inherited).
+pub const TableLayout = enum { auto, fixed };
+
+/// CSS Multi-column 1 §3.1 `column-width: auto | <length [0,∞]>`. Computes to an
+/// absolute length, clamped at zero (`StyleComputer.computeMulticol`; a math function
+/// too: computed values have no `em`, `rem` or `calc` arm).
+pub const ColumnWidth = union(enum) {
+    auto,
+    px: f32,
+    em: f32,
+    rem: f32,
+    calc: Calc,
+
+    pub fn resolveEm(self: ColumnWidth, basis: FontBasis) ColumnWidth {
+        return switch (self) {
+            .em => |v| .{ .px = v * basis.font_size },
+            .rem => |v| .{ .px = v * basis.root_font_size },
+            .calc => |c| .{ .calc = basis.calc(c) },
+            else => self,
+        };
+    }
+};
+
+/// CSS Multi-column 1 §3.2 `column-count: auto | <integer [1,∞]>` (a math function is
+/// rounded, then clamped to the range: CSS Values 4 §10.12).
+pub const ColumnCount = union(enum) {
+    auto,
+    integer: u31,
+};
+
+/// CSS Multi-column 1 §7 `column-fill: auto | balance` (`balance-all` is not parsed:
+/// Chromium 145 rejects it; it only differs in paged media).
+pub const ColumnFill = enum { balance, auto };
+
+/// CSS Multi-column 1 §6 `column-span: none | all` (`<integer>` of level 2 not parsed,
+/// as Chromium).
+pub const ColumnSpan = enum { none, all };
+
+/// CSS Fragmentation 3 §3.1 `break-before` / `break-after` (Chromium 145's values: no
+/// `always`, `all`, `region`, `avoid-region`).
+pub const BreakBetween = enum { auto, avoid, avoid_page, page, left, right, recto, verso, avoid_column, column };
+
+/// CSS Fragmentation 3 §3.2 `break-inside` (no `avoid-region`, as Chromium 145).
+pub const BreakInside = enum { auto, avoid, avoid_page, avoid_column };
+
+/// CSS Fragmentation 3 §3.3 `orphans` / `widows`: `<integer [1,∞]>` (inherited).
+pub const LineCount = u31;
 
 /// CSS 2.1 §17.6.1 `border-spacing: <length> <length>?` — horizontal, then
 /// vertical (one value sets both). Layout units.
