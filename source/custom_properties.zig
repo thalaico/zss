@@ -52,6 +52,26 @@ const TokenLocation = std.meta.Tag(zss.syntax.SourceCode.Location);
 
 pub const Map = std.StringHashMapUnmanaged([]const u8);
 
+/// An element that `resolveSubtrees` resolved again without a restyle of its own
+/// (a descendant of an element whose computed custom properties changed, or a
+/// restyled element that kept its declarations) whose var() now substitute other
+/// text: what the declarations' properties change (`cascade.groupChange`). A
+/// change in its ::before / ::after / ::marker values is a `layout` change of it.
+pub const VarChange = struct {
+    node: NodeId,
+    kind: zss.cascade.ChangeKind,
+    /// For a host's log: a declaration whose substitution changed (one that changes
+    /// layout, if any), with its unsubstituted value.
+    property: zss.property.Property,
+    text: []const u8,
+};
+
+/// Where `resolveSubtrees` reports a `VarChange`.
+pub const Report = struct {
+    allocator: Allocator,
+    list: *std.ArrayListUnmanaged(VarChange),
+};
+
 /// The computed value of the custom property `name` (without the `--`) on `node`,
 /// or null when it has none (the guaranteed-invalid value). `node` may be an
 /// element without cascaded values of its own. With `inherit_from_node`, the
@@ -86,9 +106,10 @@ pub fn resolve(env: *Environment) !void {
 /// nothing else of it. (An ancestor in a selector with `:has()` is restyled for
 /// most changes below it and seldom changes: resolving the document under it each
 /// time was 12-24 ms of a relayout on nextjs.org.) A root inside a subtree that
-/// was resolved again is covered by that.
-pub fn resolveSubtrees(env: *Environment, roots: []const NodeId) !void {
-    var resolver: Resolver = .{ .env = env, .arena = env.cascade_db.custom_arena.promote(env.allocator) };
+/// was resolved again is covered by that. An element whose var() substitute other
+/// text than they did goes to `report` (`VarChange`).
+pub fn resolveSubtrees(env: *Environment, roots: []const NodeId, report: ?Report) !void {
+    var resolver: Resolver = .{ .env = env, .arena = env.cascade_db.custom_arena.promote(env.allocator), .report = report };
     defer resolver.deinit();
     // Ancestors first: a root's parent is resolved before it.
     const Entry = struct { node: NodeId, depth: u32 };
@@ -132,8 +153,10 @@ pub fn resolveSubtrees(env: *Environment, roots: []const NodeId) !void {
             continue;
         };
         const before = storage.computed_custom;
+        resolver.var_change = null;
         const map = try resolver.element(storage, parent_map, r.parent(env));
         try resolvePseudoElements(&resolver, r, map);
+        try resolver.reportVarChange(r);
         if (mapsEqual(before, map)) {
             // The descendants hold `before` (the ones without custom properties of
             // their own): it stays the element's map.
@@ -162,6 +185,8 @@ fn mapsEqual(a: ?*const Map, b: ?*const Map) bool {
 /// The ::before / ::after storages of `node`, against its computed custom properties.
 fn resolvePseudoElements(resolver: *Resolver, node: NodeId, map: ?*const Map) !void {
     const env = resolver.env;
+    resolver.in_pseudo = true;
+    defer resolver.in_pseudo = false;
     inline for (.{ .before, .after, .marker }) |pseudo| {
         // Before `Environment.createPseudoNodes` the values are keyed by
         // element; after it (an element a restyle kept), they are the
@@ -180,11 +205,13 @@ fn resolveSubtree(resolver: *Resolver, root: NodeId, root_parent_map: ?*const Ma
     try stack.append(env.allocator, .{ .node = root, .parent_map = root_parent_map });
     while (stack.pop()) |entry| {
         if (env.getNodeProperty(.category, entry.node) != .element) continue;
+        resolver.var_change = null;
         const map = if (env.cascade_db.getStorage(entry.node)) |storage|
             try resolver.element(storage, entry.parent_map, entry.node.parent(env))
         else
             try resolver.inheritedMap(entry.parent_map);
         try resolvePseudoElements(resolver, entry.node, map);
+        try resolver.reportVarChange(entry.node);
         // Children in reverse so they pop in document order.
         var child = entry.node.lastChild(env);
         while (child) |c| : (child = c.previousSibling(env)) {
@@ -202,6 +229,74 @@ const Resolver = struct {
     inherited_maps: std.AutoHashMapUnmanaged(usize, ?*const Map) = .empty,
     /// Computed font sizes of elements, for font-relative registered values.
     font_facts: std.AutoHashMapUnmanaged(NodeId, StyleComputer.FontSizeFacts) = .empty,
+    /// Where an element whose var() substitute other text goes (`VarChange`).
+    report: ?Report = null,
+    /// What the pending declarations of the element being resolved (and of its
+    /// pseudo-elements, `in_pseudo`) changed: null for nothing.
+    var_change: ?zss.cascade.ChangeKind = null,
+    /// The declaration `VarChange` names.
+    var_change_by: struct { property: zss.property.Property, text: []const u8 } = .{ .property = .all, .text = "" },
+    in_pseudo: bool = false,
+
+    fn reportVarChange(r: *Resolver, node: NodeId) !void {
+        const kind = r.var_change orelse return;
+        r.var_change = null;
+        const report = r.report orelse return;
+        try report.list.append(report.allocator, .{ .node = node, .kind = kind, .property = r.var_change_by.property, .text = r.var_change_by.text });
+    }
+
+    /// A pending declaration of `property` substitutes other text than before.
+    fn noteVarChange(r: *Resolver, property: zss.property.Property, text: []const u8) void {
+        if (r.var_change == null or (r.var_change.? != .layout and (r.in_pseudo or zss.cascade.propertyChange(property) == .layout)))
+            r.var_change_by = .{ .property = property, .text = text };
+        // A pseudo-element's nodes and boxes are its element's to make again.
+        if (r.in_pseudo) {
+            r.var_change = .layout;
+            return;
+        }
+        const change = zss.cascade.propertyChange(property);
+        const kind = if (r.var_change) |*k| k else {
+            r.var_change = change;
+            return;
+        };
+        switch (change) {
+            .layout => kind.* = .layout,
+            .paint => |p| if (kind.* == .paint) {
+                const q = &kind.paint;
+                q.color = q.color or p.color;
+                q.border_colors = q.border_colors or p.border_colors;
+                q.transform = q.transform or p.transform;
+                q.svg_paint = q.svg_paint or p.svg_paint;
+                q.text_shadow = q.text_shadow or p.text_shadow;
+            },
+        }
+    }
+
+    /// Give `pending`'s fields of `storage` (its `rtl_map` ones when `rtl`) the
+    /// declaration's value with its var() substituted as `text` — null, or a value
+    /// the property's parser rejects, is invalid at computed-value time: `unset`
+    /// (CSS Variables 1 §3.1). The fields may hold the value of a resolve before
+    /// (an element resolved again without a restyle): every field is written.
+    fn settle(r: *Resolver, storage: *Storage, pending: *Storage.PendingValue, text: ?[]const u8, comptime rtl: bool) !void {
+        const now: Storage.PendingValue.Resolved = if (text) |t| .{ .text = t } else .invalid;
+        if (pending.resolved != .none and !pending.resolved.eql(now)) r.noteVarChange(pending.property, pending.text);
+        pending.resolved = now;
+        const env = r.env;
+        const db = &env.cascade_db;
+        const setFields = if (rtl) Storage.setFieldsRtl else Storage.setFields;
+        const block = if (text) |t| try r.parse(pending.property, t) else null;
+        if (block) |b| {
+            try setFields(storage, db, env.allocator, pending.property, pending.mask, .undeclared, false);
+            if (rtl)
+                try storage.applyDeclBlockRtl(db, env.allocator, &env.decls, b, .normal)
+            else
+                try storage.applyDeclBlock(db, env.allocator, &env.decls, b, .normal);
+            // A value its parser rejects is invalid at computed-value time.
+            try setFields(storage, db, env.allocator, pending.property, pending.mask, .unset, true);
+        } else {
+            try setFields(storage, db, env.allocator, pending.property, pending.mask, .unset, false);
+        }
+    }
 
     fn deinit(r: *Resolver) void {
         // The maps and strings stay referenced by the storages: the cascade
@@ -284,18 +379,13 @@ const Resolver = struct {
         };
         storage.computed_custom = map;
 
-        for (storage.pending.items, 0..) |pending, i| {
+        for (storage.pending.items, 0..) |*pending, i| {
             if (done[i]) continue;
-            try r.pendingDeclaration(storage, pending, .{ .computed = map });
+            try r.settle(storage, pending, try r.substitute(pending.text, .{ .computed = map }), false);
         }
         // The `rtl` cascade's (`Storage.rtl_map`; its flow-relative groups only).
-        for (storage.rtl_pending.items) |pending| {
-            const text = (try r.substitute(pending.text, .{ .computed = map })) orelse continue; // stays unset
-                        const db = &r.env.cascade_db;
-            const block = (try r.parse(pending.property, text)) orelse continue;
-            try storage.setFieldsRtl(db, r.env.allocator, pending.property, pending.mask, .undeclared, false);
-            try storage.applyDeclBlockRtl(db, r.env.allocator, &r.env.decls, block, .normal);
-            try storage.setFieldsRtl(db, r.env.allocator, pending.property, pending.mask, .unset, true);
+        for (storage.rtl_pending.items) |*pending| {
+            try r.settle(storage, pending, try r.substitute(pending.text, .{ .computed = map }), true);
         }
         return map;
     }
@@ -412,15 +502,14 @@ const Resolver = struct {
                 .unresolved => {
                     // The element's own font declarations with var() first.
                     el.font = .resolving;
-                    for (el.storage.pending.items, 0..) |pending, i| {
+                    for (el.storage.pending.items, 0..) |*pending, i| {
                         if (pending.property != .font and pending.property != .@"font-size") continue;
                         if (el.pending_done[i]) continue;
                         el.pending_done[i] = true;
                         const lookup: Lookup = .{ .own = req.own };
-                        const text = (try r.substitute(pending.text, lookup)) orelse continue;
+                        const text = try r.substitute(pending.text, lookup);
                         // A font that took part in a cycle stays unset (inherited).
-                        if (el.font == .cycle) continue;
-                        r.applyPending(el.storage, pending, text) catch |err| switch (err) {
+                        r.settle(el.storage, pending, if (el.font == .cycle) null else text, false) catch |err| switch (err) {
                             error.OutOfMemory => return error.OutOfMemory,
                             else => zss.log.warn("custom properties: a font declaration not applied: {}", .{err}),
                         };
@@ -644,21 +733,6 @@ const Resolver = struct {
 
     fn isNameChar(ch: u8) bool {
         return std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_' or ch >= 0x80;
-    }
-
-    fn pendingDeclaration(r: *Resolver, storage: *Storage, pending: Storage.PendingValue, lookup: Lookup) !void {
-        const text = (try r.substitute(pending.text, lookup)) orelse return; // stays unset
-        try r.applyPending(storage, pending, text);
-    }
-
-    fn applyPending(r: *Resolver, storage: *Storage, pending: Storage.PendingValue, text: []const u8) !void {
-        const env = r.env;
-        const db = &env.cascade_db;
-        const block = (try r.parse(pending.property, text)) orelse return;
-        try storage.setFields(db, env.allocator, pending.property, pending.mask, .undeclared, false);
-        try storage.applyDeclBlock(db, env.allocator, &env.decls, block, .normal);
-        // A value its parser rejects is invalid at computed-value time.
-        try storage.setFields(db, env.allocator, pending.property, pending.mask, .unset, true);
     }
 
     /// Parse `property: text` as a declaration block, or null if it has no

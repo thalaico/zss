@@ -265,7 +265,44 @@ pub const Database = struct {
             property: zss.property.Property,
             text: []const u8,
             mask: u32,
+            /// What `zss.custom_properties` substituted for `text` the last time it
+            /// resolved this declaration (in its arena): a later resolve that
+            /// substitutes the same text gives the same cascaded values, and one
+            /// that does not is reported (`custom_properties.VarChange`).
+            resolved: Resolved = .none,
+
+            pub const Resolved = union(enum) {
+                /// Not resolved since the cascade gave the element its values.
+                none,
+                /// Invalid at computed-value time (CSS Variables 1 §3.1).
+                invalid,
+                text: []const u8,
+
+                pub fn eql(a: Resolved, b: Resolved) bool {
+                    return switch (a) {
+                        .none => b == .none,
+                        .invalid => b == .invalid,
+                        .text => |t| b == .text and std.mem.eql(u8, t, b.text),
+                    };
+                }
+            };
+
+            /// The same declaration, for the same fields.
+            fn sameDeclaration(a: PendingValue, b: PendingValue) bool {
+                return a.property == b.property and a.mask == b.mask and a.text.ptr == b.text.ptr and a.text.len == b.text.len;
+            }
         };
+
+        /// After a restyle that applied the same declaration blocks as before: what the
+        /// pending declarations substituted before (`PendingValue.resolved`), taken from
+        /// `old`, the pending list before the restyle.
+        fn keepResolved(list: []PendingValue, old: []const PendingValue) void {
+            if (list.len != old.len) return;
+            for (list, old) |*now, before| {
+                if (!now.sameDeclaration(before)) return;
+            }
+            for (list, old) |*now, before| now.resolved = before.resolved;
+        }
 
         pub const Map = std.EnumMap(groups.Tag, usize);
 
@@ -2088,13 +2125,11 @@ pub const Change = struct {
     pub const Previous = struct {
         group_map: Database.Storage.Map,
         all: ?zss.values.types.CssWideKeyword,
-        /// A copy of its declared custom properties (keys and values point
-        /// into the declarations), owned by `restyle`'s caller's allocator.
-        custom_properties: std.StringHashMapUnmanaged([]const u8),
     };
 
     pub fn deinit(change: *Change, allocator: Allocator) void {
-        if (change.previous) |*p| p.custom_properties.deinit(allocator);
+        _ = change;
+        _ = allocator;
     }
 };
 
@@ -2148,42 +2183,98 @@ pub const ChangeKind = union(enum) {
     paint: struct { color: bool, border_colors: bool, transform: bool = false, svg_paint: bool = false, text_shadow: bool = false },
 };
 
+/// What a change of `group`'s cascaded values on an element changes.
+pub const GroupChange = enum {
+    layout,
+    /// Paint only, with nothing more to recompute than the element's box.
+    paint,
+    color,
+    border_colors,
+    transform,
+    svg_paint,
+    text_shadow,
+};
+
+pub fn groupChange(comptime tag: zss.values.groups.Tag) GroupChange {
+    return switch (tag) {
+        .color => .color,
+        // SVG content has no boxes (the SVG painter reads the values).
+        .svg_paint => .svg_paint,
+        .text_shadow => .text_shadow,
+        .border_colors => .border_colors,
+        .transform => .transform,
+        // `animation-*` changes neither layout nor paint by itself: the host's
+        // animations read the new values and change what they animate.
+        // `opacity` is a field of the element's box, read by the painter
+        // only (no box, stacking context or geometry depends on it here).
+        // `box-shadow` is ink overflow only (§6.1.3: no effect on layout or
+        // scrollable overflow).
+        // `mask-*`: paint only (CSS Masking 1 §7: no effect on geometry or hit
+        // testing); the stacking context it makes is read from computed values.
+        // Text decorations are drawn over the text (CSS Text Decoration 3 §2:
+        // no effect on layout); the painter reads them from computed values.
+        // Outlines take no space (CSS UI 4 §5) and are painted from computed values.
+        // `object-fit` / `object-position` place a replaced element's content in
+        // its content box (CSS Images 3 §5.5: the box's size does not depend on it).
+        .background_color, .background_clip, .background, .animation, .opacity, .box_shadow, .mask, .text_decoration, .outline, .object, .svg_stop => .paint,
+        else => .layout,
+    };
+}
+
+/// `kind` with a change of a group of kind `change` added.
+pub fn addGroupChange(kind: *ChangeKind, change: GroupChange) void {
+    const p = switch (kind.*) {
+        .layout => return,
+        .paint => |*p| p,
+    };
+    switch (change) {
+        .layout => kind.* = .layout,
+        .paint => {},
+        .color => p.color = true,
+        .border_colors => p.border_colors = true,
+        .transform => p.transform = true,
+        .svg_paint => p.svg_paint = true,
+        .text_shadow => p.text_shadow = true,
+    }
+}
+
+/// What a change of `property`'s cascaded values changes: `groupChange` of each
+/// group it sets (`all`: layout).
+pub fn propertyChange(property: zss.property.Property) ChangeKind {
+    const table = comptime blk: {
+        @setEvalBranchQuota(200_000);
+        var t = std.EnumArray(zss.property.Property, ChangeKind).initFill(.{ .paint = .{ .color = false, .border_colors = false } });
+        for (std.enums.values(zss.property.Property)) |p| {
+            if (p == .all) {
+                t.set(p, .layout);
+                continue;
+            }
+            var kind = t.get(p);
+            for (p.affectedFields()) |group_fields| addGroupChange(&kind, groupChange(group_fields[0]));
+            t.set(p, kind);
+        }
+        break :blk t;
+    };
+    return table.get(property);
+}
+
+/// An element's own declared custom properties are not compared: a custom
+/// property changes what is rendered only through var() (CSS Variables 1 §3),
+/// and what the element's own var() substitute is in its new values.
+/// `custom_properties.resolveSubtrees` reports the descendants whose var()
+/// substitute something else (`custom_properties.VarChange`).
 pub fn classifyChange(env: *const Environment, change: *const Change) ChangeKind {
     const previous = change.previous orelse return .layout;
     const storage = env.cascade_db.getStorage(change.node) orelse return .layout;
     if (!std.meta.eql(previous.all, storage.all)) return .layout;
-    if (!eqlCustomProperties(&previous.custom_properties, &storage.custom_properties)) return .layout;
-    var color = false;
-    var border_colors = false;
-    var transform = false;
-    var svg_paint = false;
-    var text_shadow = false;
+    var kind: ChangeKind = .{ .paint = .{ .color = false, .border_colors = false } };
     inline for (comptime std.enums.values(zss.values.groups.Tag)) |tag| {
-        if (!groupEql(tag, previous.group_map, storage.group_map)) switch (tag) {
-            .color => color = true,
-            // SVG content has no boxes (the SVG painter reads the values).
-            .svg_paint => svg_paint = true,
-            .text_shadow => text_shadow = true,
-            .border_colors => border_colors = true,
-            .transform => transform = true,
-            // `animation-*` changes neither layout nor paint by itself: the host's
-            // animations read the new values and change what they animate.
-            // `opacity` is a field of the element's box, read by the painter
-            // only (no box, stacking context or geometry depends on it here).
-            // `box-shadow` is ink overflow only (§6.1.3: no effect on layout or
-            // scrollable overflow).
-            // `mask-*`: paint only (CSS Masking 1 §7: no effect on geometry or hit
-            // testing); the stacking context it makes is read from computed values.
-            // Text decorations are drawn over the text (CSS Text Decoration 3 §2:
-            // no effect on layout); the painter reads them from computed values.
-            // Outlines take no space (CSS UI 4 §5) and are painted from computed values.
-            // `object-fit` / `object-position` place a replaced element's content in
-            // its content box (CSS Images 3 §5.5: the box's size does not depend on it).
-            .background_color, .background_clip, .background, .animation, .opacity, .box_shadow, .mask, .text_decoration, .outline, .object, .svg_stop => {},
-            else => return .layout,
-        };
+        if (!groupEql(tag, previous.group_map, storage.group_map)) {
+            addGroupChange(&kind, comptime groupChange(tag));
+            if (kind == .layout) return .layout;
+        }
     }
-    return .{ .paint = .{ .color = color, .border_colors = border_colors, .transform = transform, .svg_paint = svg_paint, .text_shadow = text_shadow } };
+    return kind;
 }
 
 /// What makes `classifyChange` answer `.layout` for `change`, for a host's log:
@@ -2192,24 +2283,12 @@ pub fn layoutChangeName(env: *const Environment, change: *const Change) ?[]const
     const previous = change.previous orelse return "no previous values";
     const storage = env.cascade_db.getStorage(change.node) orelse return "no values";
     if (!std.meta.eql(previous.all, storage.all)) return "all";
-    if (!eqlCustomProperties(&previous.custom_properties, &storage.custom_properties)) return "custom properties";
     inline for (comptime std.enums.values(zss.values.groups.Tag)) |tag| {
-        if (!groupEql(tag, previous.group_map, storage.group_map)) switch (tag) {
-            .color, .border_colors, .background_color, .background_clip, .background, .animation, .opacity, .box_shadow, .mask, .transform, .svg_paint, .text_decoration, .outline, .text_shadow, .object, .svg_stop => {},
-            else => return @tagName(tag),
-        };
+        if (comptime groupChange(tag) == .layout) {
+            if (!groupEql(tag, previous.group_map, storage.group_map)) return @tagName(tag);
+        }
     }
     return null;
-}
-
-fn eqlCustomProperties(a: *const std.StringHashMapUnmanaged([]const u8), b: *const std.StringHashMapUnmanaged([]const u8)) bool {
-    if (a.count() != b.count()) return false;
-    var it = a.iterator();
-    while (it.next()) |entry| {
-        const other = b.get(entry.key_ptr.*) orelse return false;
-        if (!std.mem.eql(u8, entry.value_ptr.*, other)) return false;
-    }
-    return true;
 }
 
 /// Whether `group` has the same cascaded values in the two maps (values
@@ -2389,12 +2468,13 @@ pub fn restyle(indexes: *const RestyleIndexes, env: *Environment, requested: []c
         if (changed != null) previous = .{
             .group_map = storage.group_map,
             .all = storage.all,
-            .custom_properties = try storage.custom_properties.clone(temp_allocator),
         };
-        errdefer if (previous) |*p| p.custom_properties.deinit(temp_allocator);
         // The computed custom properties stay until they are resolved again:
         // `custom_properties.resolveSubtrees` compares the new ones with them.
         const computed_custom = storage.computed_custom;
+        // (The lists stay in the database's arena.)
+        const old_pending = storage.pending.items;
+        const old_rtl_pending = storage.rtl_pending.items;
         storage.reset();
         storage.computed_custom = computed_custom;
         storage.applied_hash = 0;
@@ -2424,18 +2504,19 @@ pub fn restyle(indexes: *const RestyleIndexes, env: *Environment, requested: []c
                 pseudo_changed = true;
             }
         }
+        // The same blocks: no `Change` says that what its var() substitute differs
+        // (an ancestor's custom properties changed), so `custom_properties`
+        // compares that with what it substituted before.
+        if (storage.applied_hash == old_hash) {
+            Database.Storage.keepResolved(storage.pending.items, old_pending);
+            Database.Storage.keepResolved(storage.rtl_pending.items, old_rtl_pending);
+        }
         if (changed) |list_out| {
             if (pseudo_changed or storage.applied_hash != old_hash) {
-                if (pseudo_changed) {
-                    previous.?.custom_properties.deinit(temp_allocator);
-                    previous = null;
-                }
+                if (pseudo_changed) previous = null;
                 try list_out.append(temp_allocator, .{ .node = node, .previous = previous });
-                previous = null;
-            } else {
-                previous.?.custom_properties.deinit(temp_allocator);
-                previous = null;
             }
+            previous = null;
         }
     }
 }
