@@ -241,6 +241,17 @@ pub const Database = struct {
         /// fields of their property (those fields hold `unset` until
         /// `zss.custom_properties.resolve` substitutes and parses them).
         pending: std.ArrayListUnmanaged(PendingValue) = .{},
+        /// CSS Logical 1 §4 / Cascade 5 §6.4: the cascaded values of the flow-relative
+        /// groups (`Declarations.isFlowGroup`) as an element whose `direction` is `rtl`
+        /// has them (blocks applied with their `rtl_headers`). Kept only from the first
+        /// block that declares a logical property (`rtl_active`; until then both are
+        /// the same: started as a copy). `StyleComputer` takes them for an `rtl`
+        /// element.
+        rtl_map: Map = .{},
+        rtl_active: bool = false,
+        /// `pending` as the `rtl` cascade has it (the fields it won in `rtl_map`;
+        /// those of a logical property mirrored, `rtlField`).
+        rtl_pending: std.ArrayListUnmanaged(PendingValue) = .{},
         /// A hash of the declaration blocks applied, in cascade order (0:
         /// none). The same blocks give the same cascaded values, so
         /// `restyle` reports an element as changed only when this changes.
@@ -288,6 +299,7 @@ pub const Database = struct {
             // TODO: The 'all' property does not affect some properties
             if (storage.all != null) return;
 
+            if (!storage.rtl_active and decls.hasRtl(block)) try storage.startRtl(db, allocator);
             const block_id = @intFromEnum(block);
             // var()-containing declarations win the fields still undeclared.
             if (decls.pending_map.get(block_id)) |pending| {
@@ -299,6 +311,14 @@ pub const Database = struct {
                     defer db.arena = arena.state;
                     try storage.pending.append(arena.allocator(), .{ .property = pd.property, .text = pd.text, .mask = won });
                 }
+                if (storage.rtl_active) for (pending.items) |pd| {
+                    if (pd.importance != importance) continue;
+                    const won = storage.undeclaredFieldsRtl(pd.property, pd.mask);
+                    if (won == 0) continue;
+                    var arena = db.arena.promote(allocator);
+                    defer db.arena = arena.state;
+                    try storage.rtl_pending.append(arena.allocator(), .{ .property = pd.property, .text = pd.text, .mask = won });
+                };
             }
 
             if (decls.getAll(block, importance)) |all| storage.all = all;
@@ -330,6 +350,9 @@ pub const Database = struct {
                             },
                         };
                         decls.apply(comptime_group, block, importance, cascaded_values);
+                        if (comptime zss.Declarations.isFlowGroup(comptime_group)) if (storage.rtl_active) {
+                            decls.applyRtl(comptime_group, block, importance, try storage.rtlGroupValues(db, allocator, comptime_group));
+                        };
                     },
                 }
             }
@@ -418,6 +441,120 @@ pub const Database = struct {
             }
         }
 
+        /// Start the `rtl` cascade (`rtl_map`): a copy of the flow-relative groups and
+        /// of the pending declarations cascaded so far.
+        fn startRtl(storage: *Storage, db: *Database, allocator: Allocator) !void {
+            storage.rtl_active = true;
+            inline for (comptime std.enums.values(groups.Tag)) |group| {
+                if (comptime !zss.Declarations.isFlowGroup(group)) continue;
+                if (storage.getPtr(group)) |from| (try storage.rtlGroupValues(db, allocator, group)).* = from.*;
+            }
+            var arena = db.arena.promote(allocator);
+            defer db.arena = arena.state;
+            try storage.rtl_pending.appendSlice(arena.allocator(), storage.pending.items);
+        }
+
+        /// The `rtl` cascaded values of flow-relative `group`, created (all undeclared)
+        /// if absent.
+        pub fn rtlGroupValues(storage: *Storage, db: *Database, allocator: Allocator, comptime group: groups.Tag) !*group.CascadedValues() {
+            const needs_init = !storage.rtl_map.contains(group);
+            const map_value = if (needs_init) storage.rtl_map.putUninitialized(group) else storage.rtl_map.getPtrAssertContains(group);
+            const CascadedValues = group.CascadedValues();
+            switch (comptime canFitWithinUsize(CascadedValues)) {
+                true => {
+                    const values: *CascadedValues = @ptrCast(map_value);
+                    if (needs_init) values.* = .{};
+                    return values;
+                },
+                false => {
+                    if (needs_init) {
+                        var arena = db.arena.promote(allocator);
+                        defer db.arena = arena.state;
+                        const values = try arena.allocator().create(CascadedValues);
+                        values.* = .{};
+                        map_value.* = @intFromPtr(values);
+                    }
+                    return @ptrFromInt(map_value.*);
+                },
+            }
+        }
+
+        /// The `rtl` cascaded values of flow-relative `group` (`rtl_map`), or null.
+        pub fn getPtrRtl(storage: *const Storage, comptime group: groups.Tag) ?*const group.CascadedValues() {
+            const map_value_ptr = storage.rtl_map.getPtrConst(group) orelse return null;
+            const CascadedValues = group.CascadedValues();
+            return switch (comptime canFitWithinUsize(CascadedValues)) {
+                true => @ptrCast(map_value_ptr),
+                false => @ptrFromInt(map_value_ptr.*),
+            };
+        }
+
+        /// The field of `rtl_map` a declaration of `property` sets for `field`: mirrored
+        /// when the property is flow-relative.
+        fn rtlField(comptime property: zss.property.Property, comptime group: groups.Tag, comptime field: group.FieldEnum()) group.FieldEnum() {
+            @setEvalBranchQuota(1_000_000);
+            return if (comptime zss.property.isFlowRelative(property)) zss.Declarations.flipField(group, field) else field;
+        }
+
+        /// `undeclaredFields` in the `rtl` cascade: of the flow-relative groups only
+        /// (the others are the same in both).
+        pub fn undeclaredFieldsRtl(storage: *const Storage, property: zss.property.Property, mask: u32) u32 {
+            switch (property) {
+                .all => return 0,
+                inline else => |p| {
+                    var result: u32 = 0;
+                    var bit: u5 = 0;
+                    inline for (comptime p.affectedFields()) |group_fields| {
+                        const group = group_fields[0];
+                        const values = storage.getPtrRtl(group);
+                        inline for (group_fields[1]) |field| {
+                            if (comptime zss.Declarations.isFlowGroup(group)) if (mask & (@as(u32, 1) << bit) != 0) {
+                                const undeclared = if (values) |v| @field(v, @tagName(rtlField(p, group, field))) == .undeclared else true;
+                                if (undeclared) result |= @as(u32, 1) << bit;
+                            };
+                            bit +%= 1;
+                        }
+                    }
+                    return result;
+                },
+            }
+        }
+
+        /// `setFields` in the `rtl` cascade (flow-relative groups only).
+        pub fn setFieldsRtl(storage: *Storage, db: *Database, allocator: Allocator, property: zss.property.Property, mask: u32, comptime value: enum { undeclared, unset }, only_undeclared: bool) !void {
+            switch (property) {
+                .all => {},
+                inline else => |p| {
+                    var bit: u5 = 0;
+                    inline for (comptime p.affectedFields()) |group_fields| {
+                        const group = group_fields[0];
+                        inline for (group_fields[1]) |field| {
+                            if (comptime zss.Declarations.isFlowGroup(group)) if (mask & (@as(u32, 1) << bit) != 0) {
+                                const values = try storage.rtlGroupValues(db, allocator, group);
+                                const dest = &@field(values, @tagName(rtlField(p, group, field)));
+                                if (!only_undeclared or dest.* == .undeclared) dest.* = switch (value) {
+                                    .undeclared => .undeclared,
+                                    .unset => .unset,
+                                };
+                            };
+                            bit +%= 1;
+                        }
+                    }
+                },
+            }
+        }
+
+        /// The flow-relative groups of `block` applied to `rtl_map` only (a pending
+        /// declaration's substituted block, `zss.custom_properties`).
+        pub fn applyDeclBlockRtl(storage: *Storage, db: *Database, allocator: Allocator, decls: *const zss.Declarations, block: zss.Declarations.Block, importance: Importance) !void {
+            var iterator = decls.groupIterator(block, importance);
+            while (iterator.next()) |group| switch (group) {
+                inline else => |g| if (comptime zss.Declarations.isFlowGroup(g)) {
+                    decls.applyRtl(g, block, importance, try storage.rtlGroupValues(db, allocator, g));
+                },
+            };
+        }
+
         /// If there is a cascaded value for the value group `group`, returns a pointer to it. Otherwise returns `null`.
         pub fn getPtr(storage: *const Storage, comptime group: groups.Tag) ?*const group.CascadedValues() {
             const map_value_ptr = storage.group_map.getPtrConst(group) orelse return null;
@@ -457,6 +594,9 @@ pub const Database = struct {
 
         pub fn reset(storage: *Storage) void {
             storage.pending = .{};
+            storage.rtl_pending = .{};
+            storage.rtl_map = .{};
+            storage.rtl_active = false;
             storage.computed_custom = null;
             storage.custom_properties.clearRetainingCapacity();
             storage.group_map = .{}; // TODO: Leaks memory (but okay, because of arena allocation)

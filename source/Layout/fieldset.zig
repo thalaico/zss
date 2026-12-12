@@ -118,16 +118,33 @@ pub fn place(subtree: Subtree.View, index: Subtree.Size, skip: Subtree.Size) voi
 /// content width less its border box, neither margin counted (`margin: 0 30px 0 10px`:
 /// 10 + (300 − w) / 2) — Blink `ComputeLegendInlineOffset`, measured. Only `left`, `center` and `right`
 /// count (Blink, measured: `justify-self: end` leaves the legend at the start; it has no
-/// `justify-self` for block-level boxes, #80). Left-to-right only.
+/// `justify-self` for block-level boxes, #80).
+///
+/// In logical terms (Blink): the border box is at its start margin from the content
+/// box's inline start, `center` adds half the free space, and the side at the inline
+/// end (`right` in `ltr`, `left` in an `rtl` fieldset: CSS Writing Modes 4 §2.1) puts
+/// it at the end, margins ignored. An `rtl` fieldset's inline start is its right edge
+/// (measured: its legend is at the right; `text-align` does not move it).
 fn justifyOffset(subtree: Subtree.View, legend: Subtree.Size, content_w: Unit) Unit {
     const flags = subtree.items(.intrinsic)[legend];
     if (flags.margin_start_auto or flags.margin_end_auto) return 0;
     const lbo = subtree.items(.box_offsets)[legend];
-    return switch (flags.justify_self) {
-        .center => @divTrunc(content_w -| lbo.border_size.w, 2),
-        .right => content_w -| lbo.border_pos.x -| lbo.border_size.w,
-        else => 0,
-    };
+    const margins = subtree.items(.margins)[legend];
+    const rtl = flags.cb_rtl;
+    const w = lbo.border_size.w;
+    // (The margin at the containing block's end was solved by §10.3.3: the start one
+    // is as specified.)
+    const start_margin = if (rtl) margins.right else margins.left;
+    const at_end = if (rtl) flags.justify_self == .left else flags.justify_self == .right;
+    const start: Unit = if (at_end)
+        content_w -| w
+    else if (flags.justify_self == .center)
+        start_margin +| @divTrunc(content_w -| w, 2)
+    else
+        start_margin;
+    // The border box's left edge, and the margin box's offset from it.
+    const border_x = if (rtl) content_w -| start -| w else start;
+    return border_x -| lbo.border_pos.x;
 }
 
 /// After box generation of fieldset block `index` with a rendered legend: give back its

@@ -205,6 +205,10 @@ pub const PseudoClass = enum {
     invalid,
     in_range,
     out_of_range,
+    /// `:dir(ltr)` / `:dir(rtl)` (Selectors 4 §8.1): the element's directionality
+    /// as the document language defines it (HTML §3.2.6.4, `Environment.directionalityRtl`).
+    dir_ltr,
+    dir_rtl,
     /// Blink's `:-internal-list-box`, parsed in the UA sheet only: a `select`
     /// rendered as a list box (HTML §15.5.16: a `multiple` attribute or a display
     /// size above 1; `zss.select.isDropDown` is the other kind).
@@ -307,7 +311,7 @@ fn compoundTestsState(data: []const Data, start: Data.ListIndex, end: Data.ListI
                 switch (pc) {
                     .root, .scope, .host, .unrecognized, .hover, .active, .focus, .focus_within, .focus_visible => {},
                     .first_child, .last_child, .only_child, .first_of_type, .last_of_type, .only_of_type, .nth_child, .nth_last_child, .nth_of_type, .nth_last_of_type, .empty => {},
-                    .link, .visited, .any_link, .enabled, .disabled, .checked, .lang, .target, .required, .optional, .read_only, .read_write, .placeholder_shown, .default, .indeterminate, .defined, .valid, .invalid, .in_range, .out_of_range, .internal_list_box => return true,
+                    .link, .visited, .any_link, .enabled, .disabled, .checked, .lang, .target, .required, .optional, .read_only, .read_write, .placeholder_shown, .default, .indeterminate, .defined, .valid, .invalid, .in_range, .out_of_range, .internal_list_box, .dir_ltr, .dir_rtl => return true,
                 }
                 idx += pseudoClassPayload(pc);
             },
@@ -797,6 +801,16 @@ pub const InvalidationFeatures = struct {
                         // An ancestor's attribute: its descendants match by it.
                         .lang => try putReach(&f.attributes, allocator, try env.addAttributeNameFromString("lang"), right.merge(.{ .descendants = true })),
                         .disabled, .enabled => try putReach(&f.attributes, allocator, try env.addAttributeNameFromString("disabled"), right.merge(.{ .descendants = true })),
+                        // An ancestor's `dir` decides the directionality of its
+                        // descendants; a `dir=auto` element's comes from its
+                        // contents (children) and an input's `value` / `type`.
+                        .dir_ltr, .dir_rtl => {
+                            inline for (.{ "dir", "value", "type" }) |name| {
+                                try putReach(&f.attributes, allocator, try env.addAttributeNameFromString(name), right.merge(.{ .descendants = true }));
+                            }
+                            f.structural = true;
+                            structural = true;
+                        },
                         // From the select's own attributes.
                         .internal_list_box => inline for (.{ "multiple", "size" }) |name| {
                             try putReach(&f.attributes, allocator, try env.addAttributeNameFromString(name), right);
@@ -1848,6 +1862,8 @@ pub fn Matcher(comptime Tree: type) type {
                     return tree.state(element, .disabled);
                 },
                 .checked => return matchChecked(tree, element, allocator),
+                .dir_rtl => return tree.state(element, .dir_rtl),
+                .dir_ltr => return !tree.state(element, .dir_rtl),
                 .indeterminate => return tree.state(element, .indeterminate),
                 .valid => return tree.state(element, .valid),
                 .invalid => return tree.state(element, .invalid),

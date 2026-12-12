@@ -77,15 +77,18 @@ pub fn usedInlineSizeIn(layout: *Layout, subtree: Subtree.View, subtree_id: Subt
     const flags = subtree.items(.intrinsic)[index];
     const edges = bo.border_size.w -| bo.content_size.w;
 
-    // Start from the specified margins: the used end margin of an
-    // over-constrained block absorbed the old leftover space. Percentage
-    // margins (stored as 0) keep their used value.
+    // Start from the specified margins: the used margin at the containing block's
+    // end (the right one, the left in `rtl`: `solve.inlineMargins`) of an
+    // over-constrained block absorbed the old leftover space. Percentage margins
+    // (stored as 0) keep their used value.
     const specified = subtree.items(.specified_margins)[index];
-    var margin_left: Unit = if (flags.margin_start_auto) 0 else if (specified[0] != 0) specified[0] else margins.left;
     // (A table's used end margin took the space its columns left: not kept. Not
     // done: a percentage end margin on a table, which is lost here.)
     const keep_end = flags.width == .auto and !table.isTable(layout, subtree_id, index);
-    var margin_right: Unit = if (flags.margin_end_auto) 0 else if (specified[1] != 0) specified[1] else if (keep_end) margins.right else 0;
+    const keep_left = !flags.cb_rtl or keep_end;
+    const keep_right = flags.cb_rtl or keep_end;
+    var margin_left: Unit = if (flags.margin_start_auto) 0 else if (specified[0] != 0) specified[0] else if (keep_left) margins.left else 0;
+    var margin_right: Unit = if (flags.margin_end_auto) 0 else if (specified[1] != 0) specified[1] else if (keep_right) margins.right else 0;
     // Percentage margins are of this containing block (CSS 2.1 §8.3).
     if (flags.percent_edges) if (percentInlineMargins(layout, subtree, index, percent_base)) |m| {
         if (m[0]) |v| margin_left = v;
@@ -116,15 +119,9 @@ pub fn usedInlineSizeIn(layout: *Layout, subtree: Subtree.View, subtree_id: Subt
     if (flags.width != .auto or clamped) {
         // CSS 2.1 §10.3.3: auto margins take the remaining space (equally
         // when both are auto); with neither auto the end margin is ignored.
-        const remaining = cb_width -| content_w -| edges;
-        if (flags.margin_start_auto and flags.margin_end_auto) {
-            margin_left = @max(0, @divFloor(remaining, 2));
-            margin_right = remaining -| margin_left;
-        } else if (flags.margin_start_auto) {
-            margin_left = remaining -| margin_right;
-        } else {
-            margin_right = remaining -| margin_left;
-        }
+        const m = solve.inlineMargins(cb_width -| content_w -| edges, flags.margin_start_auto, flags.margin_end_auto, margin_left, margin_right, flags.cb_rtl);
+        margin_left = m[0];
+        margin_right = m[1];
     }
     return .{ .margin_left = margin_left, .margin_right = margin_right, .content_w = content_w };
 }
@@ -160,6 +157,12 @@ fn percentInlineMargins(layout: *Layout, subtree: Subtree.View, index: Subtree.S
 /// The end margin of block `index` as specified, a percentage of `base` (its
 /// containing block's width); an `auto` one is 0. (The used one may have taken the
 /// space an over-constrained width left.)
+/// The left margin of block `index` as specified (a percentage of `base`).
+pub fn startMargin(layout: *Layout, subtree: Subtree.View, index: Subtree.Size, base: Unit) Unit {
+    if (subtree.items(.intrinsic)[index].percent_edges) if (percentInlineMargins(layout, subtree, index, base)) |m| if (m[0]) |v| return v;
+    return subtree.items(.specified_margins)[index][0];
+}
+
 pub fn endMargin(layout: *Layout, subtree: Subtree.View, index: Subtree.Size, base: Unit) Unit {
     if (subtree.items(.intrinsic)[index].percent_edges) if (percentInlineMargins(layout, subtree, index, base)) |m| if (m[1]) |v| return v;
     return subtree.items(.specified_margins)[index][1];
@@ -322,15 +325,9 @@ pub fn relayoutBlockIn(layout: *Layout, subtree: Subtree.View, subtree_id: Subtr
     // alignment, which no relayout redoes).
     if (bo.content_size.w != used.content_w and table.isTable(layout, subtree_id, index)) {
         const flags = subtree.items(.intrinsic)[index];
-        const remaining = cb_width -| bo.border_size.w;
-        if (flags.margin_start_auto and flags.margin_end_auto) {
-            margins.left = @max(0, @divFloor(remaining, 2));
-            margins.right = remaining -| margins.left;
-        } else if (flags.margin_start_auto) {
-            margins.left = remaining -| margins.right;
-        } else {
-            margins.right = remaining -| margins.left;
-        }
+        const m = solve.inlineMargins(cb_width -| bo.border_size.w, flags.margin_start_auto, flags.margin_end_auto, margins.left, margins.right, flags.cb_rtl);
+        margins.left = m[0];
+        margins.right = m[1];
         bo.border_pos.x = margins.left;
     }
 }
@@ -499,7 +496,7 @@ fn relayoutContentAuto(layout: *Layout, subtree: Subtree.View, subtree_id: Subtr
     // A formatting context with floats is laid out top-down (bfc.zig).
     if (subtree.items(.bfc_floats)[index]) {
         const parts = bfc.layoutBfcParts(layout, subtree, subtree_id, index, skip, content_w);
-        var height = @max(@max(parts.content, parts.floats), markers.place(layout, subtree, index, skip, subtree.items(.box_offsets)[index].content_pos.x));
+        var height = @max(@max(parts.content, parts.floats), markers.place(layout, subtree, index, skip, subtree.items(.box_offsets)[index].content_pos.x, subtree.items(.box_offsets)[index].border_size.w));
         const clamp_lines = subtree.items(.intrinsic)[index].line_clamp;
         if (clamp_lines != 0) if (line_clamp.clamp(layout, subtree, index, line_clamp.stored(subtree, index), clamp_lines, false)) |h| {
             height = @max(h, parts.floats);
@@ -530,7 +527,7 @@ fn relayoutContentAuto(layout: *Layout, subtree: Subtree.View, subtree_id: Subtr
         return;
     };
     // An outside list marker (CSS Lists 3 §3.5), against the new first line.
-    const marker_floor = markers.place(layout, subtree, index, skip, subtree.items(.box_offsets)[index].content_pos.x);
+    const marker_floor = markers.place(layout, subtree, index, skip, subtree.items(.box_offsets)[index].content_pos.x, subtree.items(.box_offsets)[index].border_size.w);
     const end_edges = bo.border_size.h -| bo.content_pos.y -| bo.content_size.h;
     const auto_height = @max(flow.autoHeight(bfc_root, height_auto, end_edges, result), marker_floor);
     contentLaidOut(subtree, index, auto_height);

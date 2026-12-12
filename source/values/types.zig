@@ -648,15 +648,27 @@ pub const AlignSelf = enum {
     center,
     baseline,
     /// `justify-self` only (CSS-ALIGN-3 §6.1: `left | right`): the line-left /
-    /// line-right edge. zss lays out left-to-right only, where they are `start` /
-    /// `end` (`resolve`).
+    /// line-right edge (kept physical by grid layout, `grid.columnAlignment`).
     left,
     right,
+    /// CSS-ALIGN-3 §4.1 `self-start | self-end`: the edge of the item's own start /
+    /// end side in the axis (`resolveIn`).
+    self_start,
+    self_end,
 
     /// The value used for the item: `auto` is the container's `align-items` /
     /// `justify-items` (CSS-ALIGN-3 §6.1, §6.2).
     pub fn resolve(self: AlignSelf, items: AlignItems) AlignItems {
+        return self.resolveIn(items, false);
+    }
+
+    /// `resolve` in an axis where the item's own start side is the container's end
+    /// side (`swapped`: its `direction` differs from the container's, in the inline
+    /// axis — `IntrinsicFlags.direction_differs`): `self-start` is then `end`.
+    pub fn resolveIn(self: AlignSelf, items: AlignItems, swapped: bool) AlignItems {
         return switch (self) {
+            .self_start => if (swapped) .end else .start,
+            .self_end => if (swapped) .start else .end,
             .left => .start,
             .right => .end,
             .auto => items,
@@ -1766,8 +1778,8 @@ pub const Cursor = enum {
 };
 
 pub const TextAlign = enum {
-    /// The initial value (CSS-TEXT-3 §7.1): the line-start side — `left`
-    /// in the only direction zss lays out (ltr).
+    /// The initial value (CSS-TEXT-3 §7.1): the line-start side (right in an `rtl`
+    /// block container, CSS Writing Modes 4 §2.1).
     start,
     end,
     left,
@@ -1828,6 +1840,9 @@ pub const BorderCollapse = enum { separate, collapse };
 /// CSS 2.1 §17.4.1 `caption-side` (inherited). CSS Tables 3 lists no other value; the
 /// logical ones of CSS Logical 1 are not parsed (as Chromium).
 pub const CaptionSide = enum { top, bottom };
+
+/// CSS Writing Modes 4 §2.1 `direction: ltr | rtl` (inherited): the inline base direction.
+pub const InlineDirection = enum { ltr, rtl };
 
 /// CSS 2.1 §17.5.2 / CSS Tables 3 §3.5.1 `table-layout` (not inherited).
 pub const TableLayout = enum { auto, fixed };

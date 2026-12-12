@@ -124,8 +124,14 @@ const Flex = struct {
     index: Subtree.Size,
     info: *const FlexContainerInfo,
     column: bool,
+    /// The main / cross axis runs against its physical axis (`mainFlipped`,
+    /// `crossFlipped`): the positions are mirrored.
     reverse: bool,
     wrap_reverse: bool,
+    /// The main-start / cross-start is not the writing mode's start (`-reverse`,
+    /// `wrap-reverse`): what `start` / `end` mean (Box Alignment 3 §4.2).
+    start_reverse: bool,
+    start_wrap_reverse: bool,
     multi_line: bool,
     /// The container's content box: its width, and its height when definite.
     width: Unit,
@@ -169,8 +175,10 @@ pub fn layoutFlex(
         .index = index,
         .info = info,
         .column = info.isColumn(),
-        .reverse = info.isReverse(),
-        .wrap_reverse = info.wrap == .wrap_reverse,
+        .reverse = info.mainFlipped(),
+        .wrap_reverse = info.crossFlipped(),
+        .start_reverse = info.isReverse(),
+        .start_wrap_reverse = info.wrap == .wrap_reverse,
         .multi_line = info.wrap != .nowrap,
         .width = container_width,
         .height = container_height,
@@ -353,7 +361,7 @@ fn collectItems(f: *Flex, skip: Subtree.Size) !void {
             item.shrink = 0;
         }
         ordered = ordered or item.order != 0;
-        item.alignment = itemAlignment(subtree.items(.align_self)[child], f.info.align_items, f.wrap_reverse);
+        item.alignment = itemAlignment(subtree.items(.align_self)[child], f.info.align_items, f.start_wrap_reverse, f.column and subtree.items(.intrinsic)[child].direction_differs);
 
         // An auto margin is zero until alignment gives it free space (§9.5 step 12,
         // §9.6 step 13); an earlier layout may have left its share in it.
@@ -393,8 +401,11 @@ fn collectItems(f: *Flex, skip: Subtree.Size) !void {
 /// §6.2): `auto` is the container's `align-items`; `normal` behaves as `stretch`;
 /// `start` / `end` are the edges of the container, whichever of them the cross
 /// start is.
-pub fn itemAlignment(self: types.AlignSelf, align_items: types.AlignItems, wrap_reverse: bool) Alignment {
+/// `swapped`: the cross axis is the inline axis (a column) and the item's `direction`
+/// differs from the container's (`self-start` / `self-end`, `AlignSelf.resolveIn`).
+pub fn itemAlignment(self: types.AlignSelf, align_items: types.AlignItems, wrap_reverse: bool, swapped: bool) Alignment {
     const value: types.AlignItems = switch (self) {
+        .self_start, .self_end => self.resolveIn(align_items, swapped),
         .auto => align_items,
         // (`justify-self` values: no `align-self` has them.)
         .left => .start,
@@ -422,9 +433,13 @@ pub fn itemAlignment(self: types.AlignSelf, align_items: types.AlignItems, wrap_
 /// `justify-content` relative to the main start (§8.2, Box Alignment 3 §5.1):
 /// `normal` and `stretch` behave as `flex-start`; `start` / `end` / `left` /
 /// `right` are edges of the container, whichever of them the main start is.
-pub fn justification(value: types.JustifyContent, column: bool, reverse: bool) Justification {
+/// `reverse`: the main-start is the writing mode's end (`-reverse`); `flipped`: it
+/// is the physical right or bottom (`FlexContainerInfo.mainFlipped`).
+pub fn justification(value: types.JustifyContent, column: bool, reverse: bool, flipped: bool) Justification {
     const at_start: Justification = if (reverse) .flex_end else .flex_start;
     const at_end: Justification = if (reverse) .flex_start else .flex_end;
+    const at_left: Justification = if (flipped) .flex_end else .flex_start;
+    const at_right: Justification = if (flipped) .flex_start else .flex_end;
     return switch (value) {
         // (`baseline` is a value of `align-content` only; aligned as `start`.)
         .normal, .stretch, .flex_start, .baseline => .flex_start,
@@ -436,8 +451,8 @@ pub fn justification(value: types.JustifyContent, column: bool, reverse: bool) J
         .start => at_start,
         .end => at_end,
         // Only a row's main axis is the left-right one; elsewhere they are `start`.
-        .left => at_start,
-        .right => if (column) at_start else at_end,
+        .left => if (column) at_start else at_left,
+        .right => if (column) at_start else at_right,
     };
 }
 
@@ -709,7 +724,7 @@ pub fn stretchedItemContribution(layout: *Layout, subtree: Subtree.View, child: 
     if (subtree.items(.type)[child] != .block) return null;
     const flags = subtree.items(.intrinsic)[child];
     if (flags.margin_top_auto or flags.margin_bottom_auto) return null;
-    if (itemAlignment(subtree.items(.align_self)[child], info.align_items, false) != .stretch) return null;
+    if (itemAlignment(subtree.items(.align_self)[child], info.align_items, false, false) != .stretch) return null;
     const margins = subtree.items(.specified_margins)[child];
     const m = subtree.items(.margins)[child];
     const w = stretchedRatioWidth(layout, subtree, child, content_h -| m.top -| m.bottom) orelse return null;
@@ -1250,7 +1265,7 @@ fn alignMain(f: *Flex, items: []Item, inner_main: Unit, gap: Unit) void {
     // `justify-content` (§8.2). With negative free space `center` and `flex-end`
     // keep their alignment and overflow the main-start edge; the distributed
     // values fall back to `flex-start` (`space-between`) and a safe `center`.
-    const logical = justification(f.info.justify_content, f.column, f.reverse);
+    const logical = justification(f.info.justify_content, f.column, f.start_reverse, f.reverse);
     const physical: Justification = if (!f.reverse) logical else switch (logical) {
         .flex_start => .flex_end,
         .flex_end => .flex_start,
@@ -1330,8 +1345,8 @@ fn alignLines(f: *Flex, lines: []Line, inner_cross: Unit, lines_extent: Unit, ga
     const count: i64 = @intCast(lines.len);
     const free: i64 = if (f.multi_line) @as(i64, inner_cross) - @as(i64, lines_extent) else 0;
     var spaces: i64 = 0;
-    const at_start: types.JustifyContent = if (f.wrap_reverse) .flex_end else .flex_start;
-    const at_end: types.JustifyContent = if (f.wrap_reverse) .flex_start else .flex_end;
+    const at_start: types.JustifyContent = if (f.start_wrap_reverse) .flex_end else .flex_start;
+    const at_end: types.JustifyContent = if (f.start_wrap_reverse) .flex_start else .flex_end;
     const value: types.JustifyContent = switch (f.info.align_content) {
         .start, .left => at_start,
         .end, .right => at_end,
@@ -1374,22 +1389,23 @@ fn alignLines(f: *Flex, lines: []Line, inner_cross: Unit, lines_extent: Unit, ga
 /// child's `align-self` in the cross axis.
 pub const StaticEdge = enum { start, center, end };
 
-pub fn staticAlignment(info: *const FlexContainerInfo, align_self: types.AlignSelf) [2]StaticEdge {
+/// `swapped`: as `itemAlignment`'s, for the child.
+pub fn staticAlignment(info: *const FlexContainerInfo, align_self: types.AlignSelf, swapped: bool) [2]StaticEdge {
     const column = info.isColumn();
     const wrap_reverse = info.wrap == .wrap_reverse;
-    const main_logical: StaticEdge = switch (justification(info.justify_content, column, info.isReverse())) {
+    const main_logical: StaticEdge = switch (justification(info.justify_content, column, info.isReverse(), info.mainFlipped())) {
         .flex_start, .space_between => .start,
         .flex_end => .end,
         .center, .space_around, .space_evenly => .center,
     };
-    const cross_logical: StaticEdge = switch (itemAlignment(align_self, info.align_items, wrap_reverse)) {
+    const cross_logical: StaticEdge = switch (itemAlignment(align_self, info.align_items, wrap_reverse, swapped)) {
         .flex_start, .stretch => .start,
         .flex_end => .end,
         .center => .center,
         .baseline => if (wrap_reverse) .end else .start,
     };
-    const main = if (info.isReverse()) flipEdge(main_logical) else main_logical;
-    const cross = if (wrap_reverse) flipEdge(cross_logical) else cross_logical;
+    const main = if (info.mainFlipped()) flipEdge(main_logical) else main_logical;
+    const cross = if (info.crossFlipped()) flipEdge(cross_logical) else cross_logical;
     return if (column) .{ cross, main } else .{ main, cross };
 }
 
@@ -1406,18 +1422,18 @@ fn flipEdge(edge: StaticEdge) StaticEdge {
 /// container, both boxes of their used size (`outer`: the child's margin box).
 /// `justify-content` in the main axis (a distributed value as its fallback
 /// alignment), the child's `align-self` in the cross axis.
-pub fn staticPosition(info: *const FlexContainerInfo, align_self: types.AlignSelf, container: zss.math.Size, outer: zss.math.Size) zss.math.Vector {
+pub fn staticPosition(info: *const FlexContainerInfo, align_self: types.AlignSelf, swapped: bool, container: zss.math.Size, outer: zss.math.Size) zss.math.Vector {
     const column = info.isColumn();
     const reverse = info.isReverse();
     const wrap_reverse = info.wrap == .wrap_reverse;
     const main_free = if (column) container.h -| outer.h else container.w -| outer.w;
     const cross_free = if (column) container.w -| outer.w else container.h -| outer.h;
-    const main_logical: Unit = switch (justification(info.justify_content, column, reverse)) {
+    const main_logical: Unit = switch (justification(info.justify_content, column, reverse, info.mainFlipped())) {
         .flex_start, .space_between => 0,
         .flex_end => main_free,
         .center, .space_around, .space_evenly => @divTrunc(main_free, 2),
     };
-    const cross_logical: Unit = switch (itemAlignment(align_self, info.align_items, wrap_reverse)) {
+    const cross_logical: Unit = switch (itemAlignment(align_self, info.align_items, wrap_reverse, swapped)) {
         .flex_start, .stretch => 0,
         .flex_end => cross_free,
         .center => @divTrunc(cross_free, 2),
@@ -1425,8 +1441,8 @@ pub fn staticPosition(info: *const FlexContainerInfo, align_self: types.AlignSel
         // Alignment 3 §6.2: the fallback alignment of first baseline).
         .baseline => if (wrap_reverse) cross_free else 0,
     };
-    const main = if (reverse) main_free -| main_logical else main_logical;
-    const cross = if (wrap_reverse) cross_free -| cross_logical else cross_logical;
+    const main = if (info.mainFlipped()) main_free -| main_logical else main_logical;
+    const cross = if (info.crossFlipped()) cross_free -| cross_logical else cross_logical;
     return if (column) .{ .x = cross, .y = main } else .{ .x = main, .y = cross };
 }
 
@@ -1501,17 +1517,24 @@ test "§9.7: shrink factors are scaled by the inner flex base size; a sum below 
 test "alignment values against a reversed axis" {
     // §8.2: `start` / `end` are edges of the container, `flex-start` / `flex-end`
     // of the main axis.
-    try std.testing.expectEqual(Justification.flex_end, justification(.start, false, true));
-    try std.testing.expectEqual(Justification.flex_start, justification(.end, false, true));
-    try std.testing.expectEqual(Justification.flex_start, justification(.flex_start, false, true));
-    try std.testing.expectEqual(Justification.flex_end, justification(.right, false, false));
-    try std.testing.expectEqual(Justification.flex_start, justification(.right, false, true));
+    try std.testing.expectEqual(Justification.flex_end, justification(.start, false, true, true));
+    try std.testing.expectEqual(Justification.flex_start, justification(.end, false, true, true));
+    try std.testing.expectEqual(Justification.flex_start, justification(.flex_start, false, true, true));
+    try std.testing.expectEqual(Justification.flex_end, justification(.right, false, false, false));
+    try std.testing.expectEqual(Justification.flex_start, justification(.right, false, true, true));
     // `left` / `right` are `start` in a column.
-    try std.testing.expectEqual(Justification.flex_start, justification(.right, true, false));
-    try std.testing.expectEqual(Justification.flex_start, justification(.normal, false, false));
+    try std.testing.expectEqual(Justification.flex_start, justification(.right, true, false, false));
+    try std.testing.expectEqual(Justification.flex_start, justification(.normal, false, false, false));
+    // A row in `direction: rtl`: the main-start is the right and the writing mode's start.
+    try std.testing.expectEqual(Justification.flex_start, justification(.start, false, false, true));
+    try std.testing.expectEqual(Justification.flex_end, justification(.left, false, false, true));
+    try std.testing.expectEqual(Justification.flex_start, justification(.right, false, false, true));
+    // `row-reverse` in rtl: the main-start is the left, the writing mode's end.
+    try std.testing.expectEqual(Justification.flex_end, justification(.start, false, true, false));
+    try std.testing.expectEqual(Justification.flex_start, justification(.left, false, true, false));
     // §8.3: `auto` is the container's align-items; `start` follows wrap-reverse.
-    try std.testing.expectEqual(Alignment.center, itemAlignment(.auto, .center, false));
-    try std.testing.expectEqual(Alignment.stretch, itemAlignment(.auto, .normal, false));
-    try std.testing.expectEqual(Alignment.flex_end, itemAlignment(.start, .center, true));
-    try std.testing.expectEqual(Alignment.flex_start, itemAlignment(.flex_start, .center, true));
+    try std.testing.expectEqual(Alignment.center, itemAlignment(.auto, .center, false, false));
+    try std.testing.expectEqual(Alignment.stretch, itemAlignment(.auto, .normal, false, false));
+    try std.testing.expectEqual(Alignment.flex_end, itemAlignment(.start, .center, true, false));
+    try std.testing.expectEqual(Alignment.flex_start, itemAlignment(.flex_start, .center, true, false));
 }

@@ -1549,6 +1549,8 @@ pub fn alignItems(ctx: *Context) ?types.AlignItems {
 /// `align-items` value applied to this specific item.
 pub fn alignSelf(ctx: *Context) ?types.AlignSelf {
     return keyword(ctx, types.AlignSelf, &.{
+        .{ "self-start", .self_start },
+        .{ "self-end", .self_end },
         .{ "auto", .auto },
         .{ "normal", .normal },
         .{ "stretch", .stretch },
@@ -1562,8 +1564,8 @@ pub fn alignSelf(ctx: *Context) ?types.AlignSelf {
 }
 
 /// CSS-ALIGN-3 §6.1 `justify-self`: the `align-self` values and `left | right`
-/// (`legacy`, `self-start`, `self-end` and the overflow-position keywords are not
-/// parsed: such a declaration is invalid).
+/// (`legacy` and the overflow-position keywords are not parsed: such a declaration
+/// is invalid).
 pub fn justifySelf(ctx: *Context) ?types.AlignSelf {
     return alignSelf(ctx) orelse keyword(ctx, types.AlignSelf, &.{
         .{ "left", .left },
@@ -2549,6 +2551,13 @@ pub fn captionSide(ctx: *Context) ?types.CaptionSide {
     return keyword(ctx, types.CaptionSide, &.{
         .{ "top", .top },
         .{ "bottom", .bottom },
+    });
+}
+
+pub fn inlineDirection(ctx: *Context) ?types.InlineDirection {
+    return keyword(ctx, types.InlineDirection, &.{
+        .{ "ltr", .ltr },
+        .{ "rtl", .rtl },
     });
 }
 

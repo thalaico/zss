@@ -40,3 +40,12 @@ comptime {
         @import("std").testing.refAllDecls(@This());
     }
 }
+
+// Unit tests of files that are no public declaration (refAllDecls reaches only
+// those): flex §9.7 distribution and alignment values, grid track sizing, the
+// box-size keywords.
+test {
+    _ = @import("Layout/flex.zig");
+    _ = @import("Layout/grid.zig");
+    _ = @import("Layout/sizing.zig");
+}

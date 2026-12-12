@@ -328,6 +328,8 @@ pub const Font = struct {
     border_spacing: types.BorderSpacing,
     border_collapse: types.BorderCollapse,
     caption_side: types.CaptionSide,
+    /// CSS Writing Modes 4 §2.1 (inherited).
+    direction: types.InlineDirection,
     /// CSS Fragmentation 3 §3.3 (inherited).
     orphans: types.LineCount,
     widows: types.LineCount,
@@ -386,6 +388,7 @@ pub const Font = struct {
         .border_spacing = .{ .h = .{ .px = 0 }, .v = .{ .px = 0 } }, // CSS initial value; the UA sheet sets 2px on tables
         .border_collapse = .separate,
         .caption_side = .top,
+        .direction = .ltr,
         .orphans = 2,
         .widows = 2,
         .line_height = .normal,

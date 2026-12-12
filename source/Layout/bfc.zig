@@ -45,6 +45,7 @@ const BoxTree = zss.BoxTree;
 const Subtree = BoxTree.Subtree;
 
 const flow = @import("./flow.zig");
+const solve = @import("./solve.zig");
 const relayout = @import("./relayout.zig");
 const intrinsic = @import("./intrinsic.zig");
 const inline_layout = @import("./inline.zig");
@@ -497,9 +498,10 @@ const Pass = struct {
                 } else {
                     // A table of a specified width: §10.3.3 in that space, for its
                     // auto margins (its width stays).
-                    const remaining = available -| bo.border_size.w;
                     const margins = &subtree.items(.margins)[index];
-                    margins.left = if (flags.margin_start_auto and flags.margin_end_auto) @max(0, @divFloor(remaining, 2)) else if (flags.margin_start_auto) remaining else margin_left;
+                    // (`remaining` is of the space beside the floats, between the margins.)
+                    const solved = solve.inlineMargins(available -| bo.border_size.w, flags.margin_start_auto, flags.margin_end_auto, 0, 0, flags.cb_rtl);
+                    margins.left = margin_left +| solved[0];
                     margins.right = (available +| margin_left +| margin_right) -| margins.left -| bo.border_size.w;
                     subtree.items(.box_offsets)[index].border_pos.x = margins.left;
                 }

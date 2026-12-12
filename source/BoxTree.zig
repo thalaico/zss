@@ -450,6 +450,18 @@ pub const IntrinsicFlags = struct {
         max_height_keyword: values.types.SizeKeyword = .none,
         margin_start_auto: bool = false,
         margin_end_auto: bool = false,
+        /// The containing block's `direction` is `rtl`: CSS 2.1 §10.3.3 solves the left
+        /// margin of an over-constrained block (`solve.inlineMargins`), not the right one.
+        cb_rtl: bool = false,
+        /// The box's scroll origin (CSS Overflow 3 §2.2) is on its right / bottom
+        /// edge, not its left / top: the right in `direction: rtl` (Writing Modes 4
+        /// §2.1); in a flex container the main-start / cross-start corner (Flexbox 1
+        /// §5.1 `-reverse`, §5.2 `wrap-reverse`).
+        scroll_origin_right: bool = false,
+        /// The box's `direction` is not its containing block's: its own inline start
+        /// is the container's end (`AlignSelf.resolveIn`, CSS-ALIGN-3 §4.1 `self-*`).
+        direction_differs: bool = false,
+        scroll_origin_bottom: bool = false,
         height_auto: bool = true,
         border_box: bool = false,
         /// A replaced element whose `auto` height is its used width through its
@@ -942,6 +954,9 @@ pub const InlineFormattingContext = struct {
     /// Decoration 3 §2, are read by the painter from its computed values).
     container_node: ?NodeId = null,
     text_align: values.types.TextAlign = .start,
+    /// CSS Writing Modes 4 §2.1: the inline base direction of the block container's lines
+    /// (start is right in `rtl`: `text-align` start / end, the `text-indent` edge).
+    direction: values.types.InlineDirection = .ltr,
     /// The block container's `text-indent` (CSS Text 3 §8.1), applied to the IFC's
     /// first line when `first_formatted_line`: no in-flow block-level box comes before
     /// the IFC in its block container (the first line of an anonymous block box is

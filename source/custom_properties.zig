@@ -288,6 +288,15 @@ const Resolver = struct {
             if (done[i]) continue;
             try r.pendingDeclaration(storage, pending, .{ .computed = map });
         }
+        // The `rtl` cascade's (`Storage.rtl_map`; its flow-relative groups only).
+        for (storage.rtl_pending.items) |pending| {
+            const text = (try r.substitute(pending.text, .{ .computed = map })) orelse continue; // stays unset
+                        const db = &r.env.cascade_db;
+            const block = (try r.parse(pending.property, text)) orelse continue;
+            try storage.setFieldsRtl(db, r.env.allocator, pending.property, pending.mask, .undeclared, false);
+            try storage.applyDeclBlockRtl(db, r.env.allocator, &r.env.decls, block, .normal);
+            try storage.setFieldsRtl(db, r.env.allocator, pending.property, pending.mask, .unset, true);
+        }
         return map;
     }
 

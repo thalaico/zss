@@ -106,7 +106,10 @@ fn blockElementIn(box_gen: *BoxGen, node: NodeId, inner_block: BoxStyle.InnerBlo
                     .end = parent.sizes.border_block_end == 0 and parent.sizes.padding_block_end == 0,
                 };
             };
-            var sizes = solveAllSizesIn(computer, position, layout_width, containing_height, parent_is_flex_or_grid, stretch_margins);
+            // CSS 2.1 §10.3.3: the containing block's direction (an in-flow block's is its
+            // parent's).
+            const cb_rtl = if (box_gen.stacks.block_info.top) |parent| parent.direction == .rtl else false;
+            var sizes = solveAllSizesIn(computer, position, layout_width, containing_height, parent_is_flex_or_grid, stretch_margins, cb_rtl);
             form_controls.applyIntrinsicSizes(box_gen.getLayout(), node, &sizes);
             // A fieldset's rendered legend (HTML §15.3.12, `fieldset.zig`): out of the
             // fieldset's flow, fit-content wide when its width is `auto`.
@@ -136,6 +139,8 @@ fn blockElementIn(box_gen: *BoxGen, node: NodeId, inner_block: BoxStyle.InnerBlo
             commitZIndex(computer);
             const font_specified = computer.computedFont(.box_gen);
             computer.setComputedValue(.box_gen, .font, font_specified);
+            sizes.intrinsic.scroll_origin_right = font_specified.direction == .rtl;
+            sizes.intrinsic.direction_differs = (font_specified.direction == .rtl) != sizes.intrinsic.cb_rtl;
 
             computer.setComputedValue(.box_gen, .color, computer.getSpecifiedValue(.box_gen, .color));
             computer.setComputedValue(.box_gen, .border_colors, computer.getSpecifiedValue(.box_gen, .border_colors));
@@ -156,6 +161,7 @@ fn blockElementIn(box_gen: *BoxGen, node: NodeId, inner_block: BoxStyle.InnerBlo
             if (outside_marker or rendered_legend) box_gen.stacks.block_info.top.?.out_of_flow = true;
             if (rendered_legend) box_gen.stacks.block_info.top.?.is_bfc = true;
             box_gen.stacks.block_info.top.?.text_align = font_specified.text_align;
+            box_gen.stacks.block_info.top.?.direction = font_specified.direction;
             setupContainer(box_gen, inner_block, box_style_specified);
             // Store per-block flex item properties and float/clear/BFC state
             {
@@ -172,6 +178,17 @@ fn blockElementIn(box_gen: *BoxGen, node: NodeId, inner_block: BoxStyle.InnerBlo
                     info.align_self = box_style_specified.align_self;
                 }
                 info.justify_self = box_style_specified.justify_self;
+                // Chromium over HTML §15.3.12 (measured, s129): a rendered legend whose
+                // `justify-self` is `auto` takes its own physical `text-align` (left /
+                // center / right; not start / end or the -webkit- ones) as one (Blink
+                // StyleAdjuster). WPT legend-align.html expects `text-align` to be
+                // ignored; Chromium fails that subtest, and so does zss.
+                if (rendered_legend and info.justify_self == .auto) info.justify_self = switch (font_specified.text_align) {
+                    .left => .left,
+                    .center => .center,
+                    .right => .right,
+                    else => .auto,
+                };
                 info.grid_placement = .{
                     .row_start = box_style_specified.grid_row_start,
                     .column_start = box_style_specified.grid_column_start,
@@ -231,6 +248,7 @@ pub fn setupContainer(box_gen: *BoxGen, inner_block: BoxStyle.InnerBlock, box_st
         info.flex = .{
             .direction = box_style_specified.flex_direction,
             .wrap = box_style_specified.flex_wrap,
+            .rtl = info.direction == .rtl,
             .justify_content = box_style_specified.justify_content,
             .align_items = box_style_specified.align_items,
             .align_content = box_style_specified.align_content,
@@ -242,6 +260,23 @@ pub fn setupContainer(box_gen: *BoxGen, inner_block: BoxStyle.InnerBlock, box_st
             .metrics = basis.metrics,
             .env = computer.env,
         };
+        // The scroll origin of a flex container is its main-start / cross-start corner
+        // (`-reverse` flips the main axis, `wrap-reverse` the cross axis).
+        switch (box_style_specified.display) {
+            .webkit_box, .webkit_inline_box => {},
+            else => {
+                const flags = &info.sizes.intrinsic;
+                const row = box_style_specified.flex_direction == .row or box_style_specified.flex_direction == .row_reverse;
+                const reverse = box_style_specified.flex_direction == .row_reverse or box_style_specified.flex_direction == .column_reverse;
+                const wrap_reverse = box_style_specified.flex_wrap == .wrap_reverse;
+                if (reverse) {
+                    if (row) flags.scroll_origin_right = !flags.scroll_origin_right else flags.scroll_origin_bottom = !flags.scroll_origin_bottom;
+                }
+                if (wrap_reverse) {
+                    if (row) flags.scroll_origin_bottom = !flags.scroll_origin_bottom else flags.scroll_origin_right = !flags.scroll_origin_right;
+                }
+            },
+        }
         switch (box_style_specified.display) {
             .webkit_box, .webkit_inline_box => webkitBox(&info.flex, box_style_specified),
             else => {},
@@ -253,6 +288,7 @@ pub fn setupContainer(box_gen: *BoxGen, inner_block: BoxStyle.InnerBlock, box_st
         const template = computer.getSpecifiedValue(.box_gen, .grid_template);
         const basis = computer.fontBasis(.box_gen);
         info.grid = .{
+            .rtl = info.direction == .rtl,
             .column_gap = box_style_specified.column_gap,
             .row_gap = box_style_specified.row_gap,
             .columns = template.columns,
@@ -637,7 +673,7 @@ pub fn solveAllSizes(
     containing_block_height: ?Unit,
     parent_is_flex_or_grid: bool,
 ) BlockUsedSizes {
-    return solveAllSizesIn(computer, position, containing_block_width, containing_block_height, parent_is_flex_or_grid, .{});
+    return solveAllSizesIn(computer, position, containing_block_width, containing_block_height, parent_is_flex_or_grid, .{}, false);
 }
 
 pub fn solveAllSizesIn(
@@ -647,6 +683,8 @@ pub fn solveAllSizesIn(
     containing_block_height: ?Unit,
     parent_is_flex_or_grid: bool,
     stretch_margins: StretchMargins,
+    /// The containing block's `direction` is `rtl` (`IntrinsicFlags.cb_rtl`).
+    cb_rtl: bool,
 ) BlockUsedSizes {
     const border_styles = computer.getSpecifiedValue(.box_gen, .border_styles);
     // Font-relative lengths against the element's font (CSS Values 4 §6.1).
@@ -676,6 +714,7 @@ pub fn solveAllSizesIn(
     sizes.scrollbar_gutters = .{ 0, 0 };
     sizes.intrinsic = intrinsicFlags(computer.env, specified_sizes);
     sizes.intrinsic.percent_edges = hasPercentEdges(specified_sizes);
+    sizes.intrinsic.cb_rtl = cb_rtl;
     setContainment(computer, &sizes.intrinsic);
     setContentAlignment(computer, &sizes.intrinsic);
     sizes.percent_width = percentWidth(computer.env, specified_sizes);
@@ -1411,9 +1450,11 @@ pub fn adjustWidthAndMargins(sizes: *BlockUsedSizes, containing_block_width: Uni
     };
 
     if (!auto.inline_size and !auto.margin_inline_start and !auto.margin_inline_end) {
-        // None of the values were auto, so one of the margins must be set according to the other values.
-        // TODO the margin that gets set is determined by the 'direction' property
-        sizes.setValue(.margin_inline_end, width_margin_space -| sizes.inline_size_untagged -| sizes.margin_inline_start_untagged);
+        // None of the values were auto: over-constrained, the margin at the containing
+        // block's end is solved (`solve.inlineMargins`: the left one in `rtl`).
+        const m = solve.inlineMargins(width_margin_space -| sizes.inline_size_untagged, false, false, sizes.margin_inline_start_untagged, sizes.margin_inline_end_untagged, sizes.intrinsic.cb_rtl);
+        sizes.setValue(.margin_inline_start, m[0]);
+        sizes.setValue(.margin_inline_end, m[1]);
     } else if (!auto.inline_size) {
         // 'inline-size' is not auto, but at least one of 'margin-inline-start' and 'margin-inline-end' is.
         // If there is only one "auto", then that value gets the remaining margin space.

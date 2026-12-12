@@ -10,6 +10,7 @@ const Stylesheet = zss.Stylesheet;
 const Utf8StringInterner = zss.Utf8StringInterner;
 
 const std = @import("std");
+const icu = @import("icu");
 const assert = std.debug.assert;
 const panic = std.debug.panic;
 const Allocator = std.mem.Allocator;
@@ -879,6 +880,24 @@ pub fn attributeValueIsEmpty(env: *const Environment, value: AttributeValue) boo
 /// The string of `value`, ASCII-lowercased when `case` is insensitive (so
 /// that callers compare insensitively with plain equality). `value` indexes
 /// the interner the environment's case option interns values in.
+/// The string of `value` copied into `buf`, or null when it does not fit
+/// (no allocation: for the selector matcher's state queries).
+pub fn attributeValueInto(env: *const Environment, value: AttributeValue, buf: []u8) ?[]const u8 {
+    const interner = switch (env.case_options.attribute_values) {
+        .insensitive => &env.attribute_values_insensitive,
+        .sensitive => &env.attribute_values_sensitive,
+    };
+    const range = interner.indexer.entries.items(.value)[@intFromEnum(value)];
+    if (range.len > buf.len) return null;
+    var len: usize = 0;
+    var it = interner.string.iterator(range.position, range.len);
+    while (it.next()) |segment| {
+        @memcpy(buf[len..][0..segment.len], segment);
+        len += segment.len;
+    }
+    return buf[0..len];
+}
+
 pub fn getAttributeValueString(env: *const Environment, allocator: std.mem.Allocator, value: AttributeValue, case: Utf8StringInterner.Case) ![]u8 {
     const interner = switch (env.case_options.attribute_values) {
         .insensitive => &env.attribute_values_insensitive,
@@ -1626,6 +1645,9 @@ pub const NodeRelative = enum {
 /// once a script has toggled a checkbox, the `checked` attribute only states
 /// its default.
 pub const ElementState = enum {
+    /// HTML §3.2.6.4: the element's directionality is 'rtl' (`:dir(rtl)`;
+    /// `:dir(ltr)` is its negation). Computed here (`directionalityRtl`).
+    dir_rtl,
     checked,
     selected,
     disabled,
@@ -1867,6 +1889,7 @@ pub fn attributeElementState(env: *const Environment, node: NodeId, state: Eleme
             }
             return false;
         },
+        .dir_rtl => return directionalityRtl(env, node),
         .checked => return env.nodeHasAttributeByName(node, "checked"),
         .selected => return env.nodeHasAttributeByName(node, "selected"),
         .defined => return !isUndefinedCustomElementByDefault(env, node),
@@ -1884,6 +1907,144 @@ pub fn attributeElementState(env: *const Environment, node: NodeId, state: Eleme
             return false;
         },
     }
+}
+
+/// The state of the `dir` attribute (HTML §3.2.6.4): an invalid value is the
+/// Undefined state.
+const DirState = enum { undefined, ltr, rtl, auto };
+
+fn dirState(env: *const Environment, node: NodeId) DirState {
+    const value = env.nodeAttributeValueByName(node, "dir") orelse return .undefined;
+    var buf: [8]u8 = undefined;
+    const text = env.attributeValueInto(value, &buf) orelse return .undefined;
+    if (std.ascii.eqlIgnoreCase(text, "ltr")) return .ltr;
+    if (std.ascii.eqlIgnoreCase(text, "rtl")) return .rtl;
+    if (std.ascii.eqlIgnoreCase(text, "auto")) return .auto;
+    return .undefined;
+}
+
+/// HTML §3.2.6.4 "the directionality of an element": true for 'rtl'.
+/// Not done: shadow roots and slots (the parent of a shadow root's child is
+/// taken as its parent node here; assigned nodes are not looked at).
+pub fn directionalityRtl(env: *const Environment, node: NodeId) bool {
+    var element = node;
+    while (true) {
+        switch (dirState(env, element)) {
+            .ltr => return false,
+            .rtl => return true,
+            .auto => return autoDirectionalityRtl(env, element) orelse false,
+            .undefined => {
+                if (env.nodeTagEql(element, "bdi")) return autoDirectionalityRtl(env, element) orelse false;
+                if (env.nodeTagEql(element, "input") and inputTypeIs(env, element, &.{"tel"})) return false;
+                // The parent directionality.
+                const parent_node = element.parent(env) orelse return false;
+                if (env.getNodeProperty(.category, parent_node) != .element) return false;
+                element = parent_node;
+            },
+        }
+    }
+}
+
+/// Whether `input`'s `type` attribute is in one of `types`' states (a missing
+/// or invalid value is the Text state, "text").
+fn inputTypeIs(env: *const Environment, input: NodeId, types: []const []const u8) bool {
+    var buf: [16]u8 = undefined;
+    const type_text: []const u8 = if (env.nodeAttributeValueByName(input, "type")) |v|
+        env.attributeValueInto(v, &buf) orelse "text"
+    else
+        "text";
+    return inputTypeStateIs(type_text, types);
+}
+
+/// Whether the `type` attribute value `type_text` is in one of `types`' states
+/// (HTML §4.10.5: an unknown value is the Text state).
+pub fn inputTypeStateIs(type_text: []const u8, types: []const []const u8) bool {
+    const known = [_][]const u8{ "hidden", "text", "search", "tel", "url", "email", "password", "date", "month", "week", "time", "datetime-local", "number", "range", "color", "checkbox", "radio", "file", "submit", "image", "reset", "button" };
+    var state: []const u8 = "text";
+    for (known) |k| if (std.ascii.eqlIgnoreCase(type_text, k)) {
+        state = k;
+    };
+    for (types) |t| if (std.mem.eql(u8, state, t)) return true;
+    return false;
+}
+
+/// The input types whose element is an auto-directionality form-associated
+/// element (HTML §3.2.6.4).
+pub const auto_directionality_input_types = [_][]const u8{ "hidden", "text", "search", "tel", "url", "email", "password", "submit", "reset", "button" };
+
+/// HTML §3.2.6.4 "auto directionality": true for 'rtl', false for 'ltr', null
+/// for none. Not done: an `input`'s value is its `value` attribute and a
+/// `textarea`'s its text (the default values: the host's current value of a
+/// control that was edited is not seen).
+fn autoDirectionalityRtl(env: *const Environment, element: NodeId) ?bool {
+    const is_input = env.nodeTagEql(element, "input") and inputTypeIs(env, element, &auto_directionality_input_types);
+    if (is_input) {
+        const v = env.nodeAttributeValueByName(element, "value") orelse return null;
+        var buf: [1024]u8 = undefined;
+        // A longer value: its first 1024 bytes decide unless they hold no
+        // strong character (not done).
+        const text = env.attributeValueInto(v, &buf) orelse return false;
+        return valueDirectionalityRtl(text);
+    }
+    if (env.nodeTagEql(element, "textarea")) {
+        var child = element.firstChild(env);
+        while (child) |ch| : (child = ch.nextSibling(env)) {
+            if (env.getNodeProperty(.category, ch) != .text) continue;
+            const text = env.getText(env.getNodeProperty(.text, ch));
+            if (valueDirectionalityRtl(text)) |rtl| return rtl;
+        }
+        return null;
+    }
+    return containedTextAutoDirectionalityRtl(env, element);
+}
+
+/// The value branch of "auto directionality": 'rtl' when an AL / R character
+/// comes before any L, 'ltr' for any other non-empty value.
+fn valueDirectionalityRtl(text: []const u8) ?bool {
+    if (text.len == 0) return null;
+    return textDirectionalityRtl(text) orelse false;
+}
+
+/// HTML §3.2.6.4 "contained text auto directionality" (canExcludeRoot false):
+/// the first text node in tree order with a strong character decides,
+/// skipping the subtrees of `bdi`, `script`, `style`, `textarea` and of
+/// elements whose `dir` is not in the Undefined state.
+fn containedTextAutoDirectionalityRtl(env: *const Environment, root: NodeId) ?bool {
+    var next = root.firstChild(env);
+    while (next) |node| {
+        var descend = false;
+        switch (env.getNodeProperty(.category, node)) {
+            .text => if (textDirectionalityRtl(env.getText(env.getNodeProperty(.text, node)))) |rtl| return rtl,
+            .element => descend = !(env.nodeTagEql(node, "bdi") or env.nodeTagEql(node, "script") or
+                env.nodeTagEql(node, "style") or env.nodeTagEql(node, "textarea") or dirState(env, node) != .undefined),
+        }
+        if (descend) if (node.firstChild(env)) |first| {
+            next = first;
+            continue;
+        };
+        // The next node in tree order that is not inside `node`'s subtree.
+        var at = node;
+        next = while (true) {
+            if (at.nextSibling(env)) |sibling| break sibling;
+            const up = at.parent(env) orelse break null;
+            if (up == root) break null;
+            at = up;
+        };
+    }
+    return null;
+}
+
+/// HTML §3.2.6.4 "text node directionality": the first code point of
+/// bidirectional type L, AL or R (UAX #9) decides; null when there is none.
+pub fn textDirectionalityRtl(text: []const u8) ?bool {
+    const charDirection = icu.func("u_charDirection");
+    var it = (std.unicode.Utf8View.init(text) catch return null).iterator();
+    while (it.nextCodepoint()) |cp| {
+        const dir = charDirection(@intCast(cp));
+        if (dir == icu.c.U_LEFT_TO_RIGHT) return false;
+        if (dir == icu.c.U_RIGHT_TO_LEFT or dir == icu.c.U_RIGHT_TO_LEFT_ARABIC) return true;
+    }
+    return null;
 }
 
 fn isFirstLegendChild(env: *const Environment, fieldset: NodeId, legend: NodeId) bool {

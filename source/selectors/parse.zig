@@ -1024,10 +1024,33 @@ fn parseFunctionalPseudoClass(parser: *Parser, data_list: DataListManaged, funct
         .{ "nth-of-type", .nth_of_type },
         .{ "nth-last-of-type", .nth_last_of_type },
         .{ "lang", .lang },
+        .{ "dir", .dir_ltr },
     }) orelse return false;
     const tag: selectors.Data.SimpleSelectorTag = .pseudo_class;
 
     switch (kind) {
+        // Selectors 4 §8.1 `:dir(ltr | rtl)`: any other identifier is valid
+        // and matches nothing; anything else is invalid.
+        .dir_ltr => {
+            const saved_sequence = parser.sequence;
+            defer parser.sequence = saved_sequence;
+            parser.sequence = function_index.children(parser.ast);
+            _ = parser.skipSpaces();
+            const pc: selectors.PseudoClass = blk: {
+                const value_tag, const value_index = parser.next() orelse break :blk .unrecognized;
+                if (value_tag != .token_ident) break :blk .unrecognized;
+                _ = parser.skipSpaces();
+                if (parser.next() != null) break :blk .unrecognized;
+                break :blk parser.source_code.mapIdentifierValue(value_index.location(parser.ast), selectors.PseudoClass, &.{
+                    .{ "ltr", .dir_ltr },
+                    .{ "rtl", .dir_rtl },
+                }) orelse .unrecognized;
+            };
+            try data_list.appendSlice(&.{
+                .{ .simple_selector_tag = tag },
+                .{ .pseudo_class_selector = pc },
+            });
+        },
         .lang => {
             const saved_sequence = parser.sequence;
             defer parser.sequence = saved_sequence;

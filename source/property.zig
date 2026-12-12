@@ -315,6 +315,7 @@ pub const Property = enum {
     @"border-spacing",
     @"border-collapse",
     @"caption-side",
+    direction,
     @"line-height",
     @"letter-spacing",
     @"word-spacing",
@@ -700,6 +701,7 @@ pub const Property = enum {
             .@"border-spacing"        => &.{.{.font           , &.{.border_spacing}}},
             .@"border-collapse"       => &.{.{.font           , &.{.border_collapse}}},
             .@"caption-side"          => &.{.{.font           , &.{.caption_side}}},
+            .direction                => &.{.{.font           , &.{.direction}}},
             .@"line-height"           => &.{.{.font           , &.{.line_height}   }},
             .@"font-feature-settings" => &.{.{.font           , &.{.font_feature_settings}}},
             .@"font-optical-sizing"   => &.{.{.font           , &.{.font_optical_sizing}}},
@@ -1017,7 +1019,7 @@ fn parseDeclaration(
                 if (mask == 0) return;
                 const text = declarationValueText(ctx, declaration_index) orelse return;
                 try env.decls.addPending(env.allocator, .{ .property = comptime_property, .text = text, .importance = importance, .mask = mask });
-                try env.decls.addValues(env.allocator, importance, comptime_property.declaredValueFromCwk(.unset));
+                try env.decls.addValuesOf(env.allocator, importance, comptime_property.declaredValueFromCwk(.unset), comptime isFlowRelative(comptime_property));
                 if (comptime disablesNativeAppearance(comptime_property)) env.decls.noteDisablesNativeAppearance();
             },
         }
@@ -1053,10 +1055,27 @@ fn parseDeclaration(
             else
                 return;
 
-            try env.decls.addValues(env.allocator, importance, value);
+            try env.decls.addValuesOf(env.allocator, importance, value, comptime isFlowRelative(comptime_property));
             if (comptime disablesNativeAppearance(comptime_property)) env.decls.noteDisablesNativeAppearance();
         },
     }
+}
+
+/// CSS Logical 1 §4: the properties whose physical mapping depends on the inline base
+/// direction (horizontal-tb: inline-start is left in `ltr`, right in `rtl`). They are
+/// parsed as `ltr` mappings; `Declarations.addValuesOf` keeps the `rtl` one beside.
+pub fn isFlowRelative(property: Property) bool {
+    return switch (property) {
+        .@"padding-inline-start", .@"padding-inline-end", .@"padding-inline",
+        .@"margin-inline-start", .@"margin-inline-end", .@"margin-inline",
+        .@"inset-inline-start", .@"inset-inline-end", .@"inset-inline",
+        .@"border-inline-start-width", .@"border-inline-start-style", .@"border-inline-start-color", .@"border-inline-start",
+        .@"border-inline-end-width", .@"border-inline-end-style", .@"border-inline-end-color", .@"border-inline-end",
+        .@"border-inline-width", .@"border-inline-style", .@"border-inline-color", .@"border-inline",
+        .@"border-start-start-radius", .@"border-start-end-radius", .@"border-end-start-radius", .@"border-end-end-radius",
+        => true,
+        else => false,
+    };
 }
 
 /// Whether `property` sets any of the properties that disable native appearance for

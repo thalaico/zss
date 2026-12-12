@@ -89,6 +89,7 @@ pub fn beginMode(box_gen: *BoxGen, size_mode: SizeMode, containing_block_size: C
                 ifc.text_transform = font_specified.text_transform;
                 ifc.overflow_wrap = font_specified.overflow_wrap;
                 ifc.text_align = font_specified.text_align;
+                ifc.direction = font_specified.direction;
                 ifc.text_indent = font_specified.text_indent;
                 ifc.text_wrap_style = font_specified.text_wrap_style;
                 ifc.line_height = font_specified.line_height;
@@ -3088,15 +3089,10 @@ const IFCLineSplitState = struct {
         self.line_box.baseline +|= above;
         self.longest_line_box_length = @max(self.longest_line_box_length, self.cursor);
 
-        // CSS Text 3 §7.1 (horizontal-tb, ltr): `cursor` is the end of the
-        // line's content, its hanging spaces left out (§4.1.2).
+        // CSS Text 3 §7.1 (horizontal-tb): `cursor` is the end of the line's
+        // content, its hanging spaces left out (§4.1.2).
         const remaining = right -| self.cursor;
-        const aligned: Unit = if (remaining <= 0) 0 else switch (lc.ifc.text_align) {
-            .center, .@"-webkit-center" => @divFloor(remaining, 2),
-            .right, .end, .@"-webkit-right" => remaining,
-            // left / start; justify is not implemented (start-aligned).
-            else => 0,
-        };
+        const aligned: Unit = if (remaining <= 0) 0 else alignShift(lc.ifc, remaining);
         // A phantom line is aligned too: the inline boxes on it have a position
         // (Chromium measured: an empty span alone in a centered block is at the middle).
         const shift: Unit = aligned;
@@ -3539,6 +3535,9 @@ const Lines = struct {
     /// CSS Text 3 §8.1: `text-indent`, a margin at the start edge of the IFC's first
     /// line when that is its block container's first formatted line (0 otherwise).
     indent: Unit = 0,
+    /// CSS Writing Modes 4 §2.1: the lines' start edge is the right one (the indent is
+    /// there, CSS Text 3 §8.1).
+    rtl: bool = false,
     /// The current line is the IFC's first.
     first: bool = true,
     /// Floats met on the current line that did not fit on it.
@@ -3605,7 +3604,7 @@ const Lines = struct {
         self.force_end = null;
         const b = self.band(self.top, self.height);
         self.left = b.left;
-        self.right = b.right;
+        self.right = self.lineEnd(b);
         s.line_box.x_offset = self.lineStart(b);
         s.cursor = s.line_box.x_offset;
         const snap = &self.snapshot;
@@ -3639,7 +3638,7 @@ const Lines = struct {
         }
         if (h > self.height) {
             const b = self.band(self.top, h);
-            if (b.left != self.left or b.right != self.right) {
+            if (b.left != self.left or self.lineEnd(b) != self.right) {
                 try self.restore(s, self.top, h);
                 return self.snapshot.i;
             }
@@ -3673,7 +3672,7 @@ const Lines = struct {
         self.height = height;
         const b = self.band(top, height);
         self.left = b.left;
-        self.right = b.right;
+        self.right = self.lineEnd(b);
         s.line_box.baseline = top;
         s.line_box.x_offset = self.lineStart(b);
         s.cursor = s.line_box.x_offset;
@@ -3682,7 +3681,13 @@ const Lines = struct {
     /// Where the current line's content starts in the space `b` the floats leave:
     /// its start edge, past the indent on the first line.
     fn lineStart(self: *const Lines, b: Band) Unit {
-        return b.left +| (if (self.first) self.indent else 0);
+        return b.left +| (if (self.first and !self.rtl) self.indent else 0);
+    }
+
+    /// Where the current line's space ends in the space `b`: in `rtl` the indent is
+    /// at that (start) edge.
+    fn lineEnd(self: *const Lines, b: Band) Unit {
+        return b.right -| (if (self.first and self.rtl) self.indent else 0);
     }
 
     /// The floats the finished line deferred go below it.
@@ -3718,7 +3723,7 @@ const Lines = struct {
             for (s.inline_blocks_in_this_line_box.items) |*info| info.cursor +|= d;
         }
         self.left = b.left;
-        self.right = b.right;
+        self.right = self.lineEnd(b);
     }
 
     /// The line ends at the soft wrap opportunity after glyph `break_at`: when a
@@ -3756,17 +3761,31 @@ const Lines = struct {
 /// resolves): its start (past `text-indent`) and its `text-align` shift, and with
 /// them the static positions of the out-of-flow boxes on it. It holds no content: its
 /// content ends at its start.
+/// CSS Text 3 §7.1: the shift of a line's content, `remaining` short of its line box's
+/// end, by `text-align`; `start` / `end` are the edges of the block container's inline
+/// base direction (CSS Writing Modes 4 §2.1: start is right in `rtl`). Justification is
+/// not done (start-aligned).
+fn alignShift(ifc: *const Ifc, remaining: Unit) Unit {
+    const rtl = ifc.direction == .rtl;
+    return switch (ifc.text_align) {
+        .center, .@"-webkit-center" => @divFloor(remaining, 2),
+        .right, .@"-webkit-right" => remaining,
+        .left, .@"-webkit-left" => 0,
+        .end => if (rtl) 0 else remaining,
+        .start, .justify => if (rtl) remaining else 0,
+    };
+}
+
 pub fn placePhantomLine(ifc: *Ifc, subtree: Subtree.View, left: Unit, right: Unit, width: Unit) void {
     if (ifc.line_boxes.items.len != 1) return;
     const line = &ifc.line_boxes.items[0];
     if (!line.phantom) return;
-    const x = left +| (if (ifc.first_formatted_line) ifc.text_indent.units(width) else 0);
-    const remaining = right -| x;
-    const shift: Unit = if (remaining <= 0) 0 else switch (ifc.text_align) {
-        .center, .@"-webkit-center" => @divFloor(remaining, 2),
-        .right, .end, .@"-webkit-right" => remaining,
-        else => 0,
-    };
+    // CSS Text 3 §8.1: the indent is at the start edge (the right one in `rtl`).
+    const indent: Unit = if (ifc.first_formatted_line) ifc.text_indent.units(width) else 0;
+    const rtl = ifc.direction == .rtl;
+    const x = left +| (if (rtl) 0 else indent);
+    const remaining = (right -| (if (rtl) indent else 0)) -| x;
+    const shift: Unit = if (remaining <= 0) 0 else alignShift(ifc, remaining);
     // `finishLineBox`: an out-of-flow box met on the line is at the line's content
     // end, aligned; a block-level one at the line's start.
     const in_line = (x +| shift) -| (line.x_offset +| line.align_shift);
@@ -3923,6 +3942,7 @@ fn splitLines(
         // A percentage of the block container's own inline size (the line length
         // without floats).
         .indent = if (ifc.first_formatted_line) ifc.text_indent.units(max_line_box_length) else 0,
+        .rtl = ifc.direction == .rtl,
     };
     defer lines.deinit(layout.allocator);
 

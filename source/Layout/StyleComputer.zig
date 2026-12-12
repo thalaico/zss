@@ -864,7 +864,17 @@ fn getSpecifiedValueForElement(
                 else => specified = initial,
             }
         },
-        .font => if (self.env.nodeTagEql(node, "select") and
+        .font => {
+            // CSS Cascade 4 §3.2: `all` resets every property except `direction` and
+            // `unicode-bidi`: one it leaves undeclared keeps inheriting.
+            if (cascaded_values.all != null) {
+                const declared = if (cascaded_values.getPtr(.font)) |f| f.direction != .undeclared else false;
+                if (!declared) {
+                    var inherited = InheritedValue(.font){ .node = node };
+                    specified.direction = inherited.get(self, stage).direction;
+                }
+            }
+            if (self.env.nodeTagEql(node, "select") and
             self.cascadedSpecifiedValue(stage, .box_style, node, cascaded_values).appearance.native())
         {
             // A select with its native appearance: `line-height: normal` whatever the
@@ -872,6 +882,7 @@ fn getSpecifiedValueForElement(
             // Blink `LayoutTheme::AdjustMenuListStyle` over `!important` too —
             // measured; under `appearance: none` the author's value stays).
             specified.line_height = .normal;
+        }
         },
         else => {},
     }
@@ -892,7 +903,15 @@ fn cascadedSpecifiedValue(
     cascaded_values: *const CascadeStorage,
 ) SpecifiedValues(group) {
     assert(self.env.getNodeProperty(.category, node) == .element);
-    const cascaded_value = cascaded_values.getPtr(group);
+    // CSS Logical 1 §4: an `rtl` element's flow-relative groups are those its logical
+    // declarations map into as `rtl` (`cascade.Storage.rtl_map`).
+    const cascaded_value = if (comptime zss.Declarations.isFlowGroup(group))
+        (if (cascaded_values.rtl_active and self.cascadedSpecifiedValue(stage, .font, node, cascaded_values).direction == .rtl)
+            cascaded_values.getPtrRtl(group)
+        else
+            cascaded_values.getPtr(group))
+    else
+        cascaded_values.getPtr(group);
 
     const inheritance_type = comptime group.inheritanceType();
     const default: enum { inherit, initial } = default: {

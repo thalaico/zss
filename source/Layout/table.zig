@@ -622,8 +622,11 @@ pub fn layoutTable(box_gen: *BoxGen, subtree: Subtree.View, subtree_id: Subtree.
         // A table is a non-auto-width box for legacy alignment.
         const saved_width_kind = sizes.intrinsic.width;
         sizes.intrinsic.width = .fixed;
-        sizes.setValue(.margin_inline_start, sizes.specified_margins[0]);
-        sizes.setValue(.margin_inline_end, remaining -| sizes.specified_margins[0]);
+        // Over-constrained: the margin at the containing block's end is solved (the
+        // left one in `rtl`, `solve.inlineMargins`).
+        const m = solve.inlineMargins(remaining, false, false, sizes.specified_margins[0], sizes.specified_margins[1], flags.cb_rtl);
+        sizes.setValue(.margin_inline_start, m[0]);
+        sizes.setValue(.margin_inline_end, m[1]);
         flow.alignToParentTextAlign(sizes, cb_width, parent.text_align);
         sizes.intrinsic.width = saved_width_kind;
     }

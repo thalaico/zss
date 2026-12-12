@@ -32,7 +32,10 @@ const flex = @import("./flex.zig");
 /// start border and padding) if it has one (its first child block, flagged
 /// `marker`). Returns the content height the item needs for
 /// it: the marker's height when the item has no line box, else 0.
-pub fn place(layout: *Layout, subtree: Subtree.View, index: Subtree.Size, skip: Subtree.Size, start_edges: Unit) Unit {
+/// `border_w`: the item's border box width. An outside marker is beside the item's
+/// inline start, the right edge when the item's `direction` is `rtl` (CSS Lists 3 §3.1;
+/// the marker's containing block is the item: its `cb_rtl`), mirrored.
+pub fn place(layout: *Layout, subtree: Subtree.View, index: Subtree.Size, skip: Subtree.Size, start_edges: Unit, border_w: Unit) Unit {
     if (skip < 2) return 0;
     const marker = index + 1;
     if (subtree.items(.type)[marker] != .block or !subtree.items(.intrinsic)[marker].marker) return 0;
@@ -41,7 +44,10 @@ pub fn place(layout: *Layout, subtree: Subtree.View, index: Subtree.Size, skip: 
     const offset = &subtree.items(.offset)[marker];
     // From the border box start (Blink, measured: padding and border of the item
     // move the marker away from its text).
-    offset.x = start -| start_edges;
+    offset.x = if (subtree.items(.intrinsic)[marker].cb_rtl)
+        border_w -| start_edges -| start -| mbo.border_size.w
+    else
+        start -| start_edges;
     const marker_baseline = flex.firstBaseline(layout, subtree, marker);
     if (contentBaseline(layout, subtree, index, skip)) |baseline| {
         offset.y = baseline -| mbo.border_pos.y -| (marker_baseline orelse mbo.border_size.h);

@@ -98,8 +98,10 @@ fn inlineMargins(subtree: Subtree.View, index: Subtree.Size) Unit {
     const flags = subtree.items(.intrinsic)[index];
     const specified = subtree.items(.specified_margins)[index];
     const used = subtree.items(.margins)[index];
-    const left: Unit = if (flags.margin_start_auto) 0 else if (specified[0] != 0) specified[0] else used.left;
-    const right: Unit = if (flags.margin_end_auto) 0 else specified[1];
+    // (In an `rtl` containing block the left margin is the one §10.3.3 solves, and the
+    // right one keeps its resolved percentage.)
+    const left: Unit = if (flags.margin_start_auto) 0 else if (specified[0] != 0 or flags.cb_rtl) specified[0] else used.left;
+    const right: Unit = if (flags.margin_end_auto) 0 else if (specified[1] != 0 or !flags.cb_rtl) specified[1] else used.right;
     return left +| right;
 }
 

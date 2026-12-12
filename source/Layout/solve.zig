@@ -91,6 +91,22 @@ pub fn gap(env: *const zss.Environment, value: types.Gap, font: types.FontBasis,
     };
 }
 
+/// CSS 2.1 §10.3.3, a block-level box of known width in normal flow: `remaining` is
+/// its containing block's width less its border box; `left` / `right` its margins
+/// (an `auto` one is ignored). The auto margins take `remaining` (the left the floor of
+/// half when both are auto); with neither auto the box is over-constrained and the
+/// margin at the containing block's end (`right` in `ltr`, `left` in `rtl`, CSS Writing
+/// Modes 4 §2.1) is solved. Returns the used left and right margins.
+pub fn inlineMargins(remaining: Unit, left_auto: bool, right_auto: bool, left: Unit, right: Unit, cb_rtl: bool) [2]Unit {
+    if (left_auto and right_auto) {
+        const l = @max(0, @divFloor(remaining, 2));
+        return .{ l, remaining -| l };
+    }
+    if (left_auto) return .{ remaining -| right, right };
+    if (right_auto) return .{ left, remaining -| left };
+    return if (cb_rtl) .{ remaining -| right, right } else .{ left, remaining -| left };
+}
+
 pub fn clampSize(size: Unit, min_size: Unit, max_size: Unit) Unit {
     return @max(min_size, @min(size, max_size));
 }

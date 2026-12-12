@@ -40,6 +40,12 @@ const Allocator = std.mem.Allocator;
 const ArenaAllocator = std.heap.ArenaAllocator;
 
 headers: Headers = .{},
+/// CSS Logical 1 §4 with CSS Cascade 5 §6.4 (logical property groups): the headers of
+/// the flow-relative groups (`isFlowGroup`) of each block that declares a logical
+/// property, as an element whose `direction` is `rtl` maps them — inline-start is
+/// right there (`flipField`). `headers` map them as `ltr`. Physical declarations are
+/// in both; the cascade takes these for an `rtl` element (`cascade.Storage.rtl_map`).
+rtl_headers: Headers = .{},
 meta: std.ArrayListUnmanaged(Meta) = .empty,
 arena: ArenaAllocator.State = .{},
 /// Custom properties per block. Each block can declare --name: value pairs.
@@ -107,6 +113,8 @@ const Meta = struct {
     /// The block declares a property that disables native appearance for widgets
     /// (CSS UI 4 §7.2.1), of either importance.
     disables_native_appearance: bool = false,
+    /// The block has `rtl_headers` (it declares a logical property).
+    has_rtl: bool = false,
 
     const Set = std.EnumSet(groups.Tag);
 };
@@ -146,6 +154,7 @@ pub fn deinit(decls: *Declarations, allocator: Allocator) void {
     decls.meta.deinit(allocator);
     inline for (std.meta.fields(Headers)) |field| {
         @field(decls.headers, field.name).deinit(allocator);
+        @field(decls.rtl_headers, field.name).deinit(allocator);
     }
     
     // Deinit custom properties
@@ -272,7 +281,43 @@ pub fn currentHasValue(decls: *const Declarations, comptime group: groups.Tag, c
 /// Each field of `values` must also be a struct, such that each field:
 ///     is named after a group field, and
 ///     has a type of either `SingleValue` or `MultiValue` (depending on the group)
+/// The groups a logical property maps into whose physical fields depend on the
+/// inline base direction (CSS Logical 1 §4; horizontal-tb: inline-start is left in
+/// `ltr`, right in `rtl`).
+pub fn isFlowGroup(comptime group: groups.Tag) bool {
+    return switch (group) {
+        .horizontal_edges, .insets, .border_styles, .border_colors, .border_radii => true,
+        else => false,
+    };
+}
+
+/// The field an `rtl` element maps a logical declaration of `field` (its `ltr`
+/// mapping) to: left and right swapped (`padding_left` ↔ `padding_right`,
+/// `top_left` ↔ `top_right`); other fields are themselves.
+pub fn flipField(comptime group: groups.Tag, comptime field: group.FieldEnum()) group.FieldEnum() {
+    const name = @tagName(field);
+    const flipped = comptime blk: {
+        if (std.mem.indexOf(u8, name, "left")) |i| break :blk name[0..i] ++ "right" ++ name[i + 4 ..];
+        if (std.mem.indexOf(u8, name, "right")) |i| break :blk name[0..i] ++ "left" ++ name[i + 5 ..];
+        break :blk name;
+    };
+    return comptime std.meta.stringToEnum(group.FieldEnum(), flipped) orelse @compileError("no field " ++ flipped);
+}
+
+/// Whether `block` has `rtl_headers`.
+pub fn hasRtl(decls: *const Declarations, block: Block) bool {
+    const index = @intFromEnum(block);
+    if (index >= decls.meta.items.len) return false;
+    return decls.meta.items[index].has_rtl;
+}
+
 pub fn addValues(decls: *Declarations, allocator: Allocator, importance: Importance, values: anytype) !void {
+    return decls.addValuesOf(allocator, importance, values, false);
+}
+
+/// `addValues` for a declaration of a property that is `logical` (flow-relative,
+/// mapped as `ltr` in `values`) or not.
+pub fn addValuesOf(decls: *Declarations, allocator: Allocator, importance: Importance, values: anytype, comptime logical: bool) !void {
     decls.debug.assertBlockOpened();
 
     const group_fields = @typeInfo(@TypeOf(values)).@"struct".fields;
@@ -311,6 +356,21 @@ pub fn addValues(decls: *Declarations, allocator: Allocator, importance: Importa
 
             const field = comptime std.enums.nameCast(group.FieldEnum(), value_field.name);
             const value = @field(@field(values, group_field.name), value_field.name);
+            if (comptime isFlowGroup(group) and size == .single) {
+                const rtl_map = &@field(decls.rtl_headers, @tagName(group));
+                if (logical) {
+                    // (Created as the `ltr` header is before this value: the
+                    // declarations it holds so far are physical, the same in both.)
+                    const gop = try rtl_map.getOrPut(allocator, decls.current.block);
+                    if (!gop.found_existing) {
+                        gop.value_ptr.* = header.*;
+                        meta.has_rtl = true;
+                    }
+                    gop.value_ptr.set(comptime flipField(group, field), importance, value);
+                } else if (rtl_map.getPtr(decls.current.block)) |rtl_header| {
+                    rtl_header.set(field, importance, value);
+                }
+            }
             switch (size) {
                 .single => header.set(field, importance, value),
                 .multi => try header.set(field, importance, value, &arena),
@@ -380,7 +440,36 @@ pub fn apply(
     else
         .undeclared;
 
-    if (@field(decls.headers, @tagName(group)).get(@intFromEnum(block))) |header| {
+    return decls.applyHeader(group, @field(decls.headers, @tagName(group)).get(@intFromEnum(block)), importance, dest, default_value);
+}
+
+/// `apply` as an element whose `direction` is `rtl` takes the block: its
+/// `rtl_headers` where it has them.
+pub fn applyRtl(
+    decls: *const Declarations,
+    comptime group: groups.Tag,
+    block: Block,
+    importance: Importance,
+    dest: *group.CascadedValues(),
+) void {
+    const default_value = if (decls.getAll(block, importance)) |all|
+        zss.meta.coerceEnum(DeclaredValueTag, all)
+    else
+        .undeclared;
+    const header = @field(decls.rtl_headers, @tagName(group)).get(@intFromEnum(block)) orelse
+        @field(decls.headers, @tagName(group)).get(@intFromEnum(block));
+    return decls.applyHeader(group, header, importance, dest, default_value);
+}
+
+fn applyHeader(
+    _: *const Declarations,
+    comptime group: groups.Tag,
+    header_or_null: ?Header(group),
+    importance: Importance,
+    dest: *group.CascadedValues(),
+    default_value: DeclaredValueTag,
+) void {
+    if (header_or_null) |header| {
         return header.apply(importance, dest, default_value);
     }
 

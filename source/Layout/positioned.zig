@@ -177,7 +177,7 @@ fn place(
     static_y.hi = static_y.lo;
     if (parent) |p| if (layout.box_gen.flex_containers.getPtr(.{ .subtree_id = subtree_id, .block_idx = p })) |info| {
         const container = view.items(.box_offsets)[p].content_size;
-        const edges = flex.staticAlignment(info, view.items(.align_self)[index]);
+        const edges = flex.staticAlignment(info, view.items(.align_self)[index], info.isColumn() and view.items(.intrinsic)[index].direction_differs);
         static_x.hi = static_x.lo +| container.w;
         static_x.edge = edges[0];
         static_y.hi = static_y.lo +| container.h;
@@ -315,6 +315,7 @@ fn place(
         const position = flex.staticPosition(
             info,
             view.items(.align_self)[index],
+            info.isColumn() and view.items(.intrinsic)[index].direction_differs,
             view.items(.box_offsets)[p].content_size,
             .{ .w = ml +| bo.border_size.w +| mr, .h = mt +| bo.border_size.h +| mb },
         );
@@ -324,11 +325,21 @@ fn place(
     // CSS Grid 2 §10.2 (auto placement; not done: a grid area as the containing
     // block): in a grid container the static position is that of the sole grid item
     // in an area that is the container's content box, aligned by its `justify-self`
-    // and `align-self` (`normal` and `stretch` as `start`).
+    // and `align-self` (`normal` and `stretch` as `start`). In an `rtl` container the
+    // inline start is the right edge (Writing Modes 4 §2.1); `left` / `right` are
+    // physical (Box Alignment 3 §6.1).
     if (parent) |p| if (layout.box_gen.grid_containers.getPtr(.{ .subtree_id = subtree_id, .block_idx = p })) |info| {
         const area = view.items(.box_offsets)[p].content_size;
         const outer = zss.math.Size{ .w = ml +| bo.border_size.w +| mr, .h = mt +| bo.border_size.h +| mb };
-        static_pos_x +|= gridStaticOffset(flags.justify_self.resolve(info.justify_items), area.w -| outer.w);
+        const free_x = area.w -| outer.w;
+        static_pos_x +|= switch (flags.justify_self) {
+            .left => 0,
+            .right => free_x,
+            else => blk: {
+                const offset = gridStaticOffset(flags.justify_self.resolveIn(info.justify_items, flags.direction_differs), free_x);
+                break :blk if (info.rtl) free_x -| offset else offset;
+            },
+        };
         static_pos_y +|= gridStaticOffset(view.items(.align_self)[index].resolve(info.align_items), area.h -| outer.h);
     };
 

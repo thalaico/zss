@@ -361,15 +361,15 @@ pub fn @"flex-wrap"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"
 /// (direction=row, wrap=nowrap).
 pub fn @"flex-flow"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"flex-flow") {
     ctx.initDecl(declaration_index);
-    var direction: ?types.FlexDirection = null;
+    var flex_dir: ?types.FlexDirection = null;
     var wrap: ?types.FlexWrap = null;
 
     // Parse up to 2 tokens in any order
     var i: u8 = 0;
     while (i < 2) : (i += 1) {
-        if (direction == null) {
+        if (flex_dir == null) {
             if (values.parse.flexDirection(ctx)) |d| {
-                direction = d;
+                flex_dir = d;
                 continue;
             }
         }
@@ -383,11 +383,11 @@ pub fn @"flex-flow"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"
     }
 
     // At least one value must have been parsed
-    if (direction == null and wrap == null) return null;
+    if (flex_dir == null and wrap == null) return null;
     if (!ctx.empty()) return null;
 
     return .{ .box_style = .{
-        .flex_direction = .{ .declared = direction orelse .row },
+        .flex_direction = .{ .declared = flex_dir orelse .row },
         .flex_wrap = .{ .declared = wrap orelse .nowrap },
     } };
 }
@@ -2734,6 +2734,13 @@ pub fn @"caption-side"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(
     const value = values.parse.captionSide(ctx) orelse return null;
     if (!ctx.empty()) return null;
     return .{ .font = .{ .caption_side = .{ .declared = value } } };
+}
+
+pub fn direction(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.direction) {
+    ctx.initDecl(declaration_index);
+    const value = values.parse.inlineDirection(ctx) orelse return null;
+    if (!ctx.empty()) return null;
+    return .{ .font = .{ .direction = .{ .declared = value } } };
 }
 
 pub fn @"border-collapse"(ctx: *Context, declaration_index: Ast.Index) ?ReturnType(.@"border-collapse") {

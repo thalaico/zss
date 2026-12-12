@@ -133,6 +133,9 @@ const Grid = struct {
     subtree_id: Subtree.Id,
     index: Subtree.Size,
     info: *const GridContainerInfo,
+    /// The content width when the columns run right to left (`direction: rtl`):
+    /// column areas are mirrored in it (`areaExtent`).
+    mirror_width: ?Unit = null,
     items: []Item = &.{},
     /// The used column and row gap.
     gaps: [2]Unit = .{ 0, 0 },
@@ -266,7 +269,15 @@ fn layoutGridInner(
     // §12.1 step 1: the columns.
     const columns = try makeTracks(&g, .column, container_width);
     _ = try sizeTracks(&g, .column, columns, .{ .definite = container_width }, if (stretchesTracks(info.justify_content)) container_width else null);
-    const column_positions = try trackPositions(&g, .column, columns, container_width, info.justify_content, .none);
+    // In `rtl` the columns are placed from the right (`areaExtent` mirrors them):
+    // `left` / `right` are then the end / start of the axis.
+    const column_content: types.JustifyContent = if (!info.rtl) info.justify_content else switch (info.justify_content) {
+        .left => .end,
+        .right => .start,
+        else => |v| v,
+    };
+    g.mirror_width = if (info.rtl) container_width else null;
+    const column_positions = try trackPositions(&g, .column, columns, container_width, column_content, .none);
 
     // The items in their columns (§10.3): the grid area is the containing block.
     for (g.items) |*item| {
@@ -278,7 +289,7 @@ fn layoutGridInner(
         relayout.relayoutChild(layout, subtree, subtree_id, item.box, area.size);
         // Any other `justify-self` (Box Alignment 3 §6.1): an auto width is the
         // fit-content size in the area, and the margin box is aligned in it.
-        offsets[item.box].x = area.start +| justifyItem(layout, subtree, subtree_id, item.box, area.size, info.justify_items);
+        offsets[item.box].x = area.start +| justifyItem(layout, subtree, subtree_id, item.box, area.size, info.justify_items, info.rtl);
         // A percentage height is `auto` until the rows are sized (the area is the
         // containing block, §11.1; CSS 2.1 §10.5).
         if (heightDependsOnArea(&g, item.box)) relayout.heightAsAuto(layout, subtree, subtree_id, item.box);
@@ -351,7 +362,7 @@ fn layoutGridInner(
                 // A box with a preferred aspect ratio and an automatic width that is
                 // not stretched takes its width from the height, now definite (CSS
                 // Sizing 4 §4), and is aligned in its columns again.
-                const inline_align = selfAlignment(layout, subtree, box, item_flags.justify_self.resolve(info.justify_items), .inline_axis);
+                const inline_align = columnAlignment(layout, subtree, box, item_flags.justify_self, info.justify_items);
                 const auto_margins = item_flags.margin_start_auto or item_flags.margin_end_auto;
                 if (!item_flags.ratio.none() and item_flags.width == .auto and (inline_align != .stretch or auto_margins)) {
                     const height = box_offsets[box].content_size.h;
@@ -359,7 +370,7 @@ fn layoutGridInner(
                     relayout.resizeItem(layout, subtree, subtree_id, box, relayout.clampBorderInlineSize(subtree, box, item_flags.ratio.inlineSize(height, edges_w, edges_h) +| edges_w));
                     relayout.setContentHeight(subtree, box, height);
                     const column_area = areaExtent(&g, .column, columns, column_positions, item.column);
-                    offsets[box].x = column_area.start +| alignInColumns(layout, subtree, box, column_area.size, inline_align);
+                    offsets[box].x = column_area.start +| alignInColumns(layout, subtree, box, column_area.size, inline_align, info.rtl);
                 }
                 relayout.contentHeightBecameDefinite(layout, subtree, subtree_id, box);
             } else if (limits_changed) {
@@ -380,7 +391,7 @@ fn layoutGridInner(
             const f = subtree.items(.intrinsic)[box];
             if (f.ratio.none() or f.width != .auto or !f.stretchesBlock()) break :blk false;
             break :blk f.margin_start_auto or f.margin_end_auto or
-                selfAlignment(layout, subtree, box, f.justify_self.resolve(info.justify_items), .inline_axis) != .stretch;
+                columnAlignment(layout, subtree, box, f.justify_self, info.justify_items) != .stretch;
         };
         if (ratio_from_height and align_value == .normal) self_align = .stretch;
         // CSS Sizing 3 §4.2: `height: stretch` fills the grid area, the item's
@@ -400,7 +411,8 @@ fn layoutGridInner(
         }
         if (self_align != .stretch) {
             offsets[box].y +|= switch (self_align) {
-                .stretch, .start => 0,
+                // (`left` / `right` are inline-axis values only.)
+                .stretch, .start, .left, .right => 0,
                 .center => @divFloor(free, 2),
                 .end => free,
             };
@@ -429,7 +441,7 @@ fn layoutGridInner(
             relayout.resizeItem(layout, subtree, subtree_id, box, relayout.clampBorderInlineSize(subtree, box, f.ratio.inlineSize(height, edges_w, bo.border_size.h -| bo.content_size.h) +| edges_w));
             relayout.setContentHeight(subtree, box, height);
             const column_area = areaExtent(&g, .column, columns, column_positions, item.column);
-            offsets[box].x = column_area.start +| alignInColumns(layout, subtree, box, column_area.size, selfAlignment(layout, subtree, box, f.justify_self.resolve(info.justify_items), .inline_axis));
+            offsets[box].x = column_area.start +| alignInColumns(layout, subtree, box, column_area.size, columnAlignment(layout, subtree, box, f.justify_self, info.justify_items), info.rtl);
             continue;
         }
         // A box with a preferred aspect ratio that `align-self: stretch` stretches
@@ -1078,12 +1090,13 @@ fn trackPositions(g: *const Grid, axis: Axis, tracks: []const Track, container: 
 
 /// The start and size of the grid area `place` in `axis`.
 fn areaExtent(g: *const Grid, axis: Axis, tracks: []const Track, positions: []const Unit, place: AxisPlacement) struct { start: Unit, size: Unit } {
-    _ = g;
-    _ = axis;
     const first: usize = @intCast(place.start.?);
     const last: usize = @min(tracks.len, first + place.span) - 1;
     const start = positions[first];
-    return .{ .start = start, .size = @max(0, positions[last] +| tracks[last].base -| start) };
+    const size = @max(0, positions[last] +| tracks[last].base -| start);
+    // Columns in `rtl` run from the right edge of the content box.
+    if (axis == .column) if (g.mirror_width) |w| return .{ .start = w -| start -| size, .size = size };
+    return .{ .start = start, .size = size };
 }
 
 // ---------------------------------------------------------------------------
@@ -1817,7 +1830,7 @@ fn stretchAutoTracks(g: *const Grid, axis: Axis, tracks: []Track, container: Uni
 // Alignment of an item in its area (§10.3, §10.4)
 // ---------------------------------------------------------------------------
 
-const SelfAlignment = enum { stretch, start, center, end };
+const SelfAlignment = enum { stretch, start, center, end, left, right };
 
 /// How grid item `item` is aligned in one axis of its area for the resolved
 /// `justify-self` / `align-self` value `value` (CSS Box Alignment 3 §6.1, §6.2; CSS
@@ -1827,6 +1840,16 @@ const SelfAlignment = enum { stretch, start, center, end };
 fn isReplacedBox(layout: *Layout, subtree: Subtree.View, box: Subtree.Size) bool {
     const node = subtree.items(.node)[box] orelse return false;
     return layout.inputs.env.getNodeProperty(.replaced, node) == .object;
+}
+
+/// The inline-axis alignment of grid item `item`: `selfAlignment` of its resolved
+/// `justify-self`, with `left` / `right` kept physical (Box Alignment 3 §6.1).
+fn columnAlignment(layout: *Layout, subtree: Subtree.View, item: Subtree.Size, justify_self: types.AlignSelf, justify_items: types.AlignItems) SelfAlignment {
+    return switch (justify_self) {
+        .left => .left,
+        .right => .right,
+        else => selfAlignment(layout, subtree, item, justify_self.resolveIn(justify_items, subtree.items(.intrinsic)[item].direction_differs), .inline_axis),
+    };
 }
 
 fn selfAlignment(layout: *Layout, subtree: Subtree.View, item: Subtree.Size, value: types.AlignItems, axis: enum { inline_axis, block }) SelfAlignment {
@@ -1853,13 +1876,14 @@ fn selfAlignment(layout: *Layout, subtree: Subtree.View, item: Subtree.Size, val
 /// Grid 2 §6.2), and then either its auto margins take the positive free space
 /// (§10.2; the used left margin is written to the box) or `justify-self` moves its
 /// margin box — the result is that distance from the area's start edge.
-fn justifyItem(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id, child: Subtree.Size, cell_width: Unit, justify_items: types.AlignItems) Unit {
+fn justifyItem(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id, child: Subtree.Size, cell_width: Unit, justify_items: types.AlignItems, rtl: bool) Unit {
     if (subtree.items(.type)[child] != .block) return 0;
     const flags = subtree.items(.intrinsic)[child];
     const auto_margins = flags.margin_start_auto or flags.margin_end_auto;
-    const self_align = selfAlignment(layout, subtree, child, flags.justify_self.resolve(justify_items), .inline_axis);
-    // Box Alignment 3 §6.1: `stretch` stretches a box only if neither margin is auto.
-    if (self_align == .stretch and !auto_margins) {
+    const self_align = columnAlignment(layout, subtree, child, flags.justify_self, justify_items);
+    // Box Alignment 3 §6.1: `stretch` stretches a box only if neither margin is auto
+    // and its width is `auto`; else it is aligned as `start` (its fallback).
+    if (self_align == .stretch and !auto_margins and (flags.width == .auto or flags.own_width_auto)) {
         // A form control's own width is its `auto` one, and it is not replaced: it
         // is stretched (Chromium measured: an `input` fills a 400px column). The
         // used end margin took the space it left: the specified one again.
@@ -1878,7 +1902,7 @@ fn justifyItem(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id, c
         const sizes = intrinsic.blockBorderBoxSizes(layout, subtree, subtree_id, child);
         relayout.resizeItem(layout, subtree, subtree_id, child, relayout.clampBorderInlineSize(subtree, child, @min(@max(sizes.min, available), sizes.max)));
     }
-    return alignInColumns(layout, subtree, child, cell_width, self_align);
+    return alignInColumns(layout, subtree, child, cell_width, self_align, rtl);
 }
 
 /// A size of an item that depends on its grid area, the item's containing block
@@ -1941,10 +1965,13 @@ fn resolvePercentInlineLimits(g: *const Grid, box: Subtree.Size, area_width: Uni
 /// The offset of item `child`, at its used width, from the start of its `cell_width`
 /// wide grid area in the inline axis: auto margins take the positive free space
 /// (§10.2, written to the item), else `self_align` places the margin box.
-fn alignInColumns(layout: *Layout, subtree: Subtree.View, child: Subtree.Size, cell_width: Unit, self_align: SelfAlignment) Unit {
+fn alignInColumns(layout: *Layout, subtree: Subtree.View, child: Subtree.Size, cell_width: Unit, self_align: SelfAlignment, rtl: bool) Unit {
     const flags = subtree.items(.intrinsic)[child];
     const auto_margins = flags.margin_start_auto or flags.margin_end_auto;
-    const margin_left: Unit = if (flags.margin_start_auto) 0 else subtree.items(.box_offsets)[child].border_pos.x;
+    // A grid item's margins are as specified (§10.3.3's over-constrained solving is
+    // for blocks in flow): the margin box is what is aligned.
+    const margin_left: Unit = if (flags.margin_start_auto) 0 else relayout.startMargin(layout, subtree, child, cell_width);
+    if (!auto_margins) subtree.items(.box_offsets)[child].border_pos.x = margin_left;
     const margin_right = relayout.endMargin(layout, subtree, child, cell_width);
     const free = cell_width -| margin_left -| subtree.items(.box_offsets)[child].border_size.w -| margin_right;
     if (auto_margins) {
@@ -1952,10 +1979,13 @@ fn alignInColumns(layout: *Layout, subtree: Subtree.View, child: Subtree.Size, c
         subtree.items(.box_offsets)[child].border_pos.x = margin_left +| (if (!flags.margin_start_auto) 0 else if (flags.margin_end_auto) @divFloor(positive, 2) else positive);
         return 0;
     }
+    // In `rtl` the start is the right (`left` / `right` are physical: `columnAlignment`).
     return switch (self_align) {
-        .stretch, .start => 0,
+        .stretch, .start => if (rtl) free else 0,
         .center => @divFloor(free, 2),
-        .end => free,
+        .end => if (rtl) 0 else free,
+        .left => 0,
+        .right => free,
     };
 }
 

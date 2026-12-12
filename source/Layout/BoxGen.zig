@@ -83,6 +83,9 @@ pub const GridContainerKey = struct {
 /// What a grid container's layout reads of its computed style (CSS Grid 2 §7):
 /// the box generation records it, `grid.zig` lays the items out from it.
 pub const GridContainerInfo = struct {
+    /// The container's `direction` is `rtl`: the column axis runs right to left
+    /// (CSS Grid 2 §1.1: the inline axis; column line 1 is the right edge).
+    rtl: bool = false,
     column_gap: zss.values.types.Gap = .normal,
     row_gap: zss.values.types.Gap = .normal,
     columns: ?*const zss.values.types.GridTrackList = null,
@@ -124,6 +127,9 @@ pub const FlexContainerInfo = struct {
     webkit_box: bool = false,
     direction: zss.values.types.FlexDirection = .row,
     wrap: zss.values.types.FlexWrap = .nowrap,
+    /// The container's `direction` is `rtl`: its inline axis runs right to left
+    /// (Flexbox 1 §2: a row's main-start, a column's cross-start is the right).
+    rtl: bool = false,
     justify_content: zss.values.types.JustifyContent = .normal,
     align_items: zss.values.types.AlignItems = .normal,
     align_content: zss.values.types.JustifyContent = .normal,
@@ -147,6 +153,18 @@ pub const FlexContainerInfo = struct {
 
     pub fn isReverse(info: *const FlexContainerInfo) bool {
         return info.direction == .row_reverse or info.direction == .column_reverse;
+    }
+
+    /// The main axis runs against its physical axis (right to left, bottom to top):
+    /// `-reverse`, or a row in `direction: rtl` (Flexbox 1 §5.1).
+    pub fn mainFlipped(info: *const FlexContainerInfo) bool {
+        return info.isReverse() != (info.rtl and !info.isColumn());
+    }
+
+    /// The cross axis runs against its physical axis: `wrap-reverse`, or a
+    /// column's in `direction: rtl` (Flexbox 1 §5.2).
+    pub fn crossFlipped(info: *const FlexContainerInfo) bool {
+        return (info.wrap == .wrap_reverse) != (info.rtl and info.isColumn());
     }
 
     /// The gap between the items of a line: `column-gap` in a row, `row-gap` in a
@@ -613,6 +631,9 @@ pub const BlockInfo = struct {
     /// This block's computed text-align: the legacy -webkit-* values align
     /// block-level children (`flow.alignToParentTextAlign`).
     text_align: zss.values.types.TextAlign = .start,
+    /// Its `direction` (CSS Writing Modes 4 §2.1): its in-flow children's containing
+    /// block's, for CSS 2.1 §10.3.3 (`IntrinsicFlags.cb_rtl`).
+    direction: zss.values.types.InlineDirection = .ltr,
     is_flex_container: bool = false,
     /// An inline-level flex or grid container with an auto width: the
     /// available inline size it was generated against. popFlowBlock gives
@@ -998,12 +1019,12 @@ pub fn popFlowBlock(
             // A line-clamp container (CSS Overflow 4 §5.1.1): its lines are placed beside
             // the floats; its height ends at the clamp point, or the floats' bottom.
             if (block_info.sizes.intrinsic.line_clamp != 0) if (line_clamp.clamp(layout, subtree, block.index, .{ .skip = block.skip, .content_w = container_width, .edge = parent_edge }, block_info.sizes.intrinsic.line_clamp, false)) |h| break :blk @max(h, parts.floats);
-            break :blk @max(height, markers.place(layout, subtree, block.index, block.skip, block_info.sizes.border_inline_start +| block_info.sizes.padding_inline_start));
+            break :blk @max(height, markers.place(layout, subtree, block.index, block.skip, block_info.sizes.border_inline_start +| block_info.sizes.padding_inline_start, itemBorderWidth(block_info.sizes)));
         }
         // A line-clamp container: its content ends at the clamp point (CSS Overflow 4 §5.1.1).
         if (block_info.sizes.intrinsic.line_clamp != 0) if (line_clamp.clamp(layout, subtree, block.index, .{ .skip = block.skip, .content_w = container_width, .edge = parent_edge }, block_info.sizes.intrinsic.line_clamp, true)) |h| break :blk h;
         // An outside list marker (CSS Lists 3 §3.5): placed against the first line.
-        const marker_floor = markers.place(layout, subtree, block.index, block.skip, block_info.sizes.border_inline_start +| block_info.sizes.padding_inline_start);
+        const marker_floor = markers.place(layout, subtree, block.index, block.skip, block_info.sizes.border_inline_start +| block_info.sizes.padding_inline_start, itemBorderWidth(block_info.sizes));
         // Parent-child margin collapsing: adjust parent's margin to absorb
         // the first child's escaped margin (CSS 2.1 Section 8.3.1).
         if (!bfc_root) block_info.sizes.margin_block_start = result.escaped_top.with(block_info.sizes.margin_block_start).sum();
@@ -1811,4 +1832,9 @@ fn setDataSubtreeProxy(
     subtree.items(.flex_grow)[index] = 0.0;
     subtree.items(.flex_shrink)[index] = 1.0;
     subtree.items(.align_self)[index] = .auto;
+}
+
+/// A list item's border box width (`markers.place`).
+fn itemBorderWidth(sizes: anytype) zss.math.Unit {
+    return (sizes.get(.inline_size) orelse 0) +| sizes.border_inline_start +| sizes.border_inline_end +| sizes.padding_inline_start +| sizes.padding_inline_end;
 }
