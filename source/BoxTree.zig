@@ -898,6 +898,11 @@ pub const InlineFormattingContext = struct {
     /// sorted by glyph: the glyph is drawn that far from its pen position. Most
     /// glyphs have none, so only these are kept.
     glyph_offsets: ArrayListUnmanaged(GlyphOffset) = .{},
+    /// The bidi state of a context whose text needs the bidi algorithm (UAX #9, CSS
+    /// Writing Modes 4 §2.4; `Layout/bidi.zig`): its container is rtl or its text holds
+    /// a right-to-left or Arabic-number character. Null for every other context: all of
+    /// its text is at level 0, in logical order.
+    bidi: ?*Bidi = null,
 
     line_boxes: ArrayListUnmanaged(LineBox) = .{},
 
@@ -1073,6 +1078,55 @@ pub const InlineFormattingContext = struct {
 
     pub const GlyphOffset = struct { glyph: u32, x: i32, y: i32 };
 
+    pub const Bidi = struct {
+        /// The paragraph embedding level (WM4 §2.4.1: 1 when the container is rtl).
+        para: u8,
+        /// The first glyph slot and `break_text` byte the bidi data covers: the
+        /// context turned bidi there; everything before is at level 0 (an ltr paragraph
+        /// whose text so far held no R, AL or AN character).
+        first_glyph: u32,
+        first_text: u32,
+        /// Per glyph slot from `first_glyph`: its resolved level (`none`: a special
+        /// glyph with no character, given a level per line) and the `break_text` byte of
+        /// its character (`no_text`). Box generation only: the levels are provisional
+        /// (`inline.zig` shaped text with them) until `inline.finishBidi` resolves the
+        /// whole paragraph.
+        levels: ArrayListUnmanaged(u8) = .{},
+        text_at: ArrayListUnmanaged(u32) = .{},
+        /// Box generation only, per slot like `levels`: a text glyph's advance as shaped
+        /// (HarfBuzz units, spacing included) and whether a text item starts at it for a
+        /// reason other than its level. Its layout-unit advance is rounded again once the
+        /// final levels are known: Blink splits text items at bidi level changes, and a
+        /// text's last neutral characters get their level from the text after it.
+        shaped: ArrayListUnmanaged(Shaped) = .{},
+        /// The state of the text item in progress at `first_glyph` (HarfBuzz units given
+        /// and layout units placed).
+        item_total: i64 = 0,
+        item_placed: math.Unit = 0,
+        /// Box generation: the `break_text` byte of the last strong character (L, R,
+        /// AL): the text from it on is the context the next text's levels need.
+        last_strong: u32,
+        /// Box generation: the level of the last text glyph given out by the current text
+        /// item (`inline.zig` `ItemAdvance`): Blink splits text items at bidi level changes,
+        /// so a new level starts a new item (its width rounded up on its own).
+        item_level: u8 = none,
+        /// The visual order of each line's entries (UAX #9 L1-L2), as glyph slot
+        /// indices; `LineBox.visual` is a line's range of it.
+        visual: ArrayListUnmanaged(u32) = .{},
+
+        pub const none: u8 = 0xFF;
+        pub const no_text: u32 = std.math.maxInt(u32);
+
+        pub const Shaped = struct { advance: i32 = 0, item_start: bool = false };
+
+        pub fn deinit(b: *Bidi, allocator: Allocator) void {
+            b.levels.deinit(allocator);
+            b.text_at.deinit(allocator);
+            b.shaped.deinit(allocator);
+            b.visual.deinit(allocator);
+        }
+    };
+
     pub const ShapeTail = struct {
         pub const max_glyphs = 8;
         /// What shaped it (`inline.zig` `joinKey`): text is shaped together only with
@@ -1148,6 +1202,9 @@ pub const InlineFormattingContext = struct {
         /// zero-size at its start, its out-of-flow boxes at its top — and
         /// does not exist otherwise: no height, no baseline, no painting.
         phantom: bool = false,
+        /// The line's entries in visual order (UAX #9 L2): `[visual[0], visual[1])` of
+        /// `Bidi.visual`; null when the order is the logical one.
+        visual: ?[2]u32 = null,
         /// CSS 2.1 §10.8.1: the line box's height above and below `baseline`
         /// (both zero for a phantom line box).
         above: math.Unit = 0,
@@ -1266,6 +1323,10 @@ pub const InlineFormattingContext = struct {
         ifc.atomic_breaks.deinit(allocator);
         ifc.spaces.deinit(allocator);
         ifc.glyph_offsets.deinit(allocator);
+        if (ifc.bidi) |b| {
+            b.deinit(allocator);
+            allocator.destroy(b);
+        }
         ifc.line_boxes.deinit(allocator);
         ifc.font_runs.deinit(allocator);
         ifc.inline_boxes.deinit(allocator);

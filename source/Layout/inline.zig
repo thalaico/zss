@@ -26,6 +26,7 @@ const solve = @import("./solve.zig");
 const replaced = @import("./replaced.zig");
 const relayout = @import("./relayout.zig");
 const line_breaks = @import("./line_breaks.zig");
+const ubidi = @import("./bidi.zig");
 const sizing = @import("./sizing.zig");
 
 const groups = zss.values.groups;
@@ -104,6 +105,265 @@ pub fn beginMode(box_gen: *BoxGen, size_mode: SizeMode, containing_block_size: C
             };
         }
     }
+    // WM4 §2.4.1: an rtl container's paragraphs are at level 1.
+    if (ifc.direction == .rtl) _ = try ensureBidi(box_gen.getLayout().box_tree.ptr.allocator, ifc, null);
+}
+
+/// The context's bidi state, made when it turns bidi (`Ifc.bidi`): from here on its
+/// glyphs carry levels.
+fn ensureBidi(allocator: Allocator, ifc: *Ifc, item: ?*const ItemAdvance) !*Ifc.Bidi {
+    if (ifc.bidi) |b| return b;
+    const b = try allocator.create(Ifc.Bidi);
+    const text_len: u32 = @intCast(ifc.break_text.items.len);
+    const para: u8 = if (ifc.direction == .rtl) 1 else 0;
+    b.* = .{ .para = para, .first_glyph = @intCast(ifc.glyphs.len), .first_text = text_len, .last_strong = text_len };
+    // The text before had no right-to-left character: it is at the paragraph level (an
+    // ltr paragraph; an rtl one makes its state at the start), and the text item in
+    // progress is of that level.
+    if (ifc.glyphs.len > 0) b.item_level = para;
+    if (item) |it| {
+        b.item_total = it.total;
+        b.item_placed = it.placed;
+    }
+    ifc.bidi = b;
+    return b;
+}
+
+/// Give glyph slot `slot` (at or after `Bidi.first_glyph`) its level and character;
+/// the slots between the last one given and it (special glyphs) get none. A slot
+/// given before and dropped since (`dropTrailingCollapsibleSpace`) is overwritten.
+fn bidiSetSlot(allocator: Allocator, b: *Ifc.Bidi, slot: usize, level: u8, text_at: u32) !void {
+    const k = slot - b.first_glyph;
+    if (b.levels.items.len > k) {
+        b.levels.shrinkRetainingCapacity(k);
+        b.text_at.shrinkRetainingCapacity(k);
+        b.shaped.shrinkRetainingCapacity(k);
+    }
+    try b.levels.appendNTimes(allocator, Ifc.Bidi.none, k - b.levels.items.len);
+    try b.text_at.appendNTimes(allocator, Ifc.Bidi.no_text, k - b.text_at.items.len);
+    try b.shaped.appendNTimes(allocator, .{}, k - b.shaped.items.len);
+    try b.levels.append(allocator, level);
+    try b.text_at.append(allocator, text_at);
+    try b.shaped.append(allocator, .{});
+}
+
+/// A special glyph just appended stands for the character of `break_text` at
+/// `text_at` (U+FFFC of an atomic inline or a marker, the `\n` of a forced break, a
+/// tab): its level comes from it.
+fn bidiNoteSpecial(allocator: Allocator, ifc: *Ifc, text_at: usize) !void {
+    const b = ifc.bidi orelse return;
+    try bidiSetSlot(allocator, b, ifc.glyphs.len - 2, Ifc.Bidi.none, @intCast(text_at));
+}
+
+/// The levels `text` (about to be appended to the context's `break_text`) is shaped
+/// with: UAX #9 on the text from the last strong character before it, then it. In
+/// implicit bidi that is what the whole paragraph would give it, but for weak and
+/// neutral characters at its end that text after it resolves (`finishBidi`).
+fn provisionalLevels(ifc: *const Ifc, b: *const Ifc.Bidi, text: []const u8) ![]const u8 {
+    const arena = shape_arena.allocator();
+    const from = @max(b.last_strong, b.first_text);
+    const before = ifc.break_text.items[@min(from, ifc.break_text.items.len)..];
+    const both = try arena.alloc(u8, before.len + text.len);
+    @memcpy(both[0..before.len], before);
+    @memcpy(both[before.len..], text);
+    const out = try arena.alloc(u8, both.len);
+    try ubidi.levels(both, b.para, out);
+    return out[before.len..];
+}
+
+/// The byte offset in `text` of its last strong character, if any.
+fn lastStrong(text: []const u8) ?usize {
+    var pos: usize = 0;
+    var last: ?usize = null;
+    while (pos < text.len) {
+        const at = pos;
+        const cp = decodeAt(text, &pos);
+        if (ubidi.isStrong(cp)) last = at;
+    }
+    return last;
+}
+
+/// The context's box generation is done: resolve the levels of its whole text (UAX #9,
+/// one paragraph per forced break) and give the glyphs their final levels. A character
+/// shaped at a level of the other direction can only be a weak or neutral one, whose
+/// glyph is the same either way — but a Bidi_Mirrored one: L4 draws the mirrored
+/// glyph at an odd level, so its glyph becomes the face's glyph for the character it
+/// is to show (its advance kept).
+fn finishBidi(allocator: Allocator, ifc: *Ifc) !void {
+    const b = ifc.bidi orelse return;
+    const count = ifc.glyphs.len - b.first_glyph;
+    if (b.levels.items.len > count) {
+        b.levels.shrinkRetainingCapacity(count);
+        b.text_at.shrinkRetainingCapacity(count);
+    }
+    if (b.shaped.items.len > count) b.shaped.shrinkRetainingCapacity(count);
+    try b.levels.appendNTimes(allocator, Ifc.Bidi.none, count - b.levels.items.len);
+    try b.text_at.appendNTimes(allocator, Ifc.Bidi.no_text, count - b.text_at.items.len);
+    try b.shaped.appendNTimes(allocator, .{}, count - b.shaped.items.len);
+    const text = ifc.break_text.items[@min(b.first_text, ifc.break_text.items.len)..];
+    const final = try shape_arena.allocator().alloc(u8, text.len);
+    try ubidi.levels(text, b.para, final);
+    const indices = ifc.glyphs.items(.index);
+    for (b.levels.items, b.text_at.items, 0..) |*level, at, k| {
+        if (at == Ifc.Bidi.no_text or at < b.first_text or at - b.first_text >= final.len) continue;
+        const resolved = final[at - b.first_text];
+        const slot = b.first_glyph + k;
+        if (level.* != Ifc.Bidi.none and (level.* ^ resolved) & 1 != 0 and indices[slot] != 0) {
+            var pos: usize = at;
+            const cp = decodeAt(ifc.break_text.items, &pos);
+            if (ubidi.mirror(cp)) |m| if (fontOfGlyph(ifc, slot)) |font| {
+                var glyph: hb.hb_codepoint_t = 0;
+                const want: u21 = if (resolved & 1 != 0) m else cp;
+                if (hb.hb_font_get_nominal_glyph(font, want, &glyph) != 0 and glyph != 0) indices[slot] = glyph;
+            };
+        }
+        level.* = resolved;
+    }
+    // The text items' widths again, split at the final levels (`Bidi.shaped`).
+    const metrics = ifc.glyphs.items(.metrics);
+    var item: ItemAdvance = .{ .total = b.item_total, .placed = b.item_placed };
+    // Text before `first_glyph` had no right-to-left character: the paragraph level.
+    var item_level: u8 = if (b.first_glyph > 0) b.para else Ifc.Bidi.none;
+    for (b.levels.items, b.text_at.items, b.shaped.items, 0..) |level, at, sh, k| {
+        if (at == Ifc.Bidi.no_text or level == Ifc.Bidi.none) continue;
+        const slot = b.first_glyph + k;
+        if (indices[slot] == 0) continue;
+        if (sh.item_start or (item_level != Ifc.Bidi.none and item_level != level)) item = .{};
+        item_level = level;
+        metrics[slot].advance = item.next(sh.advance);
+    }
+}
+
+/// The face text glyph `slot` was shaped with.
+fn fontOfGlyph(ifc: *const Ifc, slot: usize) ?*hb.hb_font_t {
+    for (ifc.font_runs.items) |run| {
+        if (slot >= run.glyph_start and slot < run.glyph_end) return run.hb_font;
+    }
+    return null;
+}
+
+/// UAX #9 L1-L2 for every line of a bidi context: the visual order of its entries
+/// (glyph slots; a special glyph is one entry), `LineBox.visual`. An entry with no
+/// character of its own (an inline box start or end, an out-of-flow or float position)
+/// takes the level of the content it is next to — a box start the content after it,
+/// the others the content before. L1: white space at the end of a line and before a
+/// tab or forced break, and those, are at the paragraph level. A line all at level 0
+/// keeps the logical order.
+fn bidiVisualOrders(allocator: Allocator, ifc: *Ifc, subtree: Subtree.View) !void {
+    const b = ifc.bidi orelse return;
+    b.visual.clearRetainingCapacity();
+    const arena = shape_arena.allocator();
+    const indices = ifc.glyphs.items(.index);
+    for (ifc.line_boxes.items) |*line| {
+        line.visual = null;
+        if (line.phantom or line.elements[1] <= b.first_glyph) continue;
+        var entries: std.ArrayListUnmanaged(u32) = .{};
+        var lv: std.ArrayListUnmanaged(u8) = .{};
+        var i = line.elements[0];
+        while (i < line.elements[1]) : (i += 1) {
+            try entries.append(arena, @intCast(i));
+            try lv.append(arena, if (i < b.first_glyph) 0 else b.levels.items[i - b.first_glyph]);
+            if (indices[i] == 0) i += 1;
+        }
+        const levels = lv.items;
+        // Entries without a level of their own.
+        for (entries.items, 0..) |slot, k| {
+            if (levels[k] != Ifc.Bidi.none) continue;
+            const kind = Ifc.Special.decode(indices[slot + 1]).kind;
+            levels[k] = if (kind == .BoxStart)
+                nextLevel(levels, k) orelse prevLevel(levels, k) orelse b.para
+            else
+                prevLevel(levels, k) orelse nextLevel(levels, k) orelse b.para;
+        }
+        // L1.
+        var k = entries.items.len;
+        var trailing = true;
+        while (k > 0) {
+            k -= 1;
+            const slot = entries.items[k];
+            const is_space = indices[slot] != 0 and spaceAt(ifc, slot) != null;
+            const zero_width = indices[slot] == 0 and switch (Ifc.Special.decode(indices[slot + 1]).kind) {
+                .BoxStart, .BoxEnd, .OutOfFlowInline, .OutOfFlowBlock, .Float => true,
+                else => false,
+            };
+            const separator = indices[slot] == 0 and switch (Ifc.Special.decode(indices[slot + 1]).kind) {
+                .Tab, .LineBreak => true,
+                else => false,
+            };
+            if (separator) {
+                levels[k] = b.para;
+                trailing = true;
+                continue;
+            }
+            if (trailing and (is_space or zero_width)) {
+                levels[k] = b.para;
+                continue;
+            }
+            trailing = false;
+        }
+        var any = false;
+        for (levels) |l| any = any or l != 0;
+        if (!any) continue;
+        const order = try arena.alloc(u32, entries.items.len);
+        ubidi.visualOrder(levels, order);
+        const start: u32 = @intCast(b.visual.items.len);
+        for (order) |o| try b.visual.append(allocator, entries.items[o]);
+        line.visual = .{ start, @intCast(b.visual.items.len) };
+        try placeAtomicsVisually(ifc, line.*, subtree);
+    }
+}
+
+/// Line splitting placed the line's inline-blocks and the static positions of its
+/// inline-level out-of-flow boxes at their logical x; move them to their visual one
+/// (`bidi.layoutLine`).
+fn placeAtomicsVisually(ifc: *const Ifc, line: Ifc.LineBox, subtree: Subtree.View) !void {
+    const indices = ifc.glyphs.items(.index);
+    const metrics = ifc.glyphs.items(.metrics);
+    var any = false;
+    var i = line.elements[0];
+    while (i + 1 < line.elements[1]) : (i += 1) {
+        if (indices[i] != 0) continue;
+        switch (Ifc.Special.decode(indices[i + 1]).kind) {
+            .InlineBlock, .OutOfFlowInline => any = true,
+            else => {},
+        }
+        i += 1;
+    }
+    if (!any) return;
+    const arena = shape_arena.allocator();
+    var l = try ubidi.layoutLine(arena, ifc, line);
+    defer l.deinit(arena);
+    var logical: Unit = 0;
+    i = line.elements[0];
+    while (i < line.elements[1]) : (i += 1) {
+        if (indices[i] != 0) {
+            logical +|= line.advance(i, true, metrics[i].advance);
+            continue;
+        }
+        if (i + 1 >= line.elements[1]) break;
+        const special = Ifc.Special.decode(indices[i + 1]);
+        const delta = l.x[i - line.elements[0]] -| logical;
+        switch (special.kind) {
+            .InlineBlock, .OutOfFlowInline => subtree.items(.offset)[@as(Subtree.Size, special.data)].x +|= delta,
+            else => {},
+        }
+        logical +|= metrics[i].advance;
+        i += 1;
+    }
+}
+
+fn nextLevel(levels: []const u8, k: usize) ?u8 {
+    for (levels[k + 1 ..]) |l| if (l != Ifc.Bidi.none) return l;
+    return null;
+}
+
+fn prevLevel(levels: []const u8, k: usize) ?u8 {
+    var j = k;
+    while (j > 0) {
+        j -= 1;
+        if (levels[j] != Ifc.Bidi.none) return levels[j];
+    }
+    return null;
 }
 
 /// U+2026 in `font` (the block container's): the first face of its font chain that has
@@ -129,6 +389,7 @@ fn endMode(box_gen: *BoxGen) !Result {
 
     const layout = box_gen.getLayout();
     const subtree = layout.box_tree.ptr.getSubtree(box_gen.currentSubtree()).view();
+    try finishBidi(layout.box_tree.ptr.allocator, ifc.ptr);
     try line_breaks.finish(layout.box_tree.ptr.allocator, ifc.ptr);
     // Ensure font is at the cascaded size before solving metrics.
     layout.inputs.fonts.setFontSize(ifc.ptr.font, ifc.ptr.font_size);
@@ -957,6 +1218,7 @@ fn addAtomicInline(box_gen: *BoxGen, block_box_index: Subtree.Size) !void {
     ifc.pending_atomic = null;
     try ifc.ptr.break_text.appendSlice(allocator, line_breaks.object_replacement);
     try box_tree.appendSpecialGlyph(ifc.ptr, .InlineBlock, block_box_index);
+    try bidiNoteSpecial(allocator, ifc.ptr, ifc.ptr.break_text.items.len - line_breaks.object_replacement.len);
     ifc.ptr.has_inline_blocks = true;
     ifc.ptr.ends_in_collapsible_space = false;
     ifc.pending_atomic = @intCast(ifc.ptr.glyphs.len - 1);
@@ -982,6 +1244,7 @@ fn addSymbol(box_gen: *BoxGen, ifc: *Ifc, shape: zss.values.types.MarkerShape, f
     try ifc.symbols.append(allocator, .{ .shape = shape, .width = width, .ascent_px = ascent_px, .size = disclosure_size });
     try ifc.break_text.appendSlice(allocator, line_breaks.object_replacement);
     try layout.box_tree.appendSpecialGlyph(ifc, .Symbol, @intCast(index));
+    try bidiNoteSpecial(allocator, ifc, ifc.break_text.items.len - line_breaks.object_replacement.len);
     ifc.ends_in_collapsible_space = false;
 }
 
@@ -1005,6 +1268,7 @@ fn ifcAddLineBreak(box_tree: BoxTreeManaged, ifc: *Ifc, br: ?NodeId) !void {
         try ifc.line_break_nodes.append(box_tree.ptr.allocator, node);
     };
     try box_tree.appendSpecialGlyph(ifc, .LineBreak, data);
+    try bidiNoteSpecial(box_tree.ptr.allocator, ifc, ifc.break_text.items.len - 1);
 }
 
 /// CSS Text 3 §4.1.1 white space processing of one text run, then shaping.
@@ -1510,11 +1774,12 @@ fn ifcAddText(box_tree: BoxTreeManaged, ifc: *Ifc, text: []const u8, begin: usiz
         } else if (ch == '\t') {
             if (try seg.addText(allocator, text, run_begin, i)) ifc.ends_in_collapsible_space = false;
             try seg.flush(box_tree, ifc, buffer, font, item, wrap);
-            const space = try shapeRun(buffer, font, " ", seg.features, ifc.script_context);
+            const space = try shapeRun(buffer, font, " ", seg.features, ifc.script_context, null);
             const space_advance: u16 = if (space.len > 0) @intCast(std.math.clamp(unitsCeil(space[0].advance), 0, std.math.maxInt(u16))) else 0;
             try box_tree.appendSpecialGlyph(ifc, .Tab, space_advance);
             setSrc(ifc, 2, i);
             try ifc.break_text.append(allocator, '\t');
+            try bidiNoteSpecial(allocator, ifc, ifc.break_text.items.len - 1);
             try ifc.break_units.append(allocator, .{ .end = @intCast(ifc.break_text.items.len), .glyph = @intCast(ifc.glyphs.len - 1), .wrap = wrap, .node = @intCast(ifc.text_nodes.items.len) });
             run_begin = i + 1;
         } else if (ch == ' ') {
@@ -1588,6 +1853,15 @@ const Segment = struct {
         if (seg.pieces.items.len == 0) return;
         const allocator = box_tree.ptr.allocator;
         const key = joinKey(font, seg.features, seg.spacing);
+        // Bidi (UAX #9): the levels the text is shaped at; text with an odd level is
+        // shaped on its own (not with the text before it).
+        var bidi_state: ?*Ifc.Bidi = ifc.bidi;
+        if (bidi_state == null and ubidi.hasBidiChar(seg.text.items)) bidi_state = try ensureBidi(allocator, ifc, item);
+        const seg_levels: ?[]const u8 = if (bidi_state) |b| try provisionalLevels(ifc, b, seg.text.items) else null;
+        const any_odd = if (seg_levels) |lv| for (lv) |l| {
+            if (l & 1 != 0) break true;
+        } else false else false;
+        if (any_odd) ifc.shape_tail = null;
         // CSS Text 3 §7.3: shaped with the text before it, across the inline box
         // boundaries between them that do not break shaping (Blink shapes the items of
         // a run of one font as one text): its glyphs, and the last advance of the text
@@ -1596,7 +1870,7 @@ const Segment = struct {
             (if (std.meta.eql(tail.key, key)) try shapeJoined(buffer, font, tail, seg.text.items, seg.features, ifc.script_context) else null)
         else
             null;
-        const shaped = if (joined) |j| j.glyphs else try shapeRun(buffer, font, seg.text.items, seg.features, ifc.script_context);
+        const shaped = if (joined) |j| j.glyphs else try shapeRun(buffer, font, seg.text.items, seg.features, ifc.script_context, if (any_odd) seg_levels else null);
         ifc.script_context = lastScript(seg.text.items, ifc.script_context);
         if (joined) |j| patchTail(ifc, &ifc.shape_tail.?, j.tail_advance);
         ifc.shape_tail = null;
@@ -1627,7 +1901,17 @@ const Segment = struct {
                 sg.advance
             else
                 sg.advance +| seg.spacing.after(seg.text.items, sg.cluster);
+            const item_start = item.total == 0 and item.placed == 0;
+            if (bidi_state) |b| {
+                const level = seg_levels.?[sg.cluster];
+                if (b.item_level != Ifc.Bidi.none and b.item_level != level) item.* = .{};
+                b.item_level = level;
+            }
             try appendShapedGlyph(box_tree, ifc, sg, item.next(spaced), src);
+            if (bidi_state) |b| {
+                try bidiSetSlot(allocator, b, first, seg_levels.?[sg.cluster], text_base + sg.cluster);
+                b.shaped.items[first - b.first_glyph] = .{ .advance = spaced, .item_start = item_start };
+            }
             if (piece_first == null) piece_first = first;
             if (k + 1 == shaped.len or shaped[k + 1].cluster != sg.cluster) {
                 const unit_end: u32 = if (k + 1 == shaped.len) @intCast(seg.text.items.len) else shaped[k + 1].cluster;
@@ -1635,7 +1919,10 @@ const Segment = struct {
             }
         }
         try finishPiece(ifc, allocator, pieces[p], piece_first, seg.pre_wrap);
-        ifc.shape_tail = tailOf(ifc, key, seg.text.items, shaped, item.*);
+        if (bidi_state) |b| if (lastStrong(seg.text.items)) |at| {
+            b.last_strong = text_base + @as(u32, @intCast(at));
+        };
+        ifc.shape_tail = if (any_odd) null else tailOf(ifc, key, seg.text.items, shaped, item.*);
     }
 
     fn finishPiece(ifc: *Ifc, allocator: Allocator, piece: Piece, first: ?u32, pre_wrap: bool) !void {
@@ -1684,7 +1971,7 @@ fn shapeJoined(buffer: *hb.hb_buffer_t, font: *hb.hb_font_t, tail: *const Ifc.Sh
     const both = try arena.alloc(u8, tail_text.len + text.len);
     @memcpy(both[0..tail_text.len], tail_text);
     @memcpy(both[tail_text.len..], text);
-    const joint = try shapeRun(buffer, font, both, features, context);
+    const joint = try shapeRun(buffer, font, both, features, context, null);
     const n = tail.count;
     if (joint.len <= n) return null;
     for (joint[0..n], tail.ids[0..n], tail.advances[0..n], 0..) |g, id, advance, j| {
@@ -1706,6 +1993,11 @@ fn patchTail(ifc: *Ifc, tail: *const Ifc.ShapeTail, advance: i32) void {
     const metrics = &ifc.glyphs.items(.metrics)[tail.first + last];
     const placed_before = tail.item_placed -| metrics.advance;
     metrics.advance = unitsCeil(tail.item_total + delta) -| placed_before;
+    if (ifc.bidi) |b| {
+        const slot = tail.first + last;
+        if (slot >= b.first_glyph and slot - b.first_glyph < b.shaped.items.len)
+            b.shaped.items[slot - b.first_glyph].advance +|= @intCast(delta);
+    }
 }
 
 /// The tail of the segment just shaped (its last two typographic character units),
@@ -1862,14 +2154,14 @@ fn fontKey(font: *hb.hb_font_t) FontKey {
 }
 /// `features` is the interned feature list's address (0 for `normal`): equal lists are
 /// one pointer (`Environment.internFeatureList`).
-const ShapeKey = struct { font: FontKey, features: usize, context: hb.hb_script_t, text: []const u8 };
+const ShapeKey = struct { font: FontKey, features: usize, context: hb.hb_script_t, text: []const u8, levels: []const u8 = &.{} };
 const ShapeKeyContext = struct {
     pub fn hash(_: ShapeKeyContext, key: ShapeKey) u64 {
         const seed = std.hash.Wyhash.hash(key.features ^ @as(u64, @intCast(key.context)), std.mem.asBytes(&key.font));
-        return std.hash.Wyhash.hash(seed, key.text);
+        return std.hash.Wyhash.hash(std.hash.Wyhash.hash(seed, key.text), key.levels);
     }
     pub fn eql(_: ShapeKeyContext, a: ShapeKey, b: ShapeKey) bool {
-        return std.meta.eql(a.font, b.font) and a.features == b.features and a.context == b.context and std.mem.eql(u8, a.text, b.text);
+        return std.meta.eql(a.font, b.font) and a.features == b.features and a.context == b.context and std.mem.eql(u8, a.text, b.text) and std.mem.eql(u8, a.levels, b.levels);
     }
 };
 threadlocal var shape_arena: std.heap.ArenaAllocator = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -1891,8 +2183,10 @@ pub fn resetShapeCache() void {
 /// `shapingFeatures`): a script run at a time (`scriptRuns`; `context` is the script
 /// of the text before it), each with its script, the text around it as context.
 /// Language: none is known to layout yet (the `lang` attribute is not followed); the
-/// buffer's is "en", as before.
-fn shapeRun(buffer: *hb.hb_buffer_t, font: *hb.hb_font_t, text: []const u8, features: zss.values.types.FontFeatureSettings, context: hb.hb_script_t) ![]const ShapedGlyph {
+/// buffer's is "en", as before. `levels` (one per byte; null: all 0) are the bidi
+/// levels: a run is split where they change and shaped right to left at an odd one,
+/// its glyphs stored in logical order (HarfBuzz gives them in visual order).
+fn shapeRun(buffer: *hb.hb_buffer_t, font: *hb.hb_font_t, text: []const u8, features: zss.values.types.FontFeatureSettings, context: hb.hb_script_t, levels: ?[]const u8) ![]const ShapedGlyph {
     const feature_list: []const zss.values.types.Feature = switch (features) {
         .normal => &.{},
         .list => |l| l.features,
@@ -1902,7 +2196,7 @@ fn shapeRun(buffer: *hb.hb_buffer_t, font: *hb.hb_font_t, text: []const u8, feat
     const key: ShapeKey = .{ .font = fontKey(font), .features = switch (features) {
         .normal => 0,
         .list => |l| @intFromPtr(l),
-    }, .context = ctx, .text = text };
+    }, .context = ctx, .text = text, .levels = levels orelse &.{} };
     if (shape_cache.get(key)) |hit| return hit;
 
     const arena = shape_arena.allocator();
@@ -1921,44 +2215,57 @@ fn shapeRun(buffer: *hb.hb_buffer_t, font: *hb.hb_font_t, text: []const u8, feat
     var run_begin: u32 = 0;
     for (run_list) |run| {
         defer run_begin = run.end;
-        const t_shape = Layout.now();
-        assert(hb.hb_buffer_set_length(buffer, 0) != 0);
-        // Direction: left to right for every script until bidi (UAX #9) exists; a
-        // right-to-left script is shaped as before, as Latin (its letters keep their
-        // isolated forms).
-        const rtl_script = hb.hb_script_get_horizontal_direction(run.script) == hb.HB_DIRECTION_RTL;
-        hb.hb_buffer_set_direction(buffer, hb.HB_DIRECTION_LTR);
-        hb.hb_buffer_set_script(buffer, if (rtl_script) hb.HB_SCRIPT_LATIN else run.script);
-        hb.hb_buffer_set_language(buffer, hb.hb_language_from_string("en", -1));
-        // The whole text, of which the run is shaped: clusters are byte offsets in it.
-        hb.hb_buffer_add_utf8(buffer, text.ptr, @intCast(text.len), run_begin, @intCast(run.end - run_begin));
-        if (hb.hb_buffer_allocation_successful(buffer) == 0) return error.OutOfMemory;
-        hb.hb_shape(font, buffer, if (hb_features.len == 0) null else hb_features.ptr, @intCast(hb_features.len));
-        Layout.profile.shape_ns +|= Layout.now() -| t_shape;
-        Layout.profile.shape_calls +|= 1;
-
-        var glyph_count: c_uint = 0;
-        const glyph_infos = hb.hb_buffer_get_glyph_infos(buffer, &glyph_count);
-        var pos_count: c_uint = 0;
-        const glyph_positions = hb.hb_buffer_get_glyph_positions(buffer, &pos_count);
-        assert(glyph_count == pos_count);
-        try out.ensureUnusedCapacity(arena, glyph_count);
-        // The advances as HarfBuzz gives them (16.16, kerning / GPOS included);
-        // layout units are given out per text item (`ItemAdvance`).
-        for (0..glyph_count) |i| {
-            const p = glyph_positions[i];
-            out.appendAssumeCapacity(.{
-                .index = glyph_infos[i].codepoint,
-                .advance = if (whole_px) wholePx(p.x_advance) else p.x_advance,
-                .cluster = glyph_infos[i].cluster,
-                .x_offset = if (whole_px) wholePx(p.x_offset) else p.x_offset,
-                .y_offset = if (whole_px) wholePx(p.y_offset) else p.y_offset,
-            });
+        // The run's pieces of one level.
+        var piece_begin: u32 = run_begin;
+        while (piece_begin < run.end) {
+            var piece_end: u32 = run.end;
+            if (levels) |lv| {
+                piece_end = piece_begin + 1;
+                while (piece_end < run.end and lv[piece_end] == lv[piece_begin]) piece_end += 1;
+            }
+            const rtl = if (levels) |lv| lv[piece_begin] & 1 != 0 else false;
+            try shapePiece(buffer, font, text, piece_begin, piece_end, run.script, rtl, hb_features, whole_px, arena, &out);
+            piece_begin = piece_end;
         }
     }
     const glyphs = out.items;
-    try shape_cache.put(arena, .{ .font = key.font, .features = key.features, .context = ctx, .text = try arena.dupe(u8, text) }, glyphs);
+    try shape_cache.put(arena, .{ .font = key.font, .features = key.features, .context = ctx, .text = try arena.dupe(u8, text), .levels = try arena.dupe(u8, levels orelse &.{}) }, glyphs);
     return glyphs;
+}
+
+/// Shape `text[begin..end]` (the rest of `text` as context) in `script`, right to left
+/// if `rtl`, and append its glyphs to `out` in logical order.
+fn shapePiece(buffer: *hb.hb_buffer_t, font: *hb.hb_font_t, text: []const u8, begin: u32, end: u32, script: hb.hb_script_t, rtl: bool, hb_features: []const hb.hb_feature_t, whole_px: bool, arena: Allocator, out: *std.ArrayListUnmanaged(ShapedGlyph)) !void {
+    const t_shape = Layout.now();
+    assert(hb.hb_buffer_set_length(buffer, 0) != 0);
+    hb.hb_buffer_set_direction(buffer, if (rtl) hb.HB_DIRECTION_RTL else hb.HB_DIRECTION_LTR);
+    hb.hb_buffer_set_script(buffer, script);
+    hb.hb_buffer_set_language(buffer, hb.hb_language_from_string("en", -1));
+    hb.hb_buffer_add_utf8(buffer, text.ptr, @intCast(text.len), begin, @intCast(end - begin));
+    if (hb.hb_buffer_allocation_successful(buffer) == 0) return error.OutOfMemory;
+    hb.hb_shape(font, buffer, if (hb_features.len == 0) null else hb_features.ptr, @intCast(hb_features.len));
+    Layout.profile.shape_ns +|= Layout.now() -| t_shape;
+    Layout.profile.shape_calls +|= 1;
+
+    var glyph_count: c_uint = 0;
+    const glyph_infos = hb.hb_buffer_get_glyph_infos(buffer, &glyph_count);
+    var pos_count: c_uint = 0;
+    const glyph_positions = hb.hb_buffer_get_glyph_positions(buffer, &pos_count);
+    assert(glyph_count == pos_count);
+    try out.ensureUnusedCapacity(arena, glyph_count);
+    // The advances as HarfBuzz gives them (16.16, kerning / GPOS included);
+    // layout units are given out per text item (`ItemAdvance`).
+    for (0..glyph_count) |n| {
+        const i = if (rtl) glyph_count - 1 - n else n;
+        const p = glyph_positions[i];
+        out.appendAssumeCapacity(.{
+            .index = glyph_infos[i].codepoint,
+            .advance = if (whole_px) wholePx(p.x_advance) else p.x_advance,
+            .cluster = glyph_infos[i].cluster,
+            .x_offset = if (whole_px) wholePx(p.x_offset) else p.x_offset,
+            .y_offset = if (whole_px) wholePx(p.y_offset) else p.y_offset,
+        });
+    }
 }
 
 fn wholePx(v: i32) i32 {
@@ -4049,6 +4356,18 @@ fn spaceAt(ifc: *const Ifc, i: usize) ?Ifc.Space {
 /// under `balance` / `pretty` the breaks of some lines are chosen first
 /// (`planBreaks`).
 pub fn splitIntoLineBoxes(
+    layout: *Layout,
+    subtree: Subtree.View,
+    ifc: *Ifc,
+    max_line_box_length: Unit,
+    parent_float_ctx: ?flow.FloatContext,
+) !IFCLineSplitResult {
+    const result = try splitIntoLineBoxesLogical(layout, subtree, ifc, max_line_box_length, parent_float_ctx);
+    try bidiVisualOrders(layout.box_tree.ptr.allocator, ifc, subtree);
+    return result;
+}
+
+fn splitIntoLineBoxesLogical(
     layout: *Layout,
     subtree: Subtree.View,
     ifc: *Ifc,

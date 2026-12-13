@@ -23,6 +23,8 @@ pub const table_fixup = @import("table_fixup.zig");
 
 
 pub const BoxTree = @import("BoxTree.zig");
+/// The bidi algorithm for inline content (UAX #9, CSS Writing Modes 4 §2.4).
+pub const bidi = @import("Layout/bidi.zig");
 pub const Declarations = @import("Declarations.zig");
 pub const Environment = @import("Environment.zig");
 pub const Fonts = @import("Fonts.zig");

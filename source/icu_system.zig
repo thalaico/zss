@@ -1,6 +1,6 @@
 //! The `icu` import: the host's ICU (libicuuc) case mapping, for `text-transform`
 //! (`text_transform.zig`), and locale data (libicui18n `ulocdata`) for `quotes: auto`
-//! (`quotes.zig`). Through the headers, so the names follow whichever ICU
+//! (`quotes.zig`), and the bidi algorithm (`ubidi`, `Layout/bidi.zig`). Through the headers, so the names follow whichever ICU
 //! the build links. ICU renames every function with its major version
 //! (`ucasemap_open` is `ucasemap_open_78`); translate-c cannot expand that macro,
 //! so `func` finds the versioned declaration. The host supplies the include
@@ -17,6 +17,7 @@ pub const c = @cImport({
     @cInclude("unicode/uloc.h");
     @cInclude("unicode/uenum.h");
     @cInclude("unicode/ulocdata.h");
+    @cInclude("unicode/ubidi.h");
 });
 
 const suffix = std.fmt.comptimePrint("_{d}", .{c.U_ICU_VERSION_MAJOR_NUM});
