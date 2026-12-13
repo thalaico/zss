@@ -2180,7 +2180,9 @@ pub const ChangeKind = union(enum) {
     /// `text_shadow`: it inherits (as `svg_paint`), the descendants' values are
     /// computed again; nothing of a box changes (CSS Text Decoration 3 §4: no
     /// effect on layout).
-    paint: struct { color: bool, border_colors: bool, transform: bool = false, svg_paint: bool = false, text_shadow: bool = false },
+    /// `stacking`: `z-index` changed (the painting order; the host builds the hit
+    /// boxes again).
+    paint: struct { color: bool, border_colors: bool, transform: bool = false, svg_paint: bool = false, text_shadow: bool = false, stacking: bool = false },
 };
 
 /// What a change of `group`'s cascaded values on an element changes.
@@ -2193,6 +2195,7 @@ pub const GroupChange = enum {
     transform,
     svg_paint,
     text_shadow,
+    stacking,
 };
 
 pub fn groupChange(comptime tag: zss.values.groups.Tag) GroupChange {
@@ -2203,6 +2206,11 @@ pub fn groupChange(comptime tag: zss.values.groups.Tag) GroupChange {
         .text_shadow => .text_shadow,
         .border_colors => .border_colors,
         .transform => .transform,
+        // `z-index` decides the painting order (CSS 2.1 §9.9.1, Appendix E) and
+        // whether a positioned box or a flex / grid item stacks: no box or size
+        // depends on it. The painter and the hit test ranks read it from computed
+        // values; the hit boxes are built again (which boxes stack: `stacking`).
+        .z_index => .stacking,
         // `animation-*` changes neither layout nor paint by itself: the host's
         // animations read the new values and change what they animate.
         // `opacity` is a field of the element's box, read by the painter
@@ -2235,6 +2243,7 @@ pub fn addGroupChange(kind: *ChangeKind, change: GroupChange) void {
         .transform => p.transform = true,
         .svg_paint => p.svg_paint = true,
         .text_shadow => p.text_shadow = true,
+        .stacking => p.stacking = true,
     }
 }
 

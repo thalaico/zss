@@ -260,6 +260,7 @@ pub fn refreshPaintValues(sc: *StyleComputer, comptime stage: Stage, node: NodeI
     entry.background_clip = sc.getSpecifiedValueForElement(stage, .background_clip, node, cascaded);
     entry.background = sc.getSpecifiedValueForElement(stage, .background, node, cascaded);
     entry.opacity = sc.getSpecifiedValueForElement(stage, .opacity, node, cascaded);
+    entry.z_index = sc.getSpecifiedValueForElement(stage, .z_index, node, cascaded);
     entry.mask = sc.getSpecifiedValueForElement(stage, .mask, node, cascaded);
     entry.object = sc.getSpecifiedValueForElement(stage, .object, node, cascaded);
     entry.svg_stop = sc.getSpecifiedValueForElement(stage, .svg_stop, node, cascaded);

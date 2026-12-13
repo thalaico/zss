@@ -81,6 +81,8 @@ pub const Repaint = struct {
     /// matrix is computed again; its boxes hold only while it stays transformed or
     /// untransformed (`Layout.repaintInPlace` checks it).
     transform: bool = false,
+    /// `z-index` changed: the painting order and which boxes stack (hit boxes).
+    stacking: bool = false,
     /// The SVG painting properties changed: they inherit, so the descendants'
     /// values are computed again too (nothing of a box changes).
     svg_paint: bool = false,
