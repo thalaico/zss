@@ -499,10 +499,15 @@ pub fn tryReuse(box_gen: *BoxGen, node: NodeId, box_style: BoxTree.BoxStyle) !bo
     var holds_out_of_flow = false;
     const range_ifcs = selfContainedIfcCount(previous, old_view, ref.index, skip, false, &holds_out_of_flow) orelse return false;
     if (under_flex and holds_out_of_flow) return false;
-    // A height (or a height limit) that is a percentage of its containing block's:
-    // generation leaves it unresolved for the flex algorithm to resolve once the
-    // item's size is definite (§9.8); a copy holds the one the layout before resolved.
-    if (under_flex and percentHeightsIn(previous, old_view, ref.index, skip)) return false;
+    // A height (or a height limit) of the root that is a percentage of its containing
+    // block's: generation leaves it unresolved for the flex algorithm to resolve once
+    // the item's size is definite (§9.8), the copy holds the one the layout before
+    // resolved. Inside the range a percentage is of a box of the range, as definite
+    // now as when it was generated: only a chain from the root changes with the item.
+    if (under_flex) {
+        const flags = old_view.items(.intrinsic)[ref.index];
+        if (relayout.hasPercentHeight(flags) or flags.relative_height_limits) return false;
+    }
 
     const new_tree = layout.box_tree.ptr;
     const new_subtree = new_tree.getSubtree(box_gen.currentSubtree());
@@ -537,23 +542,6 @@ pub fn tryReuse(box_gen: *BoxGen, node: NodeId, box_style: BoxTree.BoxStyle) !bo
     state.reused_elements += 1;
     state.reused_blocks += skip;
     return true;
-}
-
-/// Whether a block of [index, index + skip) of `view`, or of the subtrees their
-/// proxies reach, has a height or height limit relative to its containing block's.
-fn percentHeightsIn(previous: *const BoxTree, view: Subtree.View, index: Subtree.Size, skip: Subtree.Size) bool {
-    for (index..index + skip) |i| {
-        const flags = view.items(.intrinsic)[i];
-        if (relayout.hasPercentHeight(flags) or flags.relative_height_limits) return true;
-        switch (view.items(.type)[i]) {
-            .subtree_proxy => |id| {
-                const child = previous.getSubtree(id);
-                if (percentHeightsIn(previous, child.view(), 0, child.size())) return true;
-            },
-            else => {},
-        }
-    }
-    return false;
 }
 
 /// The number of IFCs in the blocks [index, index + skip) of `view` and
