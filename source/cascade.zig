@@ -2524,9 +2524,12 @@ pub fn restyle(indexes: *const RestyleIndexes, env: *Environment, requested: []c
         inline for (.{ .before, .after, .marker }) |pseudo| {
             const key: Database.PseudoKey = .{ .node = node, .pseudo = pseudo };
             // A ::before / ::after that generated a box has its values on its node
-            // (`Environment.createPseudoNodes`; a restyle keeps the node).
+            // (`Environment.createPseudoNodes`; a restyle keeps the node). A ::marker's
+            // stay keyed by the element: its node's are built by `zss.counters`.
             const old_pseudo_hash: ?u64 = if (env.cascade_db.getPseudoStorage(node, pseudo)) |ps|
                 ps.applied_hash
+            else if (comptime pseudo == .marker)
+                null
             else if (env.pseudoElementNode(node, pseudo)) |pseudo_node|
                 if (env.cascade_db.getStorage(pseudo_node)) |ps| ps.applied_hash else null
             else
