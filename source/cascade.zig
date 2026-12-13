@@ -2302,6 +2302,27 @@ pub fn layoutChangeName(env: *const Environment, change: *const Change) ?[]const
     return null;
 }
 
+/// Whether `storage` gives a field of a paint-only group (`groupChange` not
+/// `.layout`) the value `inherit`, or `all` is `inherit`: its computed value is
+/// then its parent's (CSS Cascade 4 §7.3.2), also for a property that does not
+/// inherit, so a repaint of the parent reaches it (`Layout.reuse.repaintList`).
+pub fn inheritsPaintGroup(storage: *const Database.Storage) bool {
+    if (storage.all) |all| if (all == .inherit) return true;
+    inline for (comptime std.enums.values(zss.values.groups.Tag)) |tag| {
+        if (comptime groupChange(tag) != .layout) if (storage.group_map.getPtrConst(tag)) |value| {
+            const CascadedValues = tag.CascadedValues();
+            const values: *const CascadedValues = if (comptime Database.Storage.canFitWithinUsize(CascadedValues))
+                @ptrCast(value)
+            else
+                @ptrFromInt(value.*);
+            inline for (std.meta.fields(CascadedValues)) |field| {
+                if (@field(values, field.name) == .inherit) return true;
+            }
+        };
+    }
+    return false;
+}
+
 /// Whether `group` has the same cascaded values in the two maps (values
 /// that hold slices compare their pointers: a copy counts as different).
 fn groupEql(comptime tag: zss.values.groups.Tag, a: Database.Storage.Map, b: Database.Storage.Map) bool {

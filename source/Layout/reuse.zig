@@ -141,12 +141,34 @@ pub fn repaintList(layout: *Layout, changes: []const Repaint) !void {
     for (changes) |r| {
         if (!r.color and !r.svg_paint and !r.text_shadow) {
             try repaintNode(layout, r.node);
+            // A descendant that takes a paint value with `inherit` follows the
+            // element (tree order: its parent is current first).
+            var it = SubtreeIterator{ .env = env, .root = r.node, .next_node = r.node };
+            _ = it.next();
+            while (it.next()) |n| if (inheritsPaintExplicitly(env, n)) try repaintNode(layout, n);
             continue;
         }
         // Tree order: each element's parent entry is current first.
         var it = SubtreeIterator{ .env = env, .root = r.node, .next_node = r.node };
         while (it.next()) |n| try repaintNode(layout, n);
     }
+}
+
+/// Whether `node` is an element whose cascaded values take a paint-only value
+/// with `inherit` (`cascade.inheritsPaintGroup`).
+fn inheritsPaintExplicitly(env: *const Environment, node: NodeId) bool {
+    if (env.getNodeProperty(.category, node) != .element) return false;
+    const storage = env.cascade_db.getStorage(node) orelse return false;
+    return zss.cascade.inheritsPaintGroup(storage);
+}
+
+/// Whether a descendant of `root` takes a paint-only value with `inherit`: a
+/// repaint of `root` changes it too (`repaintList`), and what it stacks.
+pub fn inheritsPaintBelow(env: *const Environment, root: NodeId) bool {
+    var it = SubtreeIterator{ .env = env, .root = root, .next_node = root };
+    _ = it.next();
+    while (it.next()) |n| if (inheritsPaintExplicitly(env, n)) return true;
+    return false;
 }
 
 fn repaintNode(layout: *Layout, node: NodeId) !void {

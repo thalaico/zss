@@ -431,7 +431,7 @@ fn dispatchBlockElement(
 fn originallyInlineLevel(box_gen: *BoxGen) bool {
     const specified = box_gen.getLayout().computer.getSpecifiedValue(.box_gen, .box_style);
     return switch (specified.display) {
-        .@"inline", .inline_block, .inline_flex, .inline_grid => true,
+        .@"inline", .inline_block, .inline_flex, .inline_grid, .inline_table => true,
         else => false,
     };
 }

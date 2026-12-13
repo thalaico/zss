@@ -718,6 +718,14 @@ pub fn outOfFlowElement(box_gen: *BoxGen, node: NodeId, inner_block: BoxTree.Box
     const ifc = box_gen.inline_context.ifc.top.?;
     const containing_block_size = box_gen.absoluteContainingBlockSize(position);
     const box_style_specified = computer.getSpecifiedValue(.box_gen, .box_style);
+    // A table (CSS 2.1 §17.2, §9.7: `display: table` stays `table` out of flow) is
+    // laid out as one, as `table.dispatch` does in block flow; its values are read
+    // while it is the current node.
+    const table_style: ?table.TableStyle = blk: {
+        const v = computer.getComputedValue(.box_gen, .box_style) orelse break :blk null;
+        if (v.display != .table or zss.table_fixup.tableDisplayIgnored(layout.inputs.env, node)) break :blk null;
+        break :blk .{ .font = computer.computedFont(.box_gen), .content_width = computer.getSpecifiedValue(.box_gen, .content_width), .table_layout = v.table_layout };
+    };
     var sizes = flow.solveAllSizes(computer, position, .{ .normal = containing_block_size.width }, containing_block_size.height, false);
     form_controls.applyIntrinsicSizes(layout, node, &sizes);
     flow.commitZIndex(computer);
@@ -735,10 +743,14 @@ pub fn outOfFlowElement(box_gen: *BoxGen, node: NodeId, inner_block: BoxTree.Box
     const ref = try box_gen.pushFlowBlock(box_style, sizes, .normal, node);
     flow.setupContainer(box_gen, inner_block, box_style_specified);
     try layout.box_tree.setGeneratedBox(node, .{ .block_ref = ref });
+    if (table_style) |style| {
+        box_gen.stacks.block_info.top.?.table_role = .table;
+        try table.beginTable(box_gen, node, style);
+    }
     // The hypothetical box is inline-level or block-level by the element's
     // display before it was blockified (CSS 2.1 §9.7, §10.3.7).
     const inline_level = switch (box_style_specified.display) {
-        .@"inline", .inline_block, .inline_flex, .inline_grid => true,
+        .@"inline", .inline_block, .inline_flex, .inline_grid, .inline_table => true,
         else => false,
     };
     ifc.ptr.has_out_of_flow = true;
