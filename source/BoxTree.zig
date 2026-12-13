@@ -889,6 +889,15 @@ pub const InlineFormattingContext = struct {
     /// with no margin, border or padding on that side and `vertical-align: baseline`
     /// (`inline.zig` `ifcAddBoxStart` / `ifcAddBoxEnd`).
     shape_tail: ?ShapeTail = null,
+    /// Box generation: the script of the last script run shaped (`inline.zig`
+    /// `scriptRuns`): Common characters at the start of the next text belong to it,
+    /// as when the paragraph's text is itemized whole (Blink `ScriptRunIterator`).
+    script_context: hb.hb_script_t = hb.HB_SCRIPT_COMMON,
+    /// HarfBuzz glyph offsets (GPOS mark and cursive attachment: `x_offset`,
+    /// `y_offset`, `Fonts.hb_units_per_px`, y up) of the text glyphs that have one,
+    /// sorted by glyph: the glyph is drawn that far from its pen position. Most
+    /// glyphs have none, so only these are kept.
+    glyph_offsets: ArrayListUnmanaged(GlyphOffset) = .{},
 
     line_boxes: ArrayListUnmanaged(LineBox) = .{},
 
@@ -1061,6 +1070,8 @@ pub const InlineFormattingContext = struct {
     const hb = @import("harfbuzz").c;
 
     pub const GlyphIndex = hb.hb_codepoint_t;
+
+    pub const GlyphOffset = struct { glyph: u32, x: i32, y: i32 };
 
     pub const ShapeTail = struct {
         pub const max_glyphs = 8;
@@ -1254,6 +1265,7 @@ pub const InlineFormattingContext = struct {
         ifc.break_box_ends.deinit(allocator);
         ifc.atomic_breaks.deinit(allocator);
         ifc.spaces.deinit(allocator);
+        ifc.glyph_offsets.deinit(allocator);
         ifc.line_boxes.deinit(allocator);
         ifc.font_runs.deinit(allocator);
         ifc.inline_boxes.deinit(allocator);

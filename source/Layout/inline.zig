@@ -1257,8 +1257,9 @@ const CapsSupport = struct {
 /// other than Common and Inherited (Common when there is none).
 fn runScript(text: []const u8) hb.hb_script_t {
     const funcs = hb.hb_unicode_funcs_get_default();
-    var it = std.unicode.Utf8View.initUnchecked(text).iterator();
-    while (it.nextCodepoint()) |cp| {
+    var pos: usize = 0;
+    while (pos < text.len) {
+        const cp = decodeAt(text, &pos);
         const script = hb.hb_unicode_script(funcs, cp);
         if (script != hb.HB_SCRIPT_COMMON and script != hb.HB_SCRIPT_INHERITED and script != hb.HB_SCRIPT_UNKNOWN) return script;
     }
@@ -1459,11 +1460,6 @@ fn ifcAddText(box_tree: BoxTreeManaged, ifc: *Ifc, text: []const u8, begin: usiz
     defer hb.hb_buffer_destroy(buffer);
     // TODO: Need to put a limit on the length of text
     _ = hb.hb_buffer_pre_allocate(buffer, @intCast(stop - begin));
-    // TODO direction, script, and language must be determined by examining the text itself
-    hb.hb_buffer_set_direction(buffer, hb.HB_DIRECTION_LTR);
-    hb.hb_buffer_set_script(buffer, hb.HB_SCRIPT_LATIN);
-    hb.hb_buffer_set_language(buffer, hb.hb_language_from_string("en", -1));
-
     const allocator = box_tree.ptr.allocator;
     const collapse = white_space.collapsesSpaces();
     const preserve_breaks = white_space.preservesBreaks();
@@ -1514,7 +1510,7 @@ fn ifcAddText(box_tree: BoxTreeManaged, ifc: *Ifc, text: []const u8, begin: usiz
         } else if (ch == '\t') {
             if (try seg.addText(allocator, text, run_begin, i)) ifc.ends_in_collapsible_space = false;
             try seg.flush(box_tree, ifc, buffer, font, item, wrap);
-            const space = try shapeRun(buffer, font, " ", seg.features);
+            const space = try shapeRun(buffer, font, " ", seg.features, ifc.script_context);
             const space_advance: u16 = if (space.len > 0) @intCast(std.math.clamp(unitsCeil(space[0].advance), 0, std.math.maxInt(u16))) else 0;
             try box_tree.appendSpecialGlyph(ifc, .Tab, space_advance);
             setSrc(ifc, 2, i);
@@ -1597,10 +1593,11 @@ const Segment = struct {
         // a run of one font as one text): its glyphs, and the last advance of the text
         // before as shaped with it.
         const joined: ?Joined = if (ifc.shape_tail) |*tail|
-            (if (std.meta.eql(tail.key, key)) try shapeJoined(buffer, font, tail, seg.text.items, seg.features) else null)
+            (if (std.meta.eql(tail.key, key)) try shapeJoined(buffer, font, tail, seg.text.items, seg.features, ifc.script_context) else null)
         else
             null;
-        const shaped = if (joined) |j| j.glyphs else try shapeRun(buffer, font, seg.text.items, seg.features);
+        const shaped = if (joined) |j| j.glyphs else try shapeRun(buffer, font, seg.text.items, seg.features, ifc.script_context);
+        ifc.script_context = lastScript(seg.text.items, ifc.script_context);
         if (joined) |j| patchTail(ifc, &ifc.shape_tail.?, j.tail_advance);
         ifc.shape_tail = null;
         const t_glyphs = Layout.now();
@@ -1630,7 +1627,7 @@ const Segment = struct {
                 sg.advance
             else
                 sg.advance +| seg.spacing.after(seg.text.items, sg.cluster);
-            try appendShapedGlyph(box_tree, ifc, sg.index, item.next(spaced), src);
+            try appendShapedGlyph(box_tree, ifc, sg, item.next(spaced), src);
             if (piece_first == null) piece_first = first;
             if (k + 1 == shaped.len or shaped[k + 1].cluster != sg.cluster) {
                 const unit_end: u32 = if (k + 1 == shaped.len) @intCast(seg.text.items.len) else shaped[k + 1].cluster;
@@ -1681,13 +1678,13 @@ const Joined = struct { glyphs: []const ShapedGlyph, tail_advance: i32 };
 /// shaping them together changes more than that advance — a glyph of the tail, one
 /// formed across the boundary (a ligature), or an advance shaped with less context
 /// than the tail had —: the texts are then shaped apart, as before.
-fn shapeJoined(buffer: *hb.hb_buffer_t, font: *hb.hb_font_t, tail: *const Ifc.ShapeTail, text: []const u8, features: zss.values.types.FontFeatureSettings) !?Joined {
+fn shapeJoined(buffer: *hb.hb_buffer_t, font: *hb.hb_font_t, tail: *const Ifc.ShapeTail, text: []const u8, features: zss.values.types.FontFeatureSettings, context: hb.hb_script_t) !?Joined {
     const arena = shape_arena.allocator();
     const tail_text = tail.text[0..tail.text_len];
     const both = try arena.alloc(u8, tail_text.len + text.len);
     @memcpy(both[0..tail_text.len], tail_text);
     @memcpy(both[tail_text.len..], text);
-    const joint = try shapeRun(buffer, font, both, features);
+    const joint = try shapeRun(buffer, font, both, features, context);
     const n = tail.count;
     if (joint.len <= n) return null;
     for (joint[0..n], tail.ids[0..n], tail.advances[0..n], 0..) |g, id, advance, j| {
@@ -1696,7 +1693,7 @@ fn shapeJoined(buffer: *hb.hb_buffer_t, font: *hb.hb_font_t, tail: *const Ifc.Sh
     }
     if (joint[n].cluster != tail_text.len) return null;
     const rest = try arena.alloc(ShapedGlyph, joint.len - n);
-    for (rest, joint[n..]) |*r, g| r.* = .{ .index = g.index, .advance = g.advance, .cluster = g.cluster - @as(u32, @intCast(tail_text.len)) };
+    for (rest, joint[n..]) |*r, g| r.* = .{ .index = g.index, .advance = g.advance, .cluster = g.cluster - @as(u32, @intCast(tail_text.len)), .x_offset = g.x_offset, .y_offset = g.y_offset };
     return .{ .glyphs = rest, .tail_advance = joint[n - 1].advance };
 }
 
@@ -1814,7 +1811,7 @@ const TextSpacing = struct {
 
 /// One shaped glyph as the shaping cache stores it: `advance` in HarfBuzz
 /// positions (`Fonts.hb_units_per_px`, 16.16).
-const ShapedGlyph = struct { index: GlyphIndex, advance: i32, cluster: u32 };
+const ShapedGlyph = struct { index: GlyphIndex, advance: i32, cluster: u32, x_offset: i32 = 0, y_offset: i32 = 0 };
 
 /// Where a text item's glyphs end so far: the exact sum of their advances (16.16)
 /// and the layout units given out. Blink sums an item's advances in float and makes
@@ -1865,14 +1862,14 @@ fn fontKey(font: *hb.hb_font_t) FontKey {
 }
 /// `features` is the interned feature list's address (0 for `normal`): equal lists are
 /// one pointer (`Environment.internFeatureList`).
-const ShapeKey = struct { font: FontKey, features: usize, text: []const u8 };
+const ShapeKey = struct { font: FontKey, features: usize, context: hb.hb_script_t, text: []const u8 };
 const ShapeKeyContext = struct {
     pub fn hash(_: ShapeKeyContext, key: ShapeKey) u64 {
-        const seed = std.hash.Wyhash.hash(key.features, std.mem.asBytes(&key.font));
+        const seed = std.hash.Wyhash.hash(key.features ^ @as(u64, @intCast(key.context)), std.mem.asBytes(&key.font));
         return std.hash.Wyhash.hash(seed, key.text);
     }
     pub fn eql(_: ShapeKeyContext, a: ShapeKey, b: ShapeKey) bool {
-        return std.meta.eql(a.font, b.font) and a.features == b.features and std.mem.eql(u8, a.text, b.text);
+        return std.meta.eql(a.font, b.font) and a.features == b.features and a.context == b.context and std.mem.eql(u8, a.text, b.text);
     }
 };
 threadlocal var shape_arena: std.heap.ArenaAllocator = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -1891,61 +1888,236 @@ pub fn resetShapeCache() void {
 }
 
 /// Shape `text` with `font` and the OpenType features `features` (all of them:
-/// `shapingFeatures`).
-fn shapeRun(buffer: *hb.hb_buffer_t, font: *hb.hb_font_t, text: []const u8, features: zss.values.types.FontFeatureSettings) ![]const ShapedGlyph {
+/// `shapingFeatures`): a script run at a time (`scriptRuns`; `context` is the script
+/// of the text before it), each with its script, the text around it as context.
+/// Language: none is known to layout yet (the `lang` attribute is not followed); the
+/// buffer's is "en", as before.
+fn shapeRun(buffer: *hb.hb_buffer_t, font: *hb.hb_font_t, text: []const u8, features: zss.values.types.FontFeatureSettings, context: hb.hb_script_t) ![]const ShapedGlyph {
     const feature_list: []const zss.values.types.Feature = switch (features) {
         .normal => &.{},
         .list => |l| l.features,
     };
+    // The context matters only to Common characters before the text's first script.
+    const ctx: hb.hb_script_t = if (startsWithScript(text)) script_common else context;
     const key: ShapeKey = .{ .font = fontKey(font), .features = switch (features) {
         .normal => 0,
         .list => |l| @intFromPtr(l),
-    }, .text = text };
+    }, .context = ctx, .text = text };
     if (shape_cache.get(key)) |hit| return hit;
 
     const arena = shape_arena.allocator();
-    const t_shape = Layout.now();
-    assert(hb.hb_buffer_set_length(buffer, 0) != 0);
-    hb.hb_buffer_add_utf8(buffer, text.ptr, @intCast(text.len), 0, @intCast(text.len));
-    if (hb.hb_buffer_allocation_successful(buffer) == 0) return error.OutOfMemory;
     const all: c_uint = std.math.maxInt(c_uint);
-    if (feature_list.len == 0) {
-        hb.hb_shape(font, buffer, null, 0);
-    } else {
-        const hb_features = try arena.alloc(hb.hb_feature_t, feature_list.len);
-        for (feature_list, hb_features) |f, *h| h.* = .{ .tag = hb.hb_tag_from_string(&f.tag, 4), .value = f.value, .start = 0, .end = all };
-        hb.hb_shape(font, buffer, hb_features.ptr, @intCast(hb_features.len));
-    }
-    Layout.profile.shape_ns +|= Layout.now() -| t_shape;
-    Layout.profile.shape_calls +|= 1;
-
-    var glyph_count: c_uint = 0;
-    const glyph_infos = hb.hb_buffer_get_glyph_infos(buffer, &glyph_count);
-    var pos_count: c_uint = 0;
-    const glyph_positions = hb.hb_buffer_get_glyph_positions(buffer, &pos_count);
-    assert(glyph_count == pos_count);
-    const glyphs = try arena.alloc(ShapedGlyph, glyph_count);
-    // The advances as HarfBuzz gives them (16.16, kerning / GPOS included);
-    // layout units are given out per text item (`ItemAdvance`). A web font's are
-    // whole pixels, as Blink positions glyphs without subpixel positioning
-    // (`Fonts.createHintedHbFont`).
+    const hb_features: []hb.hb_feature_t = try arena.alloc(hb.hb_feature_t, feature_list.len);
+    for (feature_list, hb_features) |f, *h| h.* = .{ .tag = hb.hb_tag_from_string(&f.tag, 4), .value = f.value, .start = 0, .end = all };
+    // A web font's advances are whole pixels, as Blink positions glyphs without
+    // subpixel positioning (`Fonts.createHintedHbFont`); so are its offsets.
     const whole_px = Fonts.wholePixelAdvances(font);
-    for (glyphs, 0..) |*g, i| {
-        var advance = glyph_positions[i].x_advance;
-        if (whole_px) {
-            const px: i32 = Fonts.hb_units_per_px;
-            advance = @intCast(std.math.clamp(@divFloor(@as(i64, advance) + px / 2, px) * px, std.math.minInt(i32), std.math.maxInt(i32)));
+
+    var out: std.ArrayListUnmanaged(ShapedGlyph) = .{};
+    var runs_buf: [16]ScriptRun = undefined;
+    var runs: std.ArrayListUnmanaged(ScriptRun) = .initBuffer(&runs_buf);
+    var runs_heap: std.ArrayListUnmanaged(ScriptRun) = .{};
+    const run_list = try scriptRuns(text, ctx, &runs, &runs_heap, arena);
+    var run_begin: u32 = 0;
+    for (run_list) |run| {
+        defer run_begin = run.end;
+        const t_shape = Layout.now();
+        assert(hb.hb_buffer_set_length(buffer, 0) != 0);
+        // Direction: left to right for every script until bidi (UAX #9) exists; a
+        // right-to-left script is shaped as before, as Latin (its letters keep their
+        // isolated forms).
+        const rtl_script = hb.hb_script_get_horizontal_direction(run.script) == hb.HB_DIRECTION_RTL;
+        hb.hb_buffer_set_direction(buffer, hb.HB_DIRECTION_LTR);
+        hb.hb_buffer_set_script(buffer, if (rtl_script) hb.HB_SCRIPT_LATIN else run.script);
+        hb.hb_buffer_set_language(buffer, hb.hb_language_from_string("en", -1));
+        // The whole text, of which the run is shaped: clusters are byte offsets in it.
+        hb.hb_buffer_add_utf8(buffer, text.ptr, @intCast(text.len), run_begin, @intCast(run.end - run_begin));
+        if (hb.hb_buffer_allocation_successful(buffer) == 0) return error.OutOfMemory;
+        hb.hb_shape(font, buffer, if (hb_features.len == 0) null else hb_features.ptr, @intCast(hb_features.len));
+        Layout.profile.shape_ns +|= Layout.now() -| t_shape;
+        Layout.profile.shape_calls +|= 1;
+
+        var glyph_count: c_uint = 0;
+        const glyph_infos = hb.hb_buffer_get_glyph_infos(buffer, &glyph_count);
+        var pos_count: c_uint = 0;
+        const glyph_positions = hb.hb_buffer_get_glyph_positions(buffer, &pos_count);
+        assert(glyph_count == pos_count);
+        try out.ensureUnusedCapacity(arena, glyph_count);
+        // The advances as HarfBuzz gives them (16.16, kerning / GPOS included);
+        // layout units are given out per text item (`ItemAdvance`).
+        for (0..glyph_count) |i| {
+            const p = glyph_positions[i];
+            out.appendAssumeCapacity(.{
+                .index = glyph_infos[i].codepoint,
+                .advance = if (whole_px) wholePx(p.x_advance) else p.x_advance,
+                .cluster = glyph_infos[i].cluster,
+                .x_offset = if (whole_px) wholePx(p.x_offset) else p.x_offset,
+                .y_offset = if (whole_px) wholePx(p.y_offset) else p.y_offset,
+            });
         }
-        g.* = .{ .index = glyph_infos[i].codepoint, .advance = advance, .cluster = glyph_infos[i].cluster };
     }
-    try shape_cache.put(arena, .{ .font = key.font, .features = key.features, .text = try arena.dupe(u8, text) }, glyphs);
+    const glyphs = out.items;
+    try shape_cache.put(arena, .{ .font = key.font, .features = key.features, .context = ctx, .text = try arena.dupe(u8, text) }, glyphs);
     return glyphs;
+}
+
+fn wholePx(v: i32) i32 {
+    const px: i32 = Fonts.hb_units_per_px;
+    return @intCast(std.math.clamp(@divFloor(@as(i64, v) + px / 2, px) * px, std.math.minInt(i32), std.math.maxInt(i32)));
+}
+
+const script_common: hb.hb_script_t = hb.HB_SCRIPT_COMMON;
+
+/// A script run: the text up to byte `end` (from the previous run's end) is in
+/// `script`.
+const ScriptRun = struct { end: u32, script: hb.hb_script_t };
+
+/// The code point at `pos.*`, which moves past it; an ill-formed sequence (text from
+/// script can hold lone surrogates as WTF-8) reads as one U+FFFD per byte, as
+/// HarfBuzz reads it.
+fn decodeAt(text: []const u8, pos: *usize) u21 {
+    const at = pos.*;
+    const len = std.unicode.utf8ByteSequenceLength(text[at]) catch {
+        pos.* = at + 1;
+        return 0xFFFD;
+    };
+    if (at + len <= text.len) if (std.unicode.utf8Decode(text[at .. at + len])) |cp| {
+        pos.* = at + len;
+        return cp;
+    } else |_| {};
+    pos.* = at + 1;
+    return 0xFFFD;
+}
+
+/// Whether the first character of `text` is of a script (no Common character before it).
+fn startsWithScript(text: []const u8) bool {
+    if (text.len == 0) return false;
+    if (text[0] < 0x80) return std.ascii.isAlphabetic(text[0]);
+    var pos: usize = 0;
+    const cp = decodeAt(text, &pos);
+    return isRealScript(hb.hb_unicode_script(hb.hb_unicode_funcs_get_default(), cp));
+}
+
+/// `text` is ASCII; whether it has a letter (Latin).
+fn asciiInfo(text: []const u8) struct { ascii: bool, letter: bool } {
+    var letter = false;
+    for (text) |b| {
+        if (b >= 0x80) return .{ .ascii = false, .letter = false };
+        letter = letter or std.ascii.isAlphabetic(b);
+    }
+    return .{ .ascii = true, .letter = letter };
+}
+
+fn isRealScript(script: hb.hb_script_t) bool {
+    return script != hb.HB_SCRIPT_COMMON and script != hb.HB_SCRIPT_INHERITED and script != hb.HB_SCRIPT_UNKNOWN;
+}
+
+/// The script runs of `text` (UAX #24 Script property; the run rules of Blink's
+/// `ScriptRunIterator`): a character of a script (other than Common, Inherited and
+/// Unknown) different from the run's starts a new run; Inherited characters (combining
+/// marks) and Common ones (spaces, punctuation, digits) stay in the run they follow;
+/// Common characters before the first character of a script take `context` when it is
+/// a script (the text before them was of it), else that first script; a closing
+/// bracket takes the script of the opening bracket it pairs with (UAX #9 BD16
+/// pairs, by `Bidi_Paired_Bracket`: HarfBuzz's mirroring). Text of no script at all
+/// is one Common run.
+fn scriptRuns(text: []const u8, context: hb.hb_script_t, small: *std.ArrayListUnmanaged(ScriptRun), heap: *std.ArrayListUnmanaged(ScriptRun), arena: Allocator) ![]const ScriptRun {
+    // ASCII (most text): Latin and Common only, one run unless Common characters
+    // before the first letter belong to another script's run (`context`).
+    const info = asciiInfo(text);
+    if (info.ascii) {
+        if (!info.letter) {
+            small.appendAssumeCapacity(.{ .end = @intCast(text.len), .script = if (isRealScript(context)) context else script_common });
+            return small.items;
+        }
+        if (!isRealScript(context) or context == hb.HB_SCRIPT_LATIN or startsWithScript(text)) {
+            small.appendAssumeCapacity(.{ .end = @intCast(text.len), .script = hb.HB_SCRIPT_LATIN });
+            return small.items;
+        }
+    }
+    const funcs = hb.hb_unicode_funcs_get_default();
+    var use_heap = false;
+    const Ctx = struct {
+        fn append(sm: *std.ArrayListUnmanaged(ScriptRun), hp: *std.ArrayListUnmanaged(ScriptRun), uh: *bool, a: Allocator, run: ScriptRun) !void {
+            if (!uh.* and sm.unusedCapacitySlice().len > 0) return sm.appendAssumeCapacity(run);
+            if (!uh.*) {
+                try hp.appendSlice(a, sm.items);
+                uh.* = true;
+            }
+            try hp.append(a, run);
+        }
+    };
+    // Open brackets awaiting their pair: the closing bracket and the run script
+    // when the opening one was met (Common: not yet resolved).
+    const Open = struct { close: u21, script: hb.hb_script_t };
+    var opens: [32]Open = undefined;
+    var open_len: usize = 0;
+
+    var current: hb.hb_script_t = if (isRealScript(context)) context else script_common;
+    var pos: usize = 0;
+    while (pos < text.len) {
+        const at: u32 = @intCast(pos);
+        const cp = decodeAt(text, &pos);
+        var script = hb.hb_unicode_script(funcs, cp);
+        if (!isRealScript(script)) {
+            const gc = hb.hb_unicode_general_category(funcs, cp);
+            if (gc == hb.HB_UNICODE_GENERAL_CATEGORY_OPEN_PUNCTUATION) {
+                const mirror = hb.hb_unicode_mirroring(funcs, cp);
+                if (mirror != cp and open_len < opens.len) {
+                    opens[open_len] = .{ .close = @intCast(mirror), .script = current };
+                    open_len += 1;
+                }
+                continue;
+            }
+            if (gc != hb.HB_UNICODE_GENERAL_CATEGORY_CLOSE_PUNCTUATION) continue;
+            // Its opening bracket: the innermost open one it pairs with (BD16 drops
+            // the ones above it).
+            var k = open_len;
+            while (k > 0 and opens[k - 1].close != cp) k -= 1;
+            if (k == 0) continue;
+            open_len = k - 1;
+            script = opens[k - 1].script;
+            if (!isRealScript(script)) continue;
+        }
+        if (!isRealScript(current)) {
+            // The run so far had no script: it is this one's, and so are the
+            // brackets opened in it.
+            current = script;
+            for (opens[0..open_len]) |*o| if (!isRealScript(o.script)) {
+                o.script = script;
+            };
+            continue;
+        }
+        if (script == current) continue;
+        if (at > 0) try Ctx.append(small, heap, &use_heap, arena, .{ .end = at, .script = current });
+        current = script;
+    }
+    try Ctx.append(small, heap, &use_heap, arena, .{ .end = @intCast(text.len), .script = current });
+    return if (use_heap) heap.items else small.items;
+}
+
+/// The script runs of `text` end in, for the text after it (`scriptRuns`).
+fn lastScript(text: []const u8, context: hb.hb_script_t) hb.hb_script_t {
+    const info = asciiInfo(text);
+    if (info.ascii) return if (info.letter) hb.HB_SCRIPT_LATIN else context;
+    const funcs = hb.hb_unicode_funcs_get_default();
+    var pos: usize = 0;
+    var last = context;
+    while (pos < text.len) {
+        const cp = decodeAt(text, &pos);
+        const script = hb.hb_unicode_script(funcs, cp);
+        if (isRealScript(script)) last = script;
+    }
+    return last;
 }
 
 /// Append one shaped glyph (a glyph index 0 — no glyph in the font — carries a
 /// ZeroGlyphIndex special after it).
-fn appendShapedGlyph(box_tree: BoxTreeManaged, ifc: *Ifc, glyph_index: GlyphIndex, advance: Unit, src: u32) !void {
+fn appendShapedGlyph(box_tree: BoxTreeManaged, ifc: *Ifc, sg: ShapedGlyph, advance: Unit, src: u32) !void {
     const allocator = box_tree.ptr.allocator;
+    const glyph_index = sg.index;
+    if (sg.x_offset != 0 or sg.y_offset != 0)
+        try ifc.glyph_offsets.append(allocator, .{ .glyph = @intCast(ifc.glyphs.len), .x = sg.x_offset, .y = sg.y_offset });
     try ifc.glyphs.append(allocator, .{
         .index = glyph_index,
         .metrics = .{ .offset = 0, .advance = advance, .width = 0 },
