@@ -307,11 +307,17 @@ pub fn relayoutBlock(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree
 /// (`usedInlineSizeIn`).
 pub fn relayoutBlockIn(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id, index: Subtree.Size, cb_width: Unit, percent_base: Unit) void {
     resolvePercentEdges(layout, subtree, index, percent_base);
+    // The width the block is laid out in now (`reuse.tryReuse` compares the one of
+    // the layout before with the one generation gives; `reuse.checkWidths`): -2, no
+    // width generation gives, when the percentages are of another one.
+    subtree.items(.containing_block)[index][0] = if (cb_width == percent_base) cb_width else -2;
     const used = usedInlineSizeIn(layout, subtree, subtree_id, index, cb_width, percent_base);
     const bo = &subtree.items(.box_offsets)[index];
     const margins = &subtree.items(.margins)[index];
     const edges = bo.border_size.w -| bo.content_size.w;
-    const changed = used.content_w != bo.content_size.w;
+    const own_flags = &subtree.items(.intrinsic)[index];
+    const changed = used.content_w != bo.content_size.w or own_flags.content_width_stale;
+    own_flags.content_width_stale = false;
     margins.left = used.margin_left;
     margins.right = used.margin_right;
     bo.border_pos.x = used.margin_left;
@@ -356,7 +362,9 @@ pub fn resizeItem(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id
     switch (subtree.items(.type)[index]) {
         .block => {
             const bo = &subtree.items(.box_offsets)[index];
-            if (bo.border_size.w == border_w) return;
+            const flags = &subtree.items(.intrinsic)[index];
+            if (bo.border_size.w == border_w and !flags.content_width_stale) return;
+            flags.content_width_stale = false;
             const content_w = @max(0, border_w -| (bo.border_size.w -| bo.content_size.w));
             bo.border_size.w = border_w;
             bo.content_size.w = content_w;

@@ -75,9 +75,12 @@ fn visit(
     /// The containing block of a `position: fixed` box here.
     viewport: Cb,
 ) void {
-    // A range taken over from the previous layout (`reuse.zig`): its
-    // out-of-flow boxes have their containing blocks in it, and with them the
-    // sizes and positions that layout gave them.
+    // A range taken over from the previous layout (`reuse.zig`): its out-of-flow
+    // boxes have their containing blocks in it, and with them the sizes and places
+    // that layout gave them. They are not placed again: `place` starts from the
+    // state box generation leaves (used margins, sizes), which a placed box no
+    // longer has. A range laid out again at another width since is no layout of
+    // the document then: `reuse.checkWidths` makes the layout stale.
     const taken = &layout.reuse_state.range_roots;
     if (layout.reuse_state.active and taken.count() != 0 and taken.contains(.{ .subtree = subtree_id, .index = index })) return;
     const block_type = view.items(.type)[index];
@@ -356,9 +359,13 @@ fn place(
     else
         static_pos_y;
 
-    // The renderer places the box at renderer_cb.origin + offset + insets.
-    view.items(.offset)[index] = .{ .x = 0, .y = 0 };
-    view.items(.insets)[index] = .{ .x = x - renderer_cb.origin.x, .y = y - renderer_cb.origin.y };
+    // The renderer places the box at renderer_cb.origin + offset + insets. `offset`
+    // keeps the static position (`flow.offsetChildBlocks`): a relayout of the
+    // content the box is in (under a flex item, `relayout.zig`) writes it again, the
+    // same at the same width, and the sum stays the place. Saturating: an inset
+    // clamped near the limit of a `Unit` less a static position overflows.
+    const offset = view.items(.offset)[index];
+    view.items(.insets)[index] = .{ .x = x -| renderer_cb.origin.x -| offset.x, .y = y -| renderer_cb.origin.y -| offset.y };
 }
 
 /// The offset of a margin box aligned by `value` in `free` space (Box Alignment 3

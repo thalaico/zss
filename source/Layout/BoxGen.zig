@@ -214,6 +214,7 @@ pub fn run(box_gen: *BoxGen) !void {
     // Absolutely positioned boxes: final sizes and positions.
     const t_abs = Layout.now();
     positioned.run(box_gen.getLayout());
+    reuse.checkWidths(box_gen.getLayout());
     Layout.profile.abs_ns +|= Layout.now() -| t_abs;
 }
 

@@ -16,25 +16,33 @@
 //! The copy is what generating the element again would produce when:
 //! - neither the element, nor a descendant, nor an ancestor's style changed
 //!   (`Incremental.blocked`, from the host's change records);
-//! - it is generated in normal flow against the same containing block as
-//!   last time, and every ancestor is a plain flow block — no flex, grid or
-//!   table container, float, inline-level or absolutely positioned box,
-//!   whose algorithms resize or relayout their contents after generating
-//!   them (`relayout.zig`, `intrinsic.zig`);
+//! - it is generated in normal flow against the containing block it was last
+//!   laid out in (`containing_block`, which `relayout.relayoutBlock` writes
+//!   too), and no ancestor is a grid or table container, a float or an
+//!   inline-level box, whose algorithms size their contents in ways a copy
+//!   does not follow (`intrinsic.zig`). Under a flex item or an out-of-flow
+//!   box, which are given their widths after generation and lay their
+//!   content out again in them (`relayout.zig`), the root may have been laid
+//!   out in another width than the one generation gives: the blocks from
+//!   that item down to the root's parent are then laid out again whatever
+//!   their width (`IntrinsicFlags.content_width_stale`);
 //! - no float is in its block formatting context, now or in the previous
 //!   layout (`bfc.zig` lays such contexts out again);
 //! - its range holds no float and no out-of-flow box that leaves it: a
 //!   fixed-position box (its containing block is the viewport, its static
 //!   position the document's) or an absolutely positioned box whose
 //!   containing block — its nearest positioned ancestor — is not in the
-//!   range. An out-of-flow box whose containing block is in the range has
-//!   the size and position the previous layout gave it (`positioned.run`
-//!   passes over ranges taken over: `State.range_roots`). Its static
-//!   position is gone by then (the `offset` it was kept in is part of its
-//!   final position), so nothing may lay such a range out again: when a
-//!   float comes into its formatting context after it was taken — the one
-//!   thing that does, `bfc.layoutBfc` — the layout is `State.stale` and the
-//!   host makes a new one without the previous layout.
+//!   range. An out-of-flow box whose containing block is in the range keeps
+//!   the place the layout before gave it (`positioned.run` does not place it
+//!   again: `place` starts from the state generation leaves). Its `offset`
+//!   keeps its static position (`positioned.place` writes the rest of the
+//!   place into `insets`), so a relayout of the range in the width it had
+//!   (under a flex item) leaves it where it was; a range laid out in another
+//!   width than before holds boxes in other places than the ones taken
+//!   over: with an out-of-flow box the layout is `State.stale` (as when a
+//!   float comes into its formatting context after it was taken,
+//!   `bfc.layoutBfc`), without one the host is told (`Range.changed`,
+//!   `checkWidths`: its geometry is not the range's before, moved).
 //! A stacking context in a range is no reason against taking it: zss keeps no
 //! stacking context tree (the painting order is the host's, from computed
 //! styles).
@@ -285,7 +293,16 @@ pub const State = struct {
     /// (`noteLaidOutAgain`): the box tree is not the layout of the document.
     stale: bool = false,
 
-    pub const Range = struct { root: NodeId, block: BlockRef };
+    pub const Range = struct {
+        root: NodeId,
+        block: BlockRef,
+        /// The width of the containing block the root was laid out in, in the
+        /// layout before (`containing_block`; -2: not one generation gives).
+        laid_out_width: zss.math.Unit,
+        /// Laid out in another width now (`checkWidths`): its boxes are not in
+        /// the places they had, moved with the root.
+        changed: bool = false,
+    };
 
     pub fn deinit(state: *State, allocator: Allocator) void {
         state.ranges.deinit(allocator);
@@ -431,7 +448,14 @@ pub fn tryReuse(box_gen: *BoxGen, node: NodeId, box_style: BoxTree.BoxStyle) !bo
     }
     const inc = layout.incremental.?;
     if (node.value >= inc.blocked.len or inc.blocked[node.value]) return refuse(2);
-    if (box_style.position != .static) return refuse(3);
+    // A relatively positioned or sticky element is in normal flow (CSS Position 3 §3.4,
+    // §3.5): its insets come from its own values and its containing block's size
+    // (`BoxGen.solveInsetsRelative`; a sticky offset is the host's, at the scroll
+    // positions), both unchanged for a range taken over (`containing_block`, below), and
+    // the absolutely positioned boxes it holds have it as their containing block
+    // (`selfContainedIfcCount`). An absolutely positioned or fixed one is placed after
+    // layout (`positioned.zig`).
+    if (box_style.position == .absolute or box_style.position == .fixed) return refuse(3);
     if (box_style.outer != .block) return refuse(4);
     if (layout.computer.box_gen_stage.current_index != node.value) return refuse(5);
 
@@ -446,15 +470,24 @@ pub fn tryReuse(box_gen: *BoxGen, node: NodeId, box_style: BoxTree.BoxStyle) !bo
     // [0] is the initial containing block.
     if (infos.rest.items.len == 0) return refuse(8);
     // Under a flex container: its algorithm lays its items' content out again at
-    // their flexed sizes (`flex.zig` -> `relayout.zig`), which a range may take
-    // only when it holds no out-of-flow box (whose place is final once taken).
+    // their flexed sizes (`flex.zig` -> `relayout.zig`), from the box tree alone; the
+    // out-of-flow boxes of a range are placed again after (`positioned.run`). What a
+    // copy cannot give it is a percentage height of the root (below).
     var under_flex = false;
     {
         var i: usize = 1;
         while (i <= infos.rest.items.len) : (i += 1) {
             const info = if (i == infos.rest.items.len) &infos.top.? else &infos.rest.items[i];
-            if (info.table_role != .none or info.is_grid_container or
-                info.out_of_flow or info.float_side != .none or info.fit_content_available != null or info.stf_available != null) return refuse(9);
+            if (info.table_role != .none) return refuse(9);
+            if (info.is_grid_container) return refuse(28);
+            // An absolutely positioned or fixed box is sized and placed after box
+            // generation (`positioned.place`): its content is laid out again at its used
+            // width, as a flex item's is (`relayout.zig`, from the box tree alone): the
+            // same rules as under a flex container.
+            if (info.out_of_flow) under_flex = true;
+            if (info.float_side != .none) return refuse(30);
+            if (info.fit_content_available != null) return refuse(31);
+            if (info.stf_available != null) return refuse(32);
             if (info.is_flex_container) under_flex = true;
         }
     }
@@ -477,9 +510,17 @@ pub fn tryReuse(box_gen: *BoxGen, node: NodeId, box_style: BoxTree.BoxStyle) !bo
     if (old_view.items(.type)[ref.index] != .block) return refuse(15);
     const old_node = old_view.items(.node)[ref.index] orelse return refuse(16);
     if (!eqlNode(old_node, node)) return refuse(17);
+    // The containing block the root was last laid out in (box generation writes
+    // it, `relayout.relayoutBlock` again).
     const cb = box_gen.containingBlockSize();
     const old_cb = old_view.items(.containing_block)[ref.index];
-    if (old_cb[0] != cb.width or old_cb[1] != (cb.height orelse -1)) return refuse(18);
+    if (old_cb[1] != (cb.height orelse -1)) return refuse(18);
+    // In another width: under a flex item or an out-of-flow box the root was laid out
+    // again in the box's used width, which is not the one generation gives the box
+    // (below: the blocks down to the root are laid out again once the box has its
+    // width); anywhere else the containing block changed.
+    const at_other_width = old_cb[0] != cb.width;
+    if (at_other_width and !under_flex) return refuse(33);
 
     // No floats in its block formatting context (that of the nearest BFC
     // root among its ancestors, as `BoxGen.markFloat` finds it), nor in the
@@ -507,8 +548,13 @@ pub fn tryReuse(box_gen: *BoxGen, node: NodeId, box_style: BoxTree.BoxStyle) !bo
 
     const skip = old_view.items(.skip)[ref.index];
     var holds_out_of_flow = false;
-    const range_ifcs = selfContainedIfcCount(previous, old_view, ref.index, skip, false, &holds_out_of_flow) orelse return refuse(24);
-    if (under_flex and holds_out_of_flow) return refuse(25);
+    var holds_grid = false;
+    const range_ifcs = selfContainedIfcCount(previous, ref.subtree, old_view, ref.index, skip, false, &holds_out_of_flow, &holds_grid) orelse return refuse(24);
+    // A grid container laid out again in another width than the one it was laid out
+    // in before gives other rows than one generated in that width (reuse-fresh-probe
+    // document 5, s131k, at HEAD too: the track sizing of `grid.zig`'s relayout reads
+    // what the layout before left): not taken over in another width.
+    if (at_other_width and holds_grid) return refuse(34);
     // A height (or a height limit) of the root that is a percentage of its containing
     // block's: generation leaves it unresolved for the flex algorithm to resolve once
     // the item's size is definite (§9.8), the copy holds the one the layout before
@@ -537,7 +583,20 @@ pub fn tryReuse(box_gen: *BoxGen, node: NodeId, box_style: BoxTree.BoxStyle) !bo
         @memcpy(new_view.items(field)[start..][0..skip], old_view.items(field)[ref.index..][0..skip]);
     }
     const delta: i32 = @as(i32, @intCast(start)) - @as(i32, ref.index);
-    try state.ranges.append(layout.allocator, .{ .root = node, .block = .{ .subtree = new_subtree.id, .index = @intCast(start) } });
+    try state.ranges.append(layout.allocator, .{ .root = node, .block = .{ .subtree = new_subtree.id, .index = @intCast(start) }, .laid_out_width = old_cb[0] });
+    if (at_other_width) {
+        // The root was laid out in the width a flex item or an out-of-flow box had in
+        // the layout before. Generation gives that box another width, and its
+        // relayout in its used width (`relayout.resizeItem`, `relayoutBlock`) stops
+        // at a block whose width did not change: the blocks from the innermost such
+        // box down to the root's parent are laid out again whatever their width.
+        var i: usize = infos.rest.items.len;
+        while (i >= 1) : (i -= 1) {
+            const info = if (i == infos.rest.items.len) &infos.top.? else &infos.rest.items[i];
+            info.sizes.intrinsic.content_width_stale = true;
+            if (info.out_of_flow or infos.rest.items[i - 1].is_flex_container) break;
+        }
+    }
     try state.range_roots.put(layout.allocator, .{ .subtree = new_subtree.id, .index = @intCast(start) }, holds_out_of_flow);
     // Reserved once, sparing the lists' growth copies.
     try new_tree.ifcs.ensureUnusedCapacity(allocator, range_ifcs);
@@ -561,7 +620,7 @@ pub fn tryReuse(box_gen: *BoxGen, node: NodeId, box_style: BoxTree.BoxStyle) !bo
 /// positioned ancestor) is outside it. `inside_cb`: the blocks are inside a
 /// positioned box of the range (a subtree reached through a proxy).
 /// `holds_out_of_flow` is set when the range has an out-of-flow box.
-fn selfContainedIfcCount(previous: *const BoxTree, view: Subtree.View, index: Subtree.Size, skip: Subtree.Size, inside_cb: bool, holds_out_of_flow: *bool) ?usize {
+fn selfContainedIfcCount(previous: *const BoxTree, subtree_id: Subtree.Id, view: Subtree.View, index: Subtree.Size, skip: Subtree.Size, inside_cb: bool, holds_out_of_flow: *bool, holds_grid: *bool) ?usize {
     const types = view.items(.type);
     const skips = view.items(.skip);
     const cbs = view.items(.creates_absolute_cb);
@@ -579,12 +638,13 @@ fn selfContainedIfcCount(previous: *const BoxTree, view: Subtree.View, index: Su
             holds_out_of_flow.* = true;
         }
         if (cbs[i] or view.items(.intrinsic)[i].fixedCb() or view.items(.intrinsic)[i].will_change_cb != .none) cb_until = @max(cb_until, i + skips[i]);
+        if (previous.grid_containers.count() != 0 and previous.grid_containers.contains(.{ .subtree_id = subtree_id, .block_idx = @intCast(i) })) holds_grid.* = true;
         switch (types[i]) {
             .block => {},
             .ifc_container => ifcs += 1,
             .subtree_proxy => |id| {
                 const child = previous.getSubtree(id);
-                ifcs += selfContainedIfcCount(previous, child.view(), 0, child.size(), inside_cb or i < cb_until, holds_out_of_flow) orelse return null;
+                ifcs += selfContainedIfcCount(previous, id, child.view(), 0, child.size(), inside_cb or i < cb_until, holds_out_of_flow, holds_grid) orelse return null;
             },
         }
     }
@@ -594,7 +654,8 @@ fn selfContainedIfcCount(previous: *const BoxTree, view: Subtree.View, index: Su
 /// The blocks [root, root + skip) of a subtree are laid out again after box
 /// generation made them (a block formatting context that came to hold a
 /// float): a range with an out-of-flow box taken over among them makes the
-/// layout stale — the box's static position is no longer known.
+/// layout stale — the box, not placed again (`positioned.visit`), may have
+/// another place now.
 pub fn noteLaidOutAgain(state: *State, subtree: Subtree.Id, root: Subtree.Size, skip: Subtree.Size) void {
     if (state.stale or state.range_roots.count() == 0) return;
     var it = state.range_roots.iterator();
@@ -737,6 +798,38 @@ pub fn finish(layout: *Layout) void {
         new_entries[value] = new;
         map.len += 1;
         if (value < state.node_range.items.len) state.node_range.items[value] = state.ifc_range.items[@intFromEnum(old_ifc)];
+    }
+    // The `br` elements of the inline formatting contexts taken over: no box of their
+    // own (a `LineBreak` glyph names them, `Ifc.line_break_nodes`), but in the range all
+    // the same: the host moves a node's previous rect only when `node_range` names its
+    // range (a `br` of a taken `position: relative` block had no rect after a relayout
+    // that moved it: client-rects-probe "br with an id (moved)").
+    for (state.taken_ifcs.items, 0..) |taken, i| {
+        if (!taken) continue;
+        const ifc = layout.box_tree.ptr.getIfc(state.new_ifc.items[i]);
+        for (ifc.line_break_nodes.items) |br| {
+            if (br.value < state.node_range.items.len) state.node_range.items[br.value] = state.ifc_range.items[i];
+        }
+    }
+}
+
+/// After the out-of-flow boxes are placed (`positioned.run`, which lays the content
+/// of each out-of-flow box out again in its used width): a range whose root was
+/// laid out in another width than in the layout before has its boxes in other places
+/// than the ones taken over. With an out-of-flow box (which is not placed again) the
+/// layout is stale; without one the host is told (`Range.changed`): the range's
+/// geometry is not its geometry before, moved with the root.
+pub fn checkWidths(layout: *Layout) void {
+    const state = &layout.reuse_state;
+    if (!state.active or state.stale) return;
+    for (state.ranges.items) |*range| {
+        const now = layout.box_tree.ptr.getSubtree(range.block.subtree).view().items(.containing_block)[range.block.index][0];
+        if (now == range.laid_out_width and now != -2) continue;
+        if (state.range_roots.get(range.block) orelse false) {
+            state.stale = true;
+            return;
+        }
+        range.changed = true;
     }
 }
 

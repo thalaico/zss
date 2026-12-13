@@ -465,6 +465,12 @@ pub const IntrinsicFlags = struct {
         /// The containing block's `direction` is `rtl`: CSS 2.1 §10.3.3 solves the left
         /// margin of an over-constrained block (`solve.inlineMargins`), not the right one.
         cb_rtl: bool = false,
+        /// A range of boxes taken over from the layout before (`Layout/reuse.zig`)
+        /// is in this box with the width it was laid out in then, not the one this
+        /// box was generated in: `relayout.resizeItem` and `relayout.relayoutBlock`
+        /// lay its content out again even when its own width did not change (set
+        /// from the range's flex item or out-of-flow ancestor down to its parent).
+        content_width_stale: bool = false,
         /// The box's scroll origin (CSS Overflow 3 §2.2) is on its right / bottom
         /// edge, not its left / top: the right in `direction: rtl` (Writing Modes 4
         /// §2.1); in a flex container the main-start / cross-start corner (Flexbox 1
