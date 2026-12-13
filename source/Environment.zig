@@ -2294,25 +2294,19 @@ pub fn createPseudoNodes(env: *Environment) !void {
     // The number of text nodes each gets (a `content` list: one per text run).
     var runs: std.ArrayListUnmanaged(usize) = .empty;
     defer runs.deinit(allocator);
+    // Whether each kept node's text is resolved by `zss.counters` (a `content` list).
+    var lists: std.ArrayListUnmanaged(bool) = .empty;
+    defer lists.deinit(allocator);
     {
         var it = env.cascade_db.pseudo_map.iterator();
         while (it.next()) |entry| {
             // ::marker values stay keyed by element: `zss.counters` builds marker nodes.
             if (entry.key_ptr.pseudo == .unrecognized or entry.key_ptr.pseudo == .marker) continue;
-            const declared = entry.value_ptr.getPtr(.generated_content) orelse continue;
-            const text: TextId = switch (declared.content) {
-                .declared => |content| switch (content) {
-                    .normal, .none => continue,
-                    .empty_string => .empty_string,
-                    .string => |id| id,
-                    // Its text is resolved by `zss.counters` (counters, quotes and
-                    // attributes where the box is).
-                    .list => .empty_string,
-                },
-                else => continue,
-            };
+            const text = generatedText(entry.value_ptr) orelse continue;
+            const declared = entry.value_ptr.getPtr(.generated_content).?;
             try keys.append(allocator, entry.key_ptr.*);
             try texts.append(allocator, text);
+            try lists.append(allocator, declared.content.declared == .list);
             try runs.append(allocator, switch (declared.content.declared) {
                 .list => |list| @max(1, list.segmentCount()),
                 else => 1,
@@ -2354,7 +2348,8 @@ pub fn createPseudoNodes(env: *Environment) !void {
         @memset(env.cascade_db.node_storage[old..], .{});
     }
 
-    for (keys.items, texts.items, runs.items) |key, text, n| {
+    for (keys.items, texts.items, runs.items, lists.items) |key, text, n, list| {
+        const kept = env.pseudo_nodes.contains(key);
         const element: NodeId = env.pseudo_nodes.get(key) orelse blk: {
             const element: NodeId = .{ .group = group, .value = env.allocPseudoValue() };
             const text_node: NodeId = .{ .group = group, .value = env.allocPseudoValue() };
@@ -2377,7 +2372,9 @@ pub fn createPseudoNodes(env: *Environment) !void {
             break :blk element;
         };
         const text_node = env.pseudo_links.get(element.value).?.child.?;
-        env.node_properties.nodes[@intCast(text_node.value)] = .{ .category = .text, .text = text };
+        // A kept node's list text stays as `zss.counters` resolved it (it compares
+        // and reports a change).
+        if (!(kept and list)) env.node_properties.nodes[@intCast(text_node.value)] = .{ .category = .text, .text = text };
         const removed = env.cascade_db.pseudo_map.fetchRemove(key).?;
         const slot = &env.cascade_db.node_storage[@intCast(element.value)];
         slot.custom_properties.deinit(allocator);
@@ -2709,6 +2706,39 @@ pub fn discardDefaultSummary(env: *Environment, node: NodeId) void {
 /// Remove `element`'s ::before / ::after / ::marker nodes (before restyling it,
 /// `cascade.restyle`).
 /// (Its ::marker stays: `zss.counters` updates it in place.)
+/// The text a ::before / ::after with cascaded values `storage` starts with, or
+/// null when its `content` generates no box (`normal`, `none`: CSS Pseudo 4 §2.6).
+fn generatedText(storage: *const cascade.Database.Storage) ?TextId {
+    const declared = storage.getPtr(.generated_content) orelse return null;
+    return switch (declared.content) {
+        .declared => |content| switch (content) {
+            .normal, .none => null,
+            .empty_string => .empty_string,
+            .string => |id| id,
+            // Its text is resolved by `zss.counters` (counters, quotes and
+            // attributes where the box is).
+            .list => .empty_string,
+        },
+        else => null,
+    };
+}
+
+/// After a restyle of `element` that kept its ::before / ::after nodes
+/// (`cascade.restyle`): remove those whose pseudo-element no longer generates a
+/// box (no declarations apply, or `content` is `normal` / `none`).
+pub fn discardStalePseudoNodesOf(env: *Environment, element: NodeId) void {
+    inline for (.{ .before, .after }) |pseudo| {
+        const key: cascade.Database.PseudoKey = .{ .node = element, .pseudo = pseudo };
+        if (env.pseudo_nodes.get(key)) |node| {
+            const generates = if (env.cascade_db.pseudo_map.getPtr(key)) |storage| generatedText(storage) != null else false;
+            if (!generates) {
+                _ = env.pseudo_nodes.remove(key);
+                env.freePseudoNode(node);
+            }
+        }
+    }
+}
+
 pub fn discardPseudoNodesOf(env: *Environment, element: NodeId) void {
     inline for (.{ .before, .after }) |pseudo| {
         if (env.pseudo_nodes.fetchRemove(.{ .node = element, .pseudo = pseudo })) |kv| env.freePseudoNode(kv.value);

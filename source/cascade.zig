@@ -2110,9 +2110,11 @@ pub fn run(list: *const List, env: *Environment, temp_allocator: Allocator) !voi
 /// keeping every other element's (after a document change, with the
 /// elements it can affect — `selectors.InvalidationFeatures`). Each gets the
 /// declaration blocks `run` would give it, in the same order; non-elements
-/// are skipped. The caller removes the elements' ::before / ::after nodes
-/// beforehand (`Environment.discardPseudoNodesOf`) and creates them again
-/// after (`Environment.createPseudoNodes`).
+/// are skipped. The caller either removes the elements' ::before / ::after
+/// nodes beforehand (`Environment.discardPseudoNodesOf`), or keeps them and
+/// removes after it those that no longer generate a box
+/// (`Environment.discardStalePseudoNodesOf`); then it calls
+/// `Environment.createPseudoNodes`, which gives a kept node its new values.
 /// A restyled element whose cascaded values may differ from before
 /// (`restyle`), with what it had before.
 pub const Change = struct {
@@ -2500,7 +2502,14 @@ pub fn restyle(indexes: *const RestyleIndexes, env: *Environment, requested: []c
         var pseudo_changed = false;
         inline for (.{ .before, .after, .marker }) |pseudo| {
             const key: Database.PseudoKey = .{ .node = node, .pseudo = pseudo };
-            const old_pseudo_hash: ?u64 = if (env.cascade_db.getPseudoStorage(node, pseudo)) |ps| ps.applied_hash else null;
+            // A ::before / ::after that generated a box has its values on its node
+            // (`Environment.createPseudoNodes`; a restyle keeps the node).
+            const old_pseudo_hash: ?u64 = if (env.cascade_db.getPseudoStorage(node, pseudo)) |ps|
+                ps.applied_hash
+            else if (env.pseudoElementNode(node, pseudo)) |pseudo_node|
+                if (env.cascade_db.getStorage(pseudo_node)) |ps| ps.applied_hash else null
+            else
+                null;
             if (ctx.pseudo_to_decl_block_list.getPtr(key)) |blocks| {
                 const pseudo_storage = try env.cascade_db.addPseudoStorage(env.allocator, node, pseudo);
                 pseudo_storage.reset();
@@ -2510,6 +2519,9 @@ pub fn restyle(indexes: *const RestyleIndexes, env: *Environment, requested: []c
             } else if (env.cascade_db.pseudo_map.fetchRemove(key)) |removed| {
                 var storage_copy = removed.value;
                 storage_copy.custom_properties.deinit(env.allocator);
+                pseudo_changed = true;
+            } else if (old_pseudo_hash != null) {
+                // Its node stays until `Environment.discardStalePseudoNodesOf`.
                 pseudo_changed = true;
             }
         }
