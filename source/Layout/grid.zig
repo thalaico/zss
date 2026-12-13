@@ -866,7 +866,7 @@ fn placeItems(g: *Grid) !void {
         const placement: BoxGen.GridItemPlacement = if (g.subtree.items(.type)[item.box] == .ifc_container)
             .{}
         else
-            g.layout.box_gen.grid_items.get(.{ .subtree_id = g.subtree_id, .block_idx = item.box }) orelse .{};
+            g.layout.box_tree.ptr.grid_items.get(.{ .subtree_id = g.subtree_id, .block_idx = item.box }) orelse .{};
         item.column = try resolveAxis(g, .column, placement.column_start, placement.column_end, &scratch);
         item.row = try resolveAxis(g, .row, placement.row_start, placement.row_end, &scratch);
         item.placed = false;

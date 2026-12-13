@@ -175,7 +175,7 @@ fn place(
     var static_y: StaticRange = .{ .lo = parent_content.y +| flow_offset.y -| cb.origin.y };
     static_x.hi = static_x.lo;
     static_y.hi = static_y.lo;
-    if (parent) |p| if (layout.box_gen.flex_containers.getPtr(.{ .subtree_id = subtree_id, .block_idx = p })) |info| {
+    if (parent) |p| if (layout.box_tree.ptr.flex_containers.getPtr(.{ .subtree_id = subtree_id, .block_idx = p })) |info| {
         const container = view.items(.box_offsets)[p].content_size;
         const edges = flex.staticAlignment(info, view.items(.align_self)[index], info.isColumn() and view.items(.intrinsic)[index].direction_differs);
         static_x.hi = static_x.lo +| container.w;
@@ -311,7 +311,7 @@ fn place(
     var static_pos_y = parent_content.y +| flow_offset.y;
     // Flexbox §4.1: in a flex container the static position is where the box would
     // be as the container's sole flex item, both boxes of their used size.
-    if (parent) |p| if (layout.box_gen.flex_containers.getPtr(.{ .subtree_id = subtree_id, .block_idx = p })) |info| {
+    if (parent) |p| if (layout.box_tree.ptr.flex_containers.getPtr(.{ .subtree_id = subtree_id, .block_idx = p })) |info| {
         const position = flex.staticPosition(
             info,
             view.items(.align_self)[index],
@@ -328,7 +328,7 @@ fn place(
     // and `align-self` (`normal` and `stretch` as `start`). In an `rtl` container the
     // inline start is the right edge (Writing Modes 4 §2.1); `left` / `right` are
     // physical (Box Alignment 3 §6.1).
-    if (parent) |p| if (layout.box_gen.grid_containers.getPtr(.{ .subtree_id = subtree_id, .block_idx = p })) |info| {
+    if (parent) |p| if (layout.box_tree.ptr.grid_containers.getPtr(.{ .subtree_id = subtree_id, .block_idx = p })) |info| {
         const area = view.items(.box_offsets)[p].content_size;
         const outer = zss.math.Size{ .w = ml +| bo.border_size.w +| mr, .h = mt +| bo.border_size.h +| mb };
         const free_x = area.w -| outer.w;

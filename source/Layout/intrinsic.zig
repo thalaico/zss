@@ -59,7 +59,7 @@ const replaced = @import("./replaced.zig");
 /// explicit tracks; measured: `grid-template-columns: 100px 60px` is 160px wide).
 pub fn containedSizes(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id, index: Subtree.Size, end: Subtree.Size, flags: zss.BoxTree.Subtree.IntrinsicFlags) Sizes {
     if (flags.explicit_width >= 0) return .{ .min = flags.explicit_width, .max = flags.explicit_width };
-    if (layout.box_gen.grid_containers.getPtr(.{ .subtree_id = subtree_id, .block_idx = index })) |info| {
+    if (layout.box_tree.ptr.grid_containers.getPtr(.{ .subtree_id = subtree_id, .block_idx = index })) |info| {
         return @import("grid.zig").intrinsicInlineSizes(layout, subtree, subtree_id, index, end - index, info);
     }
     return .{};
@@ -301,10 +301,10 @@ fn contentSizesTo(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id
     const types = subtree.items(.type);
     // CSS Grid 2 §5.2: the intrinsic sizes of a grid container are the sums of its
     // columns sized under a min-content / max-content constraint.
-    if (layout.box_gen.grid_containers.getPtr(.{ .subtree_id = subtree_id, .block_idx = index })) |info| {
+    if (layout.box_tree.ptr.grid_containers.getPtr(.{ .subtree_id = subtree_id, .block_idx = index })) |info| {
         return @import("grid.zig").intrinsicInlineSizes(layout, subtree, subtree_id, index, end - index, info);
     }
-    const flex_row = if (layout.box_gen.flex_containers.get(.{ .subtree_id = subtree_id, .block_idx = index })) |info| (if (info.isColumn()) null else info) else null;
+    const flex_row = if (layout.box_tree.ptr.flex_containers.get(.{ .subtree_id = subtree_id, .block_idx = index })) |info| (if (info.isColumn()) null else info) else null;
     // A fixed height of the container (its content box), for its stretched items.
     const flex_definite_h: ?Unit = if (flex_row == null) null else if (own_h) |h| h else blk: {
         const flags = subtree.items(.intrinsic)[index];

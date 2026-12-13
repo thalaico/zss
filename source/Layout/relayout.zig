@@ -452,7 +452,7 @@ fn relayoutContentAuto(layout: *Layout, subtree: Subtree.View, subtree_id: Subtr
         return;
     }
 
-    if (layout.box_gen.grid_containers.getPtr(.{ .subtree_id = subtree_id, .block_idx = index })) |info| {
+    if (layout.box_tree.ptr.grid_containers.getPtr(.{ .subtree_id = subtree_id, .block_idx = index })) |info| {
         const container_height: ?Unit = if (height_auto) null else bo.content_size.h;
         const height = grid.layoutGrid(layout, subtree, subtree_id, index, skip, content_w, container_height, info);
         contentLaidOut(subtree, index, height);
@@ -460,7 +460,7 @@ fn relayoutContentAuto(layout: *Layout, subtree: Subtree.View, subtree_id: Subtr
         return;
     }
 
-    if (layout.box_gen.flex_containers.getPtr(.{ .subtree_id = subtree_id, .block_idx = index })) |info| {
+    if (layout.box_tree.ptr.flex_containers.getPtr(.{ .subtree_id = subtree_id, .block_idx = index })) |info| {
         // The flex algorithm sizes each item and lays out its content at
         // the size it was given (`resizeItem`).
         const container_height: ?Unit = if (height_auto) null else bo.content_size.h;
@@ -584,8 +584,8 @@ fn contentLaidOut(subtree: Subtree.View, index: Subtree.Size, content_height: Un
 /// Whether the children of block `index` are laid out by an algorithm of their own
 /// (flex, grid, table, floats) rather than as normal flow.
 fn laysOutItsOwnChildren(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id, index: Subtree.Size) bool {
-    return layout.box_gen.grid_containers.contains(.{ .subtree_id = subtree_id, .block_idx = index }) or
-        layout.box_gen.flex_containers.contains(.{ .subtree_id = subtree_id, .block_idx = index }) or
+    return layout.box_tree.ptr.grid_containers.contains(.{ .subtree_id = subtree_id, .block_idx = index }) or
+        layout.box_tree.ptr.flex_containers.contains(.{ .subtree_id = subtree_id, .block_idx = index }) or
         subtree.items(.bfc_floats)[index] or table.isTable(layout, subtree_id, index);
 }
 
@@ -713,8 +713,8 @@ pub fn contentHeightNowDefinite(layout: *Layout, subtree: Subtree.View, subtree_
 ///   of an item's child, or the same question for an item that is a container.
 pub fn definiteHeightMatters(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id, index: Subtree.Size) bool {
     const key: BoxGen.GridContainerKey = .{ .subtree_id = subtree_id, .block_idx = index };
-    if (layout.box_gen.grid_containers.getPtr(key)) |info| return grid.rowsDependOnHeight(info);
-    const info = layout.box_gen.flex_containers.getPtr(.{ .subtree_id = subtree_id, .block_idx = index }) orelse return false;
+    if (layout.box_tree.ptr.grid_containers.getPtr(key)) |info| return grid.rowsDependOnHeight(info);
+    const info = layout.box_tree.ptr.flex_containers.getPtr(.{ .subtree_id = subtree_id, .block_idx = index }) orelse return false;
     if (gapIsPercentage(info.row_gap) or gapIsPercentage(info.column_gap)) return true;
     const column = info.isColumn();
     const skip = subtree.items(.skip)[index];
@@ -747,8 +747,8 @@ fn hasPercentHeightChild(subtree: Subtree.View, index: Subtree.Size) bool {
 }
 
 pub fn isFlexOrGridContainer(layout: *Layout, subtree_id: Subtree.Id, index: Subtree.Size) bool {
-    return layout.box_gen.grid_containers.contains(.{ .subtree_id = subtree_id, .block_idx = index }) or
-        layout.box_gen.flex_containers.contains(.{ .subtree_id = subtree_id, .block_idx = index });
+    return layout.box_tree.ptr.grid_containers.contains(.{ .subtree_id = subtree_id, .block_idx = index }) or
+        layout.box_tree.ptr.flex_containers.contains(.{ .subtree_id = subtree_id, .block_idx = index });
 }
 
 /// Flex or grid container `index` lays its items out again in its current content

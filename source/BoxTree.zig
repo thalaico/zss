@@ -24,6 +24,13 @@ computed_styles: zss.Layout.StyleComputer.ComputedStyles = .empty,
 /// them: the resolved value of `grid-template-columns` / `-rows` (CSS Grid 2
 /// §7.2.6).
 grid_tracks: std.AutoHashMapUnmanaged(NodeId, GridTracks) = .empty,
+/// What box generation found of the flex containers, grid containers and grid
+/// items, by block: the flex, grid, intrinsic-size and relayout algorithms read
+/// them. A range a relayout takes over brings its blocks' entries along
+/// (`reuse.takeBlocks`), as it does their IFCs and subtrees.
+flex_containers: std.AutoHashMapUnmanaged(BoxGen.FlexContainerKey, BoxGen.FlexContainerInfo) = .empty,
+grid_containers: std.AutoHashMapUnmanaged(BoxGen.GridContainerKey, BoxGen.GridContainerInfo) = .empty,
+grid_items: std.AutoHashMapUnmanaged(BoxGen.GridContainerKey, BoxGen.GridItemPlacement) = .empty,
 /// The transformation matrix of every transformed box (CSS Transforms 2 §6), by
 /// node: in the coordinates of its border box (the origin at its top-left
 /// corner). `Layout.run` makes them once the boxes have their sizes.
@@ -41,6 +48,8 @@ spare_blocks: Subtree.List = .{},
 has_collapsed_borders: bool = false,
 allocator: Allocator,
 debug: Debug = .{},
+
+const BoxGen = @import("Layout/BoxGen.zig");
 
 pub const ElementTransform = struct {
     /// Column-major 4x4 (`zss.values.transform.Mat4`).
@@ -101,6 +110,9 @@ pub fn deinitExcept(box_tree: *BoxTree, kept_subtrees: []const bool, kept_ifcs: 
     box_tree.ifcs.deinit(box_tree.allocator);
     box_tree.node_to_generated_box.deinit(box_tree.allocator);
     box_tree.background_images.deinit(box_tree.allocator);
+    box_tree.flex_containers.deinit(box_tree.allocator);
+    box_tree.grid_containers.deinit(box_tree.allocator);
+    box_tree.grid_items.deinit(box_tree.allocator);
 }
 
 pub fn getIfc(box_tree: *const BoxTree, id: InlineFormattingContext.Id) *InlineFormattingContext {

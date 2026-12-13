@@ -49,19 +49,9 @@ inline_context: @"inline".Context = .{},
 table_context: table.Context = .{},
 stacks: Stacks = .{},
 
-/// Per-grid-container info preserved past initial layout so nested grids
-/// can be re-laid-out when their parent grid resolves a smaller cell width.
-/// Without this, relayoutSubtree only updates block widths and leaves the
-/// inner grid's track sizes stale at the original (wider) container width.
-grid_containers: std.AutoHashMapUnmanaged(GridContainerKey, GridContainerInfo) = .{},
-/// The placement of every grid item that has one (keyed by the item's block; an
-/// item without an entry is auto-placed).
-grid_items: std.AutoHashMapUnmanaged(GridContainerKey, GridItemPlacement) = .{},
-/// Per-flex-container info preserved past initial layout so nested flex
-/// containers can be re-laid-out when their parent grid resolves a smaller
-/// cell width. Without this, relayoutSubtree only updates block widths and
-/// leaves flex item sizes stale at the original (wider) container width.
-flex_containers: std.AutoHashMapUnmanaged(FlexContainerKey, FlexContainerInfo) = .{},
+// The flex and grid containers and grid items box generation found are the box
+// tree's (`BoxTree.flex_containers`, `grid_containers`, `grid_items`): a range a
+// relayout takes over keeps them (`reuse.takeBlocks`).
 
 /// The four <grid-line>s of a grid item (`grid-row-start` …, CSS Grid 2 §8.3).
 pub const GridItemPlacement = struct {
@@ -211,9 +201,6 @@ pub fn deinit(box_gen: *BoxGen) void {
     box_gen.stacks.block.deinit(allocator);
     box_gen.stacks.block_info.deinit(allocator);
     box_gen.stacks.containing_block_size.deinit(allocator);
-    box_gen.grid_containers.deinit(allocator);
-    box_gen.grid_items.deinit(allocator);
-    box_gen.flex_containers.deinit(allocator);
 }
 
 pub fn run(box_gen: *BoxGen) !void {
@@ -825,6 +812,16 @@ pub fn pushFlowBlock(
 /// A float was just finished: mark the root of the formatting context it
 /// is in (the nearest ancestor that is a BFC root, CSS 2.1 §9.4.1), which
 /// lays the context out with `bfc.zig` when it is finished.
+/// Whether block info `i` of the stack (`parent`: the one below it) is the root of
+/// the block formatting context its floats belong to while its content is being
+/// generated: a flex or grid item is one before `popFlowBlock` sets its `is_bfc`.
+pub fn floatsRoot(info: *const BlockInfo, parent: ?*const BlockInfo, i: usize) bool {
+    return info.is_bfc or info.out_of_flow or info.float_side != .none or
+        info.is_flex_container or info.is_grid_container or info.table_role != .none or
+        // i == 1: the root element (i == 0 is the initial containing block).
+        i <= 1 or (if (parent) |p| p.is_flex_container or p.is_grid_container else true);
+}
+
 fn markFloat(box_gen: *BoxGen) void {
     const stack = &box_gen.stacks.block_info;
     if (stack.top == null) return;
@@ -833,11 +830,7 @@ fn markFloat(box_gen: *BoxGen) void {
         i -|= 1;
         const info: *BlockInfo = if (i == stack.rest.items.len) &stack.top.? else &stack.rest.items[i];
         const parent: ?*const BlockInfo = if (i == 0) null else &stack.rest.items[i - 1];
-        const is_root = info.is_bfc or info.out_of_flow or info.float_side != .none or
-            info.is_flex_container or info.is_grid_container or info.table_role != .none or
-            // i == 1: the root element (i == 0 is the initial containing block).
-            i <= 1 or (if (parent) |p| p.is_flex_container or p.is_grid_container else true);
-        if (is_root) {
+        if (floatsRoot(info, parent, i)) {
             info.bfc_has_floats = true;
             return;
         }
@@ -927,9 +920,9 @@ pub fn popFlowBlock(
         if (parent_info.is_grid_container and !block_info.out_of_flow) {
             const key: GridContainerKey = .{ .subtree_id = box_gen.currentSubtree(), .block_idx = block.index };
             if (block_info.grid_placement.isAuto()) {
-                _ = box_gen.grid_items.remove(key);
+                _ = layout.box_tree.ptr.grid_items.remove(key);
             } else {
-                box_gen.grid_items.put(layout.allocator, key, block_info.grid_placement) catch {};
+                layout.box_tree.ptr.grid_items.put(layout.box_tree.ptr.allocator, key, block_info.grid_placement) catch {};
             }
         }
     }
@@ -942,7 +935,7 @@ pub fn popFlowBlock(
             .subtree_id = box_gen.currentSubtree(),
             .block_idx = block.index,
         };
-        box_gen.flex_containers.put(box_gen.getLayout().allocator, key, block_info.flex) catch {};
+        box_gen.getLayout().box_tree.ptr.flex_containers.put(box_gen.getLayout().box_tree.ptr.allocator, key, block_info.flex) catch {};
         if (block_info.fit_content_available) |available| fitContentWidth(layout, subtree, box_gen.currentSubtree(), block.index, block.skip, &block_info.sizes, available);
         const container_width = block_info.sizes.get(.inline_size).?;
         const container_height = block_info.sizes.get(.block_size);
@@ -957,7 +950,7 @@ pub fn popFlowBlock(
             .subtree_id = box_gen.currentSubtree(),
             .block_idx = block.index,
         };
-        box_gen.grid_containers.put(layout.allocator, key, block_info.grid) catch break :blk 0;
+        layout.box_tree.ptr.grid_containers.put(layout.box_tree.ptr.allocator, key, block_info.grid) catch break :blk 0;
         // The grid reads the container's node (its used tracks are recorded by
         // node) and min / max sizes (auto-repeat counts, the rows of an `auto`
         // height that they limit) before the block is finished.
@@ -969,7 +962,7 @@ pub fn popFlowBlock(
         if (block_info.fit_content_available) |available| fitContentWidth(layout, subtree, box_gen.currentSubtree(), block.index, block.skip, &block_info.sizes, available);
         const grid_width = block_info.sizes.get(.inline_size).?;
         // `fitContentWidth` may have run grid layouts that moved the map.
-        const info = box_gen.grid_containers.getPtr(key).?;
+        const info = layout.box_tree.ptr.grid_containers.getPtr(key).?;
         break :blk grid.layoutGrid(layout, subtree, box_gen.currentSubtree(), block.index, block.skip, grid_width, container_height, info);
     } else if (block_info.table_role == .table)
         // CSS 2.1 §17.5 / CSS Tables 3: columns, the table's used width,
