@@ -357,6 +357,17 @@ pub const InvalidationFeatures = struct {
     classes: std.AutoHashMapUnmanaged(ClassName, Reach) = .empty,
     ids: std.AutoHashMapUnmanaged(IdName, Reach) = .empty,
     attributes: std.AutoHashMapUnmanaged(AttributeName, Reach) = .empty,
+    /// For the names above whose reach goes down (`Reach.descendants` or
+    /// `children`): the elements below that a change of the name can restyle
+    /// (`Targets`). A name missing here with such a reach reaches every one.
+    class_targets: std.AutoHashMapUnmanaged(ClassName, Targets) = .empty,
+    id_targets: std.AutoHashMapUnmanaged(IdName, Targets) = .empty,
+    attribute_targets: std.AutoHashMapUnmanaged(AttributeName, Targets) = .empty,
+    /// The attribute selectors with a value (`[a=v]`, `[a^=v]`, ...) in a compound
+    /// with a combinator to its right, by attribute name (`AttributeCondition`):
+    /// they reach anything only for a change that makes one hold where it did not,
+    /// or not hold where it did (`attributes` has the ones without a value).
+    attribute_conditions: std.AutoHashMapUnmanaged(AttributeName, std.ArrayListUnmanaged(AttributeCondition)) = .empty,
     /// A pseudo-class that depends on an element's siblings or children
     /// (:first-child, :nth-*(), :empty, ...) in some selector.
     structural: bool = false,
@@ -384,6 +395,19 @@ pub const InvalidationFeatures = struct {
     has_anchors: std.ArrayListUnmanaged(HasAnchor) = .empty,
 
     pub fn deinit(f: *InvalidationFeatures, allocator: Allocator) void {
+        inline for (.{ &f.class_targets, &f.id_targets, &f.attribute_targets }) |map| {
+            var it = map.valueIterator();
+            while (it.next()) |t| t.deinit(allocator);
+            map.deinit(allocator);
+        }
+        {
+            var it = f.attribute_conditions.valueIterator();
+            while (it.next()) |list| {
+                for (list.items) |*cond| cond.targets.deinit(allocator);
+                list.deinit(allocator);
+            }
+            f.attribute_conditions.deinit(allocator);
+        }
         f.classes.deinit(allocator);
         f.ids.deinit(allocator);
         f.attributes.deinit(allocator);
@@ -729,6 +753,148 @@ pub const InvalidationFeatures = struct {
     };
     const Right = Reach;
 
+    /// What the selectors a name is left of can restyle below an element whose
+    /// name changed: the subjects of those selectors, each known by one name of
+    /// its compound that every element it matches has — an ID, a class, an
+    /// attribute or a type, in that order (the compound matches only elements with
+    /// all its simple selectors). A descendant that has none of `keys` matches
+    /// none of the selectors before or after the change. `whole` when some such
+    /// compound has none (`*`, pseudo-classes only), or the selector is nested in
+    /// another one's argument right of a combinator: then every element below.
+    /// (Blink's descendant invalidation sets; an implementation choice, measured on
+    /// vuetifyjs.com: a class change reached 1873 elements through
+    /// `[class^=rounded-].v-field--variant-outlined .v-field__outline__start`.)
+    pub const Targets = struct {
+        whole: bool = false,
+        keys: std.ArrayListUnmanaged(Key) = .empty,
+
+        pub const Key = union(enum) { id: IdName, class: ClassName, attribute: AttributeName, type: TypeName };
+        /// Past this many keys a walk that tests each is no cheaper than taking
+        /// every element.
+        const max_keys = 32;
+
+        pub fn deinit(t: *Targets, allocator: Allocator) void {
+            t.keys.deinit(allocator);
+        }
+
+        fn add(t: *Targets, allocator: Allocator, key: ?Key) !void {
+            if (t.whole) return;
+            const k = key orelse return t.setWhole(allocator);
+            for (t.keys.items) |x| if (std.meta.eql(x, k)) return;
+            if (t.keys.items.len >= max_keys) return t.setWhole(allocator);
+            try t.keys.append(allocator, k);
+        }
+
+        fn setWhole(t: *Targets, allocator: Allocator) void {
+            t.whole = true;
+            t.keys.clearAndFree(allocator);
+        }
+    };
+
+    /// The key of the compound [start, end) (`Targets`), or null when it names no
+    /// ID, class, attribute or type.
+    fn compoundKey(env: *Environment, data: []const Data, start: Data.ListIndex, end: Data.ListIndex) !?Targets.Key {
+        var class: ?ClassName = null;
+        var attribute: ?AttributeName = null;
+        var type_name: ?TypeName = null;
+        var idx = start;
+        while (idx < end) : (idx += 1) {
+            switch (data[idx].simple_selector_tag) {
+                .id => return .{ .id = data[idx + 1].id_selector },
+                .class => {
+                    idx += 1;
+                    if (class == null) class = data[idx].class_selector;
+                },
+                .attribute => |op_case| {
+                    idx += 1;
+                    const a = data[idx].attribute_selector;
+                    // `[class~=name]` is `.name`.
+                    if (op_case) |oc| if (oc.operator == .list_contains and a.namespace == .none and
+                        a.name == try env.addAttributeNameFromString("class") and oc.case != .ignore_case)
+                    {
+                        if (class == null) {
+                            const value = try env.getAttributeValueString(env.allocator, data[idx + 1].attribute_selector_value, .sensitive);
+                            defer env.allocator.free(value);
+                            class = try env.addClassNameFromString(value);
+                        }
+                    };
+                    if (attribute == null) attribute = a.name;
+                    if (op_case != null) idx += 1;
+                },
+                .type => {
+                    idx += 1;
+                    const t = data[idx].type_selector.name;
+                    if (t != .any and t != .anonymous and type_name == null) type_name = t;
+                },
+                .pseudo_class => {
+                    idx += 1;
+                    idx += pseudoClassPayload(data[idx].pseudo_class_selector);
+                },
+                .pseudo_element => idx += 1,
+                .has_anchor => {},
+                inline .is, .where, .not, .has => |_, tag| {
+                    idx += 1;
+                    const list = nestedList(data[idx], tag);
+                    var sel_idx = list.start;
+                    for (0..list.count) |_| sel_idx = data[sel_idx].next_complex_selector;
+                    idx = sel_idx - 1;
+                },
+            }
+        }
+        if (class) |c| return .{ .class = c };
+        if (attribute) |a| return .{ .attribute = a };
+        if (type_name) |t| return .{ .type = t };
+        return null;
+    }
+
+    /// An attribute selector with a value, and what changing whether an element
+    /// matches it reaches (`Reach`, `Targets`). Each simple selector of a compound
+    /// has its own entry (a class in `classes`, ...): a change that leaves this
+    /// one's match as it was changes the compound's match only through another.
+    pub const AttributeCondition = struct {
+        attribute: Environment.ElementAttribute,
+        operator_case: Data.AttributeOperatorCase,
+        value: AttributeValue,
+        reach: Reach = .{},
+        targets: Targets = .{},
+
+        /// Whether an element with `attrs` matches it (Selectors 4 §6.1, §6.2,
+        /// §6.4: as `Matcher.matchAttributeOperator`).
+        pub fn holds(cond: *const AttributeCondition, env: *const Environment, allocator: Allocator, attrs: []const Environment.NodeAttribute) bool {
+            const M = Matcher(EnvTree);
+            const case = M.attributeCase(env, cond.attribute.name, cond.operator_case);
+            const wanted = env.getAttributeValueString(allocator, cond.value, case) catch return true;
+            defer allocator.free(wanted);
+            for (attrs) |attr| {
+                if (attr.name != cond.attribute.name or !Environment.attributeNamespaceMatches(attr.namespace, cond.attribute.namespace)) continue;
+                const actual = env.getAttributeValueString(allocator, attr.value, case) catch return true;
+                defer allocator.free(actual);
+                const yes = if (cond.operator_case.operator == .equals) std.mem.eql(u8, actual, wanted) else M.operatorMatches(cond.operator_case.operator, actual, wanted);
+                if (yes) return true;
+            }
+            return false;
+        }
+    };
+
+    fn putCondition(f: *InvalidationFeatures, allocator: Allocator, attribute: Environment.ElementAttribute, oc: Data.AttributeOperatorCase, value: AttributeValue, right: Right, key: ?Targets.Key) !void {
+        const gop = try f.attribute_conditions.getOrPut(allocator, attribute.name);
+        if (!gop.found_existing) gop.value_ptr.* = .empty;
+        const cond = for (gop.value_ptr.items) |*c| {
+            if (std.meta.eql(c.attribute, attribute) and std.meta.eql(c.operator_case, oc) and c.value == value) break c;
+        } else blk: {
+            try gop.value_ptr.append(allocator, .{ .attribute = attribute, .operator_case = oc, .value = value, .reach = right });
+            break :blk &gop.value_ptr.items[gop.value_ptr.items.len - 1];
+        };
+        cond.reach = cond.reach.merge(right);
+        if (right.descendants or right.children != 0) try cond.targets.add(allocator, key);
+    }
+
+    fn putTargets(map: anytype, allocator: Allocator, name: anytype, key: ?Targets.Key) !void {
+        const gop = try map.getOrPut(allocator, name);
+        if (!gop.found_existing) gop.value_ptr.* = .{};
+        try gop.value_ptr.add(allocator, key);
+    }
+
     fn putReach(map: anytype, allocator: Allocator, key: anytype, right: Right) !void {
         const gop = try map.getOrPut(allocator, key);
         gop.value_ptr.* = if (gop.found_existing) gop.value_ptr.merge(right) else right;
@@ -737,6 +903,9 @@ pub const InvalidationFeatures = struct {
     fn addComplex(f: *InvalidationFeatures, allocator: Allocator, env: *Environment, data: []const Data, complex_selector_index: Data.ListIndex, outer_right: Right, subject: ?Range) anyerror!void {
         const first_compound: Data.ListIndex = complex_selector_index + 1;
         const last_trailing = data[complex_selector_index].next_complex_selector - 1;
+        // The subject's key (`Targets`): of this selector's rightmost compound when
+        // nothing is right of it; nested right of a combinator, none.
+        const key: ?Targets.Key = if (outer_right.any()) null else try compoundKey(env, data, data[last_trailing].trailing.compound_selector_start, last_trailing);
         var trailing_idx = last_trailing;
         var right = outer_right;
         while (true) {
@@ -747,13 +916,14 @@ pub const InvalidationFeatures = struct {
                 .next_sibling, .subsequent_sibling => true,
                 else => false,
             };
-            try f.addCompound(allocator, env, data, start, trailing_idx, right, after_sibling, if (trailing_idx == last_trailing) subject else null);
+            try f.addCompound(allocator, env, data, start, trailing_idx, right, after_sibling, if (trailing_idx == last_trailing) subject else null, key);
             if (start <= first_compound) break;
             trailing_idx = start - 1;
         }
     }
 
-    fn addCompound(f: *InvalidationFeatures, allocator: Allocator, env: *Environment, data: []const Data, start: Data.ListIndex, end: Data.ListIndex, right: Right, after_sibling: bool, subject: ?Range) anyerror!void {
+    fn addCompound(f: *InvalidationFeatures, allocator: Allocator, env: *Environment, data: []const Data, start: Data.ListIndex, end: Data.ListIndex, right: Right, after_sibling: bool, subject: ?Range, key: ?Targets.Key) anyerror!void {
+        const down = right.descendants or right.children != 0;
         if (right.any() and (compoundUserActionMask(data, start, end).any() or compoundTestsState(data, start, end))) {
             try addAnchor(&f.state_anchors, allocator, data, subject, start, end, right);
         }
@@ -767,10 +937,12 @@ pub const InvalidationFeatures = struct {
                 .id => {
                     idx += 1;
                     if (right.any()) try putReach(&f.ids, allocator, data[idx].id_selector, right);
+                    if (down) try putTargets(&f.id_targets, allocator, data[idx].id_selector, key);
                 },
                 .class => {
                     idx += 1;
                     if (right.any()) try putReach(&f.classes, allocator, data[idx].class_selector, right);
+                    if (down) try putTargets(&f.class_targets, allocator, data[idx].class_selector, key);
                 },
                 .attribute => |op_case| {
                     idx += 1;
@@ -785,10 +957,17 @@ pub const InvalidationFeatures = struct {
                     {
                         const value = try env.getAttributeValueString(allocator, data[idx].attribute_selector_value, .sensitive);
                         defer allocator.free(value);
-                        try putReach(&f.classes, allocator, try env.addClassNameFromString(value), right);
+                        const class = try env.addClassNameFromString(value);
+                        try putReach(&f.classes, allocator, class, right);
+                        if (down) try putTargets(&f.class_targets, allocator, class, key);
                         continue;
                     };
+                    if (op_case) |oc| {
+                        try f.putCondition(allocator, attribute, oc, data[idx].attribute_selector_value, right, key);
+                        continue;
+                    }
                     try putReach(&f.attributes, allocator, attribute.name, right);
+                    if (down) try putTargets(&f.attribute_targets, allocator, attribute.name, key);
                 },
                 .pseudo_class => {
                     idx += 1;
@@ -799,21 +978,34 @@ pub const InvalidationFeatures = struct {
                             structural = true;
                         },
                         // An ancestor's attribute: its descendants match by it.
-                        .lang => try putReach(&f.attributes, allocator, try env.addAttributeNameFromString("lang"), right.merge(.{ .descendants = true })),
-                        .disabled, .enabled => try putReach(&f.attributes, allocator, try env.addAttributeNameFromString("disabled"), right.merge(.{ .descendants = true })),
+                        // (Every descendant: `Targets` whole.)
+                        .lang => {
+                            const name = try env.addAttributeNameFromString("lang");
+                            try putReach(&f.attributes, allocator, name, right.merge(.{ .descendants = true }));
+                            try putTargets(&f.attribute_targets, allocator, name, null);
+                        },
+                        .disabled, .enabled => {
+                            const name = try env.addAttributeNameFromString("disabled");
+                            try putReach(&f.attributes, allocator, name, right.merge(.{ .descendants = true }));
+                            try putTargets(&f.attribute_targets, allocator, name, null);
+                        },
                         // An ancestor's `dir` decides the directionality of its
                         // descendants; a `dir=auto` element's comes from its
                         // contents (children) and an input's `value` / `type`.
                         .dir_ltr, .dir_rtl => {
                             inline for (.{ "dir", "value", "type" }) |name| {
-                                try putReach(&f.attributes, allocator, try env.addAttributeNameFromString(name), right.merge(.{ .descendants = true }));
+                                const attr = try env.addAttributeNameFromString(name);
+                                try putReach(&f.attributes, allocator, attr, right.merge(.{ .descendants = true }));
+                                try putTargets(&f.attribute_targets, allocator, attr, null);
                             }
                             f.structural = true;
                             structural = true;
                         },
                         // From the select's own attributes.
                         .internal_list_box => inline for (.{ "multiple", "size" }) |name| {
-                            try putReach(&f.attributes, allocator, try env.addAttributeNameFromString(name), right);
+                            const attr = try env.addAttributeNameFromString(name);
+                            try putReach(&f.attributes, allocator, attr, right);
+                            if (down) try putTargets(&f.attribute_targets, allocator, attr, null);
                         },
                         else => {},
                     }
