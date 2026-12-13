@@ -496,7 +496,7 @@ fn relayoutContentAuto(layout: *Layout, subtree: Subtree.View, subtree_id: Subtr
     // A formatting context with floats is laid out top-down (bfc.zig).
     if (subtree.items(.bfc_floats)[index]) {
         const parts = bfc.layoutBfcParts(layout, subtree, subtree_id, index, skip, content_w);
-        var height = @max(@max(parts.content, parts.floats), markers.place(layout, subtree, index, skip, subtree.items(.box_offsets)[index].content_pos.x, subtree.items(.box_offsets)[index].border_size.w));
+        var height = @max(@max(parts.content, parts.floats), markers.place(layout, subtree, index, skip, subtree.items(.box_offsets)[index].content_pos.x, subtree.items(.box_offsets)[index].border_size.w, null));
         const clamp_lines = subtree.items(.intrinsic)[index].line_clamp;
         if (clamp_lines != 0) if (line_clamp.clamp(layout, subtree, index, line_clamp.stored(subtree, index), clamp_lines, false)) |h| {
             height = @max(h, parts.floats);
@@ -518,7 +518,7 @@ fn relayoutContentAuto(layout: *Layout, subtree: Subtree.View, subtree_id: Subtr
     // first child margin cannot escape (§8.3.1).
     const parent_edge = positioningEdge(subtree, index);
     const bfc_root = subtree.items(.is_bfc)[index] or subtree.items(.out_of_flow)[index];
-    const result = flow.offsetChildBlocks(subtree, index, skip, content_w, parent_edge, box_tree);
+    var result = flow.offsetChildBlocks(subtree, index, skip, content_w, parent_edge, box_tree);
     // A line-clamp container: its content ends at the clamp point (CSS Overflow 4 §5.1.1).
     const clamp_lines = subtree.items(.intrinsic)[index].line_clamp;
     if (clamp_lines != 0) if (line_clamp.clamp(layout, subtree, index, line_clamp.stored(subtree, index), clamp_lines, true)) |h| {
@@ -527,7 +527,7 @@ fn relayoutContentAuto(layout: *Layout, subtree: Subtree.View, subtree_id: Subtr
         return;
     };
     // An outside list marker (CSS Lists 3 §3.5), against the new first line.
-    const marker_floor = markers.place(layout, subtree, index, skip, subtree.items(.box_offsets)[index].content_pos.x, subtree.items(.box_offsets)[index].border_size.w);
+    const marker_floor = markers.place(layout, subtree, index, skip, subtree.items(.box_offsets)[index].content_pos.x, subtree.items(.box_offsets)[index].border_size.w, &result);
     const end_edges = bo.border_size.h -| bo.content_pos.y -| bo.content_size.h;
     const auto_height = @max(flow.autoHeight(bfc_root, height_auto, end_edges, result), marker_floor);
     contentLaidOut(subtree, index, auto_height);

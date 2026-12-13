@@ -1002,7 +1002,7 @@ pub fn popFlowBlock(
         // parent-child margin collapsing (CSS 2.1 §8.3.1, §9.4.1).
         const bfc_root = block_info.is_bfc or block_info.out_of_flow;
         if (bfc_root and parent_edge == 0) parent_edge = 1;
-        const result = flow.offsetChildBlocks(subtree, block.index, block.skip, container_width, parent_edge, layout.box_tree.ptr);
+        var result = flow.offsetChildBlocks(subtree, block.index, block.skip, container_width, parent_edge, layout.box_tree.ptr);
         // A multicol container: the strip just laid out, cut into columns (CSS
         // Multi-column 1, `multicol.zig`). (Its floats stay in the strip.)
         if (block_info.multicol) |cols| {
@@ -1019,12 +1019,12 @@ pub fn popFlowBlock(
             // A line-clamp container (CSS Overflow 4 §5.1.1): its lines are placed beside
             // the floats; its height ends at the clamp point, or the floats' bottom.
             if (block_info.sizes.intrinsic.line_clamp != 0) if (line_clamp.clamp(layout, subtree, block.index, .{ .skip = block.skip, .content_w = container_width, .edge = parent_edge }, block_info.sizes.intrinsic.line_clamp, false)) |h| break :blk @max(h, parts.floats);
-            break :blk @max(height, markers.place(layout, subtree, block.index, block.skip, block_info.sizes.border_inline_start +| block_info.sizes.padding_inline_start, itemBorderWidth(block_info.sizes)));
+            break :blk @max(height, markers.place(layout, subtree, block.index, block.skip, block_info.sizes.border_inline_start +| block_info.sizes.padding_inline_start, itemBorderWidth(block_info.sizes), null));
         }
         // A line-clamp container: its content ends at the clamp point (CSS Overflow 4 §5.1.1).
         if (block_info.sizes.intrinsic.line_clamp != 0) if (line_clamp.clamp(layout, subtree, block.index, .{ .skip = block.skip, .content_w = container_width, .edge = parent_edge }, block_info.sizes.intrinsic.line_clamp, true)) |h| break :blk h;
         // An outside list marker (CSS Lists 3 §3.5): placed against the first line.
-        const marker_floor = markers.place(layout, subtree, block.index, block.skip, block_info.sizes.border_inline_start +| block_info.sizes.padding_inline_start, itemBorderWidth(block_info.sizes));
+        const marker_floor = markers.place(layout, subtree, block.index, block.skip, block_info.sizes.border_inline_start +| block_info.sizes.padding_inline_start, itemBorderWidth(block_info.sizes), &result);
         // Parent-child margin collapsing: adjust parent's margin to absorb
         // the first child's escaped margin (CSS 2.1 Section 8.3.1).
         if (!bfc_root) block_info.sizes.margin_block_start = result.escaped_top.with(block_info.sizes.margin_block_start).sum();

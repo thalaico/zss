@@ -896,6 +896,14 @@ fn nativeToggle(self: *const StyleComputer, comptime stage: Stage, node: NodeId,
     return self.cascadedSpecifiedValue(stage, .box_style, node, cascaded_values).appearance.native();
 }
 
+/// The element `node` inherits from (CSS Cascade 5 §7.2): its nearest element
+/// ancestor; none for the root element, whose parent is the document.
+fn inheritanceParent(env: *const Environment, node: NodeId) ?NodeId {
+    var parent = node.parent(env) orelse return null;
+    while (env.getNodeProperty(.category, parent) != .element) parent = parent.parent(env) orelse return null;
+    return parent;
+}
+
 fn cascadedSpecifiedValue(
     self: *const StyleComputer,
     comptime stage: Stage,
@@ -1005,7 +1013,7 @@ fn InheritedValue(comptime group: groups.Tag) type {
             if (self.value) |value| return value;
 
             const s = sc.stageConst(stage);
-            self.value = if (self.node.parent(sc.env)) |parent| blk: {
+            self.value = if (inheritanceParent(sc.env, self.node)) |parent| blk: {
                 const parent_index: u32 = @intCast(parent.value);
                 if (parent_index < s.nodes.len) {
                     if (@field(s.nodes[parent_index], @tagName(group))) |inherited_value| {

@@ -10,9 +10,18 @@
 //! a line box has its marker at its content box top, and is at least as high
 //! (`place` returns that height).
 //!
-//! Not done (Blink, measured): a marker taller than the first line does not move
-//! the line down (Blink puts it in the line box); floats beside the item do not
-//! push the marker.
+//! A marker whose baseline lies lower in it than the first line's baseline in the
+//! item's child that holds the line (its border box top; an anonymous block of
+//! lines: the line's top) pushes that child and all in-flow content after it down
+//! by the difference, and the item grows with it (Blink `UnpositionedListMarker::
+//! AddToBox`, measured: `pseudo-restyle-probe.cjs`, `pseudo-hit-probe.cjs`); the
+//! marker's descent takes no part.
+//!
+//! Not done (Blink, measured): in an item with floats (laid out top-down,
+//! `bfc.zig`) the marker moves up instead of pushing the content; an item with no
+//! in-flow content, or only inline content without a line, has a line box of its
+//! strut in Blink (an empty `li` of a 40px marker is 31px tall, here the marker's
+//! 24px); floats beside the item do not push the marker.
 
 const std = @import("std");
 
@@ -26,6 +35,7 @@ const BoxTree = zss.BoxTree;
 const Subtree = BoxTree.Subtree;
 
 const flex = @import("./flex.zig");
+const flow = @import("./flow.zig");
 
 /// Places the outside marker of block `index` (`skip` blocks with its
 /// descendants: box generation has not written it yet; `start_edges` its inline
@@ -35,7 +45,10 @@ const flex = @import("./flex.zig");
 /// `border_w`: the item's border box width. An outside marker is beside the item's
 /// inline start, the right edge when the item's `direction` is `rtl` (CSS Lists 3 §3.1;
 /// the marker's containing block is the item: its `cb_rtl`), mirrored.
-pub fn place(layout: *Layout, subtree: Subtree.View, index: Subtree.Size, skip: Subtree.Size, start_edges: Unit, border_w: Unit) Unit {
+/// `content`: the item's in-flow children as `flow.offsetChildBlocks` placed them,
+/// to push down under a marker that is taller above its baseline than the first
+/// line (null: the item was laid out top-down, its content stays).
+pub fn place(layout: *Layout, subtree: Subtree.View, index: Subtree.Size, skip: Subtree.Size, start_edges: Unit, border_w: Unit, content: ?*flow.OffsetResult) Unit {
     if (skip < 2) return 0;
     const marker = index + 1;
     if (subtree.items(.type)[marker] != .block or !subtree.items(.intrinsic)[marker].marker) return 0;
@@ -48,9 +61,23 @@ pub fn place(layout: *Layout, subtree: Subtree.View, index: Subtree.Size, skip: 
         border_w -| start_edges -| start -| mbo.border_size.w
     else
         start -| start_edges;
-    const marker_baseline = flex.firstBaseline(layout, subtree, marker);
-    if (contentBaseline(layout, subtree, index, skip)) |baseline| {
-        offset.y = baseline -| mbo.border_pos.y -| (marker_baseline orelse mbo.border_size.h);
+    const marker_baseline = flex.firstBaseline(layout, subtree, marker) orelse mbo.border_size.h;
+    if (firstLine(layout, subtree, index, skip)) |line| {
+        var baseline = line.baseline;
+        if (content) |result| {
+            const push = marker_baseline -| line.in_holder;
+            if (push > 0) {
+                const end = index + skip;
+                var child = line.holder;
+                while (child < end) : (child += subtree.items(.skip)[child]) {
+                    if (!subtree.items(.out_of_flow)[child]) subtree.items(.offset)[child].y +|= push;
+                }
+                result.auto_height +|= push;
+                result.content_end +|= push;
+                baseline +|= push;
+            }
+        }
+        offset.y = baseline -| mbo.border_pos.y -| marker_baseline;
         return 0;
     }
     offset.y = 0;
@@ -83,17 +110,29 @@ fn firstSymbol(layout: *Layout, subtree: Subtree.View, marker: Subtree.Size) ?Bo
     return null;
 }
 
-/// The first line's baseline of block `index`, from its content box top: in its
-/// first in-flow child that has one (floats and out-of-flow boxes are not lines of
-/// the item).
-fn contentBaseline(layout: *Layout, subtree: Subtree.View, index: Subtree.Size, skip: Subtree.Size) ?Unit {
+const FirstLine = struct {
+    /// The in-flow child of the item that holds the line.
+    holder: Subtree.Size,
+    /// The line's baseline from the holder's border box top.
+    in_holder: Unit,
+    /// The line's baseline from the item's content box top.
+    baseline: Unit,
+};
+
+/// The first line of block `index`: in its first in-flow child that has one
+/// (floats and out-of-flow boxes are not lines of the item).
+fn firstLine(layout: *Layout, subtree: Subtree.View, index: Subtree.Size, skip: Subtree.Size) ?FirstLine {
     const end = index + skip;
     var child = index + 1;
     while (child < end) : (child += subtree.items(.skip)[child]) {
         if (subtree.items(.out_of_flow)[child]) continue;
         if (subtree.items(.type)[child] == .block and subtree.items(.float_side)[child] != .none) continue;
         const baseline = flex.firstBaseline(layout, subtree, child) orelse continue;
-        return subtree.items(.offset)[child].y +| subtree.items(.box_offsets)[child].border_pos.y +| baseline;
+        return .{
+            .holder = child,
+            .in_holder = baseline,
+            .baseline = subtree.items(.offset)[child].y +| subtree.items(.box_offsets)[child].border_pos.y +| baseline,
+        };
     }
     return null;
 }
