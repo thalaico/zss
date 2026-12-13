@@ -2213,8 +2213,11 @@ pub fn groupChange(comptime tag: zss.values.groups.Tag) GroupChange {
         // depends on it. The painter and the hit test ranks read it from computed
         // values; the hit boxes are built again (which boxes stack: `stacking`).
         .z_index => .stacking,
-        // `animation-*` changes neither layout nor paint by itself: the host's
-        // animations read the new values and change what they animate.
+        // `animation-*` and `transition-*` change neither layout nor paint by
+        // themselves (CSS Animations 1 §3, CSS Transitions 1 §2: they decide what
+        // later style changes animate): the host's animations and transitions read
+        // the new values from the cascade (`computedTransition`) and change what
+        // they animate.
         // `opacity` is a field of the element's box, read by the painter
         // only (no box, stacking context or geometry depends on it here).
         // `box-shadow` is ink overflow only (§6.1.3: no effect on layout or
@@ -2226,7 +2229,7 @@ pub fn groupChange(comptime tag: zss.values.groups.Tag) GroupChange {
         // Outlines take no space (CSS UI 4 §5) and are painted from computed values.
         // `object-fit` / `object-position` place a replaced element's content in
         // its content box (CSS Images 3 §5.5: the box's size does not depend on it).
-        .background_color, .background_clip, .background, .animation, .opacity, .box_shadow, .mask, .text_decoration, .outline, .object, .svg_stop => .paint,
+        .background_color, .background_clip, .background, .animation, .transition, .opacity, .box_shadow, .mask, .text_decoration, .outline, .object, .svg_stop => .paint,
         else => .layout,
     };
 }
