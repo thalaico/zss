@@ -163,10 +163,72 @@ pub fn resolveSubtrees(env: *Environment, roots: []const NodeId, report: ?Report
             storage.computed_custom = before;
             continue;
         }
+        // Only registered properties that do not inherit changed (an `inherits: false`
+        // property in a transition): a child gets their initial values, whatever the
+        // element's are (§3.1 "inherits"; `inheritedMap`), unless it declares one of them
+        // `inherit` (CSS Cascade 5 §7.3.3: the parent's value; `childInheritsChanged`). A
+        // child that does not passes none of the element's values on, so no value or var()
+        // substitution of the subtree changes. The element keeps its new map; a restyled
+        // descendant is a root of its own (not `resolved_again`). Resolved again, each
+        // descendant with custom properties of its own took a new map at every frame
+        // (vuetifyjs.com: 25 `--v-elevation-overlay` transitions, 19 ms of each
+        // relayout, and the arena those maps filled made every fourth relayout a full
+        // cascade of ~115 ms, s132).
+        if (sameForDescendants(env, before, map) and !childInheritsChanged(env, r, before, map)) continue;
         var child = r.firstChild(env);
         while (child) |c| : (child = c.nextSibling(env)) try resolveSubtree(&resolver, c, map);
         try resolved_again.put(env.allocator, r, {});
     }
+}
+
+/// Whether the computed custom properties `a` and `b` of an element give its children the
+/// same values: they differ, if at all, only in registered properties that do not inherit.
+fn sameForDescendants(env: *const Environment, a: ?*const Map, b: ?*const Map) bool {
+    if (env.registered.count() == 0) return false;
+    const empty: Map = .empty;
+    const x: *const Map = a orelse &empty;
+    const y: *const Map = b orelse &empty;
+    var it = x.iterator();
+    while (it.next()) |e| {
+        if (inheritsNot(env, e.key_ptr.*)) continue;
+        const other = y.get(e.key_ptr.*) orelse return false;
+        if (!std.mem.eql(u8, e.value_ptr.*, other)) return false;
+    }
+    var it_b = y.iterator();
+    while (it_b.next()) |e| {
+        if (inheritsNot(env, e.key_ptr.*)) continue;
+        if (!x.contains(e.key_ptr.*)) return false;
+    }
+    return true;
+}
+
+/// Whether a child of `node` declares `inherit` for a registered property that does not
+/// inherit and has other values in `a` and `b` (the computed custom properties of `node`
+/// before and after): the child's value is then `node`'s (`Resolver.computeOwn`). Only a
+/// child can take such a value of `node`'s: one that does not declare it `inherit` has
+/// the initial value or its own, and so passes nothing of `node`'s to its children.
+fn childInheritsChanged(env: *const Environment, node: NodeId, a: ?*const Map, b: ?*const Map) bool {
+    var child = node.firstChild(env);
+    while (child) |c| : (child = c.nextSibling(env)) {
+        if (env.getNodeProperty(.category, c) != .element) continue;
+        const storage = env.cascade_db.getStorage(c) orelse continue;
+        var it = storage.custom_properties.iterator();
+        while (it.next()) |e| {
+            if (!inheritsNot(env, e.key_ptr.*)) continue;
+            if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, e.value_ptr.*, " \t\r\n\x0c"), "inherit")) continue;
+            const before: ?[]const u8 = if (a) |m| m.get(e.key_ptr.*) else null;
+            const after: ?[]const u8 = if (b) |m| m.get(e.key_ptr.*) else null;
+            if (before == null or after == null) {
+                if (before != null or after != null) return true;
+            } else if (!std.mem.eql(u8, before.?, after.?)) return true;
+        }
+    }
+    return false;
+}
+
+fn inheritsNot(env: *const Environment, name: []const u8) bool {
+    const reg = env.registered.get(name) orelse return false;
+    return !reg.inherits;
 }
 
 fn mapsEqual(a: ?*const Map, b: ?*const Map) bool {
