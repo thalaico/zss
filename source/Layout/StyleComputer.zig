@@ -331,7 +331,9 @@ pub fn stageCosmeticValues(sc: *StyleComputer, comptime stage: Stage) void {
     if (cur.counters == null) cur.counters = sc.getSpecifiedValue(stage, .counters);
     if (cur.svg_paint == null) cur.svg_paint = computeSvgPaint(sc.getSpecifiedValue(stage, .svg_paint), cur.font.?.font_size.px_val(), rootFontSizePx(stage, sc, sc.current.node));
     if (cur.text_decoration == null) cur.text_decoration = computeTextDecoration(sc.getSpecifiedValue(stage, .text_decoration), .of(cur.font.?.font_size.px_val(), rootFontSizePx(stage, sc, sc.current.node)));
-    if (cur.outline == null) cur.outline = computeOutline(sc.env, sc.getSpecifiedValue(stage, .outline), .of(cur.font.?.font_size.px_val(), rootFontSizePx(stage, sc, sc.current.node)));
+    // With the font's metrics (`ex`, `ch`, ...), as `completeComputedValues`: the
+    // computed width is an absolute length whether the element has a box or not.
+    if (cur.outline == null) cur.outline = computeOutline(sc.env, sc.getSpecifiedValue(stage, .outline), sc.fontBasis(stage));
     if (cur.multicol == null) cur.multicol = computeMulticol(sc.env, sc.getSpecifiedValue(stage, .multicol), sc.fontBasis(stage));
     if (cur.text_shadow == null) {
         const specified = sc.getSpecifiedValue(stage, .text_shadow);
@@ -645,6 +647,184 @@ pub fn completeTable(sc: *StyleComputer, comptime stage: Stage, group: Environme
     }
 }
 
+/// Box generation's table brought up to date for computed values only (CSS Cascade 4
+/// §4.4: computing values does not depend on boxes), without generating boxes: what a
+/// style change event compares (CSS Transitions 1 §3, the after-change style).
+/// `table` is a complete table of the document (a layout's, or one brought up to date
+/// here before); it is changed in place, and `saved` keeps each entry it changes as it
+/// was before the first change (the caller puts them back before the next layout, which
+/// then starts from the table it would have had).
+///
+/// Computed again: the elements `restyled` names (by node value; null: every element),
+/// the elements without an entry (new to the table), and, in tree order (a parent
+/// before its children), the children of every element whose entry changed — in the
+/// document and in the box tree's view (a `details` element's ::details-content, a
+/// table's anonymous wrappers, ::before / ::after / ::marker). An element whose own
+/// cascaded values did not change and whose parent's computed values did not change
+/// computes as before: its values depend on those and on the root's font size (`rem`;
+/// when the root's entry changes, every element is computed again), not on the boxes.
+/// An element is computed as box generation does (`BoxGen.analyzeNode`, `dispatch`,
+/// then `completeTable`): its box style with the root's rule and with blockification
+/// under a flex or grid container (the nearest box ancestor through `display:
+/// contents`, as `stacks.block_info`), a ::before / ::after whose content computes to
+/// none `display: none`; under a `display: none` ancestor or outside the box tree's
+/// view (box generation does not visit it) as `completeTable` does. `computed` is set
+/// for each element computed again.
+///
+/// `box_unknown` (one per node value) is set where the boxes of the layout before may
+/// not say whether the node has a box now: an element new to the table, one whose
+/// `display`, `position` or `content-visibility` changed, one outside the box tree's
+/// view. The
+/// caller treats a node under such a node (in the box tree's view) as unknown too.
+pub fn restyleInPlace(
+    env: *const Environment,
+    fonts: ?*const Fonts,
+    allocator: Allocator,
+    table: *ComputedStyles,
+    restyled: ?[]const bool,
+    saved: *std.AutoArrayHashMapUnmanaged(u32, NodeComputedValues),
+    computed: []bool,
+    box_unknown: []bool,
+) !void {
+    const count: usize = env.node_count;
+    assert(computed.len >= count and box_unknown.len >= count);
+    if (table.nodes.len < count) {
+        // As `adoptTable`: a quarter at a time.
+        const old_len = table.nodes.len;
+        table.nodes = try allocator.realloc(table.nodes, @max(count, old_len + old_len / 4));
+        @memset(table.nodes[old_len..], .{});
+    }
+    const nodes = table.nodes;
+    var sc = StyleComputer.init(env, allocator);
+    sc.fonts = fonts;
+    defer sc.deinit();
+    sc.active_stage = .box_gen;
+    const s = &sc.box_gen_stage;
+    s.nodes = nodes;
+    defer s.nodes = &.{};
+    try s.visited.resize(allocator, count, false);
+    s.visited.unsetAll();
+    // (`setCurrentNode` empties an entry at its first visit, as for a blocked node.)
+    s.blocked = &.{};
+    defer s.blocked = null;
+
+    const root = env.root_node orelse return;
+    // The elements to compute whatever their parents: restyled or new.
+    var starts: std.ArrayListUnmanaged(struct { node: NodeId, depth: u32 }) = .empty;
+    defer starts.deinit(allocator);
+    var all = restyled == null;
+    if (all) {
+        try starts.append(allocator, .{ .node = root, .depth = 0 });
+    } else {
+        const doc_group = root.group;
+        for (0..count) |value| {
+            const listed = value < restyled.?.len and restyled.?[value];
+            if (!listed and nodes[value].box_style != null) continue;
+            const node: NodeId = .{ .group = if (env.pseudo_group) |g| (if (env.pseudo_links.contains(value)) g else doc_group) else doc_group, .value = value };
+            if (env.getNodeProperty(.category, node) != .element) continue;
+            var depth: u32 = 0;
+            var up = node.parent(env);
+            while (up) |u| : (up = u.parent(env)) depth += 1;
+            try starts.append(allocator, .{ .node = node, .depth = depth });
+        }
+        std.mem.sort(@TypeOf(starts.items[0]), starts.items, {}, struct {
+            fn lessThan(_: void, a: @TypeOf(starts.items[0]), b: @TypeOf(starts.items[0])) bool {
+                return a.depth < b.depth;
+            }
+        }.lessThan);
+    }
+
+    var done: std.DynamicBitSetUnmanaged = try .initEmpty(allocator, count);
+    defer done.deinit(allocator);
+    var stack: std.ArrayListUnmanaged(NodeId) = .empty;
+    defer stack.deinit(allocator);
+    for (starts.items) |start| {
+        try stack.append(allocator, start.node);
+        while (stack.pop()) |node| {
+            const value = node.value;
+            if (value >= count or done.isSet(value)) continue;
+            done.set(value);
+            if (env.getNodeProperty(.category, node) != .element) continue;
+            const before = nodes[value];
+            if (!saved.contains(@intCast(value))) try saved.put(allocator, @intCast(value), before);
+            const is_root = root.eql(node);
+            // Box generation visits it unless a box ancestor is `display: none`, or it
+            // is not in the box tree's view (its box ancestors do not reach the root).
+            var visited = true;
+            var top = node;
+            var up = env.boxParent(node);
+            while (up) |a| : (up = env.boxParent(a)) {
+                top = a;
+                if (a.value < nodes.len) if (nodes[a.value].box_style) |b| if (b.display == .none) {
+                    visited = false;
+                };
+            }
+            const in_view = is_root or root.eql(top);
+            if (!in_view) visited = false;
+
+            try sc.setCurrentNode(.box_gen, node);
+            var specified = sc.getSpecifiedValue(.box_gen, .box_style);
+            const box_style = if (!visited) blk: {
+                const c, _ = solve.boxStyle(specified, .not_root, false);
+                break :blk c;
+            } else blk: {
+                if (env.isPseudoElement(node)) switch (sc.getSpecifiedValue(.box_gen, .generated_content).content) {
+                    .normal, .none => specified.display = .none,
+                    else => {},
+                };
+                if (is_root) {
+                    const c, _ = solve.boxStyle(specified, .root, false);
+                    break :blk c;
+                }
+                const c, _ = solve.boxStyle(specified, .not_root, parentBlockifies(env, nodes, node));
+                break :blk c;
+            };
+            sc.setComputedValue(.box_gen, .box_style, sc.withBoxStyleMetrics(.box_gen, node, box_style));
+            sc.stageCosmeticValues(.box_gen);
+            sc.completeComputedValues(.box_gen);
+            sc.commitNode(.box_gen);
+            computed[value] = true;
+
+            if (!in_view) box_unknown[value] = true;
+            if (before.box_style) |b| {
+                // Whether it has a box, and whether that is a flex or grid item (an
+                // in-flow child: `position`), follow these.
+                if (b.display != box_style.display or b.position != box_style.position or b.content_visibility != box_style.content_visibility) box_unknown[value] = true;
+            } else box_unknown[value] = true;
+
+            const changed = !std.meta.eql(before, nodes[value]);
+            // `rem` everywhere follows the root's font size.
+            if (is_root and changed and !all) {
+                const font_before: ?f32 = if (before.font) |f| f.font_size.px_val() else null;
+                const font_now: ?f32 = if (nodes[value].font) |f| f.font_size.px_val() else null;
+                if (font_before != font_now) all = true;
+            }
+            if (!changed and !all) continue;
+            // The children (in the document, then in the box tree's view, which is
+            // walked first).
+            var child = node.firstChild(env);
+            while (child) |c| : (child = c.nextSibling(env)) try stack.append(allocator, c);
+            child = env.boxFirstChild(node);
+            while (child) |c| : (child = env.boxNextSibling(c)) try stack.append(allocator, c);
+        }
+    }
+}
+
+/// Whether box generation blockifies `node` (CSS Display 3 §2.7): its nearest box
+/// ancestor, through `display: contents` elements, is a flex or grid container.
+fn parentBlockifies(env: *const Environment, nodes: []const NodeComputedValues, node: NodeId) bool {
+    var parent = env.boxParent(node) orelse return false;
+    while (true) {
+        if (parent.value >= nodes.len) return false;
+        const b = nodes[parent.value].box_style orelse return false;
+        switch (b.display) {
+            .flex, .inline_flex, .webkit_box, .webkit_inline_box, .grid, .inline_grid => return true,
+            .contents => parent = env.boxParent(parent) orelse return false,
+            else => return false,
+        }
+    }
+}
+
 pub fn getText(sc: *const StyleComputer) []const u8 {
     const node = sc.current.node;
     assert(sc.env.getNodeProperty(.category, node) == .text);
@@ -774,6 +954,14 @@ pub fn resolvedFontSizePx(sc: *const StyleComputer, comptime stage: Stage) f32 {
 /// The current element's insets with `em` / `rem` resolved (CSS Values 4 §6.1.1).
 pub fn computedInsets(sc: *const StyleComputer, comptime stage: Stage) ComputedValues(.insets) {
     return resolveEmLengths(sc.env, .insets, sc.getSpecifiedValue(stage, .insets), sc.fontBasis(stage));
+}
+
+/// The current element's `content_width` / `content_height` group with `em` / `rem`
+/// resolved (CSS Values 4 §6.1.2: a computed length is absolute), as `completeTable`
+/// computes it for every element box generation does not stage it for.
+pub fn computedSizes(sc: *const StyleComputer, comptime stage: Stage, comptime group: groups.Tag) ComputedValues(group) {
+    comptime assert(group == .content_width or group == .content_height);
+    return resolveEmLengths(sc.env, group, sc.getSpecifiedValue(stage, group), sc.fontBasis(stage));
 }
 
 /// The current element's border radii with `em` / `rem` resolved (CSS Values 4 §6.1).

@@ -677,8 +677,10 @@ pub fn inlineElement(box_gen: *BoxGen, node: NodeId, inner_inline: BoxStyle.Inne
 
             {
                 const data = .{
-                    .content_width = layout.computer.getSpecifiedValue(.box_gen, .content_width),
-                    .content_height = layout.computer.getSpecifiedValue(.box_gen, .content_height),
+                    // (Not applied to an inline box, CSS 2.1 §10.3.1 / §10.6.1, but
+                    // computed as every element's: lengths absolute.)
+                    .content_width = layout.computer.computedSizes(.box_gen, .content_width),
+                    .content_height = layout.computer.computedSizes(.box_gen, .content_height),
                     .z_index = layout.computer.getSpecifiedValue(.box_gen, .z_index),
                 };
                 layout.computer.setComputedValue(.box_gen, .content_width, data.content_width);
