@@ -181,6 +181,18 @@ pub fn resolveSubtrees(env: *Environment, roots: []const NodeId, report: ?Report
     }
 }
 
+/// Whether `node`'s computed custom properties `after` (resolved again after a restyle,
+/// `resolveSubtrees`) give every other element the values that `before` gave: they are
+/// equal, or they differ only in registered properties that do not inherit (CSS
+/// Properties and Values API 1 §3.1 "inherits") and no child declares one of those
+/// `inherit` (CSS Cascade 5 §7.3.3). In no other case does `resolveSubtrees` leave the
+/// node's descendants as they were. (Its ::before / ::after / ::marker are resolved
+/// again in every case: what changes there is the node's `VarChange`.)
+pub fn sameForOtherElements(env: *const Environment, node: NodeId, before: ?*const Map, after: ?*const Map) bool {
+    if (mapsEqual(before, after)) return true;
+    return sameForDescendants(env, before, after) and !childInheritsChanged(env, node, before, after);
+}
+
 /// Whether the computed custom properties `a` and `b` of an element give its children the
 /// same values: they differ, if at all, only in registered properties that do not inherit.
 fn sameForDescendants(env: *const Environment, a: ?*const Map, b: ?*const Map) bool {

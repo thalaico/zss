@@ -657,12 +657,14 @@ pub fn completeTable(sc: *StyleComputer, comptime stage: Stage, group: Environme
 ///
 /// Computed again: the elements `restyled` names (by node value; null: every element),
 /// the elements without an entry (new to the table), and, in tree order (a parent
-/// before its children), the children of every element whose entry changed — in the
-/// document and in the box tree's view (a `details` element's ::details-content, a
-/// table's anonymous wrappers, ::before / ::after / ::marker). An element whose own
-/// cascaded values did not change and whose parent's computed values did not change
-/// computes as before: its values depend on those and on the root's font size (`rem`;
-/// when the root's entry changes, every element is computed again), not on the boxes.
+/// before its children), the children of every element whose entry changed in what a
+/// child computes from (`childrenTakeChange`: an inherited group, `box_style`, or a
+/// group a child declares `inherit`) — in the document and in the box tree's view (a
+/// `details` element's ::details-content, a table's anonymous wrappers, ::before /
+/// ::after / ::marker). An element whose own cascaded values did not change and whose
+/// parent's computed values did not change in those computes as before: its values
+/// depend on those and on the root's font size (`rem`; when the root's entry changes,
+/// every element is computed again), not on the boxes.
 /// An element is computed as box generation does (`BoxGen.analyzeNode`, `dispatch`,
 /// then `completeTable`): its box style with the root's rule and with blockification
 /// under a flex or grid container (the nearest box ancestor through `display:
@@ -799,7 +801,7 @@ pub fn restyleInPlace(
                 const font_now: ?f32 = if (nodes[value].font) |f| f.font_size.px_val() else null;
                 if (font_before != font_now) all = true;
             }
-            if (!changed and !all) continue;
+            if (!all and !(changed and childrenTakeChange(env, node, &before, &nodes[value]))) continue;
             // The children (in the document, then in the box tree's view, which is
             // walked first).
             var child = node.firstChild(env);
@@ -808,6 +810,26 @@ pub fn restyleInPlace(
             while (child) |c| : (child = env.boxNextSibling(c)) try stack.append(allocator, c);
         }
     }
+}
+
+/// Whether an element that inherits from `node` (its children, in the document and in the
+/// box tree's view) can compute other values now that `node`'s entry is `after` instead of
+/// `before`: a group changed that another element's computed values derive from (not
+/// `cascade.ownValuesGroup`: an inherited group, or `box_style`, by which a flex or grid
+/// container blockifies its children), or a child declares a property of a group that
+/// changed `inherit` (`cascade.childDeclaresInherit`). A child computes from its own
+/// cascaded values and those (`InheritedValue`, `parentBlockifies`), and from the root's
+/// font (`all` in `restyleInPlace`).
+fn childrenTakeChange(env: *const Environment, node: NodeId, before: *const NodeComputedValues, after: *const NodeComputedValues) bool {
+    var changed: zss.cascade.GroupSet = .initEmpty();
+    inline for (std.meta.fields(NodeComputedValues)) |field| {
+        const tag = @field(groups.Tag, field.name);
+        if (!std.meta.eql(@field(before, field.name), @field(after, field.name))) {
+            if (comptime !zss.cascade.ownValuesGroup(tag)) return true;
+            changed.insert(tag);
+        }
+    }
+    return changed.count() != 0 and zss.cascade.childDeclaresInherit(env, node, changed);
 }
 
 /// Whether box generation blockifies `node` (CSS Display 3 §2.7): its nearest box

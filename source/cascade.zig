@@ -2127,6 +2127,14 @@ pub const Change = struct {
     pub const Previous = struct {
         group_map: Database.Storage.Map,
         all: ?zss.values.types.CssWideKeyword,
+        /// The flow-relative groups as an `rtl` element has them (`Database.Storage.rtl_map`,
+        /// kept when `rtl_active`; `sameGroup`).
+        rtl_map: Database.Storage.Map = .{},
+        rtl_active: bool = false,
+        /// The element's computed custom properties before the restyle (the maps stay
+        /// in the custom property arena): `changeReach` compares them with the ones
+        /// `custom_properties.resolveSubtrees` gives it.
+        computed_custom: ?*const std.StringHashMapUnmanaged([]const u8) = null,
     };
 
     pub fn deinit(change: *Change, allocator: Allocator) void {
@@ -2283,7 +2291,7 @@ pub fn classifyChange(env: *const Environment, change: *const Change) ChangeKind
     if (!std.meta.eql(previous.all, storage.all)) return .layout;
     var kind: ChangeKind = .{ .paint = .{ .color = false, .border_colors = false } };
     inline for (comptime std.enums.values(zss.values.groups.Tag)) |tag| {
-        if (!groupEql(tag, previous.group_map, storage.group_map)) {
+        if (!sameGroup(tag, &previous, storage)) {
             addGroupChange(&kind, comptime groupChange(tag));
             if (kind == .layout) return .layout;
         }
@@ -2299,7 +2307,7 @@ pub fn layoutChangeName(env: *const Environment, change: *const Change) ?[]const
     if (!std.meta.eql(previous.all, storage.all)) return "all";
     inline for (comptime std.enums.values(zss.values.groups.Tag)) |tag| {
         if (comptime groupChange(tag) == .layout) {
-            if (!groupEql(tag, previous.group_map, storage.group_map)) return @tagName(tag);
+            if (!sameGroup(tag, &previous, storage)) return @tagName(tag);
         }
     }
     return null;
@@ -2326,56 +2334,217 @@ pub fn inheritsPaintGroup(storage: *const Database.Storage) bool {
     return false;
 }
 
-/// Whether `change` gives no element but `change.node` other computed values, so the
-/// node's descendants keep theirs (`Layout.reuse.markBlocked` need not block them): its
-/// cascaded values differ only in `vertical_edges` (`padding-top` / `-bottom`,
-/// `border-top-width` / `-bottom-width`, `margin-top` / `-bottom`), and no element whose
-/// inheritance parent it is declares one of them `inherit`.
-///
-/// Those properties are not inherited (CSS 2.1 §8.3, §8.4, §8.5.1; CSS Cascade 5 §7.2:
-/// a child takes their initial value, or its own) and no other property's computed
-/// value is derived from them (a border width's from its own style; `em` from the
-/// element's own font). An element takes the node's value only by declaring `inherit`
-/// (§7.3.3), for the property or through `all`, and only an element that inherits from
-/// the node can (`childDeclaresInherit`): one that does not declare it has no value of
-/// the node's to pass on. (The node's layout still changes: its boxes are generated
-/// again, and what of its descendants' layout depends on its box is for
-/// `Layout.reuse.tryReuse` to check.)
-pub fn changesOwnValuesOnly(env: *const Environment, change: *const Change) bool {
+/// What a restyled element's change (`Change`, its new values complete: after
+/// `custom_properties.resolveSubtrees`) can change besides the element: what the host
+/// compares again (CSS Transitions 1 §3: a transition starts only where an element's
+/// before-change and after-change computed values differ) and lays out again
+/// (`Layout.reuse.markBlocked`).
+pub const Reach = enum {
+    /// Other elements may get other computed values (its descendants inherit from it):
+    /// they are compared and laid out again with it.
+    subtree,
+    /// No other element gets other computed values: every group that changed is an
+    /// `ownValuesGroup`, no element that inherits from it declares a property of one of
+    /// them `inherit`, and its computed custom properties give its descendants theirs
+    /// (`custom_properties.sameForOtherElements`). A descendant's layout may still
+    /// depend on what changed in a way `Layout.reuse.tryReuse` does not check (a group
+    /// that is no `ownLayoutGroup`): its descendants are laid out again.
+    own_values,
+    /// As `own_values`, every group that changed is an `ownLayoutGroup`, and the element
+    /// keeps its used width (`keepsInlineSize`): the element is laid out again with its
+    /// ancestors, its descendants' boxes can be taken over.
+    own_layout,
+};
+
+/// What `change` can change besides `change.node` (`Reach`). Its element takes the
+/// changed values of its own; another element takes them only by inheritance (CSS
+/// Cascade 5 §7.2) — of an inherited property, or of any property it declares `inherit`
+/// (§7.3.3), for the property or through `all` — and only an element whose inheritance
+/// parent `change.node` is can (`childDeclaresInherit`): one that does not declare it
+/// has no value of the node's to pass on (it has the initial value, or its own).
+pub fn changeReach(env: *const Environment, change: *const Change) Reach {
+    const previous = change.previous orelse return .subtree;
+    const storage = env.cascade_db.getStorage(change.node) orelse return .subtree;
+    if (!std.meta.eql(previous.all, storage.all)) return .subtree;
+    var changed: GroupSet = .initEmpty();
+    var layout_checked = true;
+    inline for (comptime std.enums.values(zss.values.groups.Tag)) |tag| {
+        if (!sameGroup(tag, &previous, storage)) {
+            if (comptime !ownValuesGroup(tag)) return .subtree;
+            changed.insert(tag);
+            if (comptime !ownLayoutGroup(tag)) layout_checked = false;
+        }
+    }
+    // A custom property inherits (CSS Variables 1 §2), and what var() substitutes in a
+    // descendant follows it (`custom_properties.VarChange` reports those, but a
+    // descendant's own value of it is compared too: `transition-property: --x`).
+    if (!zss.custom_properties.sameForOtherElements(env, change.node, previous.computed_custom, storage.computed_custom)) return .subtree;
+    if (changed.count() != 0 and childDeclaresInherit(env, change.node, changed)) return .subtree;
+    return if (layout_checked and keepsInlineSize(storage, changed)) .own_layout else .own_values;
+}
+
+/// Whether the element of `storage`, restyled with a change of the groups `changed` (each
+/// an `ownLayoutGroup`), keeps its used width, so that none of its descendants gets
+/// another containing block width from the change. A block size, a vertical edge or a
+/// vertical inset sets the inline size only through a preferred aspect ratio (CSS Sizing
+/// 4 §5.1: an `auto` inline size from a definite block size, also of an absolutely
+/// positioned box, CSS Position 3 §4.1); an inset sets the width of an absolutely
+/// positioned or fixed box whose width or width limit is `auto` or a keyword (CSS 2.1
+/// §10.3.7: shrink-to-fit in the space the insets leave, or that space; CSS Sizing 3
+/// §4.2: `stretch` and `fit-content` are sized in the inset-modified containing block),
+/// not one of a length or percentage (it only places it). A `CssWideKeyword` `inherit`
+/// counts as possibly either. (A range under a flex item or an out-of-flow box laid out
+/// in another width than before is laid out again by `Layout/relayout.zig`, whose result
+/// is not in every field the one generation gives: reuse-fresh-probe, s134.)
+fn keepsInlineSize(storage: *const Database.Storage, changed: GroupSet) bool {
+    if (!changed.contains(.vertical_edges) and !changed.contains(.content_height) and !changed.contains(.insets)) return true;
+    const width = storage.getPtr(.content_width);
+    if (width) |w| switch (w.aspect_ratio) {
+        .undeclared, .initial, .unset => {},
+        .inherit => return false,
+        .declared => |ratio| if (ratio.ratio != null) return false,
+    };
+    if (!changed.contains(.insets)) return true;
+    const box_style = storage.getPtr(.box_style) orelse return true;
+    switch (box_style.position) {
+        .undeclared, .initial, .unset => return true,
+        .inherit => {},
+        .declared => |position| if (position != .absolute and position != .fixed) return true,
+    }
+    const w = width orelse return false;
+    switch (w.width) {
+        .undeclared, .initial, .unset, .inherit => return false,
+        .declared => |size| if (size == .auto or size.keyword() != .none) return false,
+    }
+    switch (w.min_width) {
+        .undeclared, .initial, .unset => {},
+        .inherit => return false,
+        .declared => |size| if (size.keyword() != .none) return false,
+    }
+    switch (w.max_width) {
+        .undeclared, .initial, .unset => {},
+        .inherit => return false,
+        .declared => |size| if (size.keyword() != .none) return false,
+    }
+    return true;
+}
+
+/// The value groups (`zss.values.groups.Tag`) as a set.
+pub const GroupSet = std.EnumSet(zss.values.groups.Tag);
+
+/// Whether `change`'s element has other cascaded values in some group, and in no group
+/// outside `allowed` (nor in `all`).
+pub fn changesOnly(env: *const Environment, change: *const Change, allowed: GroupSet) bool {
     const previous = change.previous orelse return false;
     const storage = env.cascade_db.getStorage(change.node) orelse return false;
     if (!std.meta.eql(previous.all, storage.all)) return false;
     var any = false;
     inline for (comptime std.enums.values(zss.values.groups.Tag)) |tag| {
-        if (!groupEql(tag, previous.group_map, storage.group_map)) {
-            if (tag != .vertical_edges) return false;
+        if (!sameGroup(tag, &previous, storage)) {
+            if (!allowed.contains(tag)) return false;
             any = true;
         }
     }
-    return any and !childDeclaresInherit(env, change.node, .vertical_edges);
+    return any;
+}
+
+/// Whether a change of `tag`'s cascaded values on an element can give another element
+/// other computed values only through `inherit` (`changeReach` checks those): the group
+/// is not inherited (CSS Cascade 5 §7.2), and no computed value of another element is
+/// derived from it. `Layout.StyleComputer` reads another element's values only through
+/// inheritance (`InheritedValue`: the inherited groups, `inherit`, `unset` of an
+/// inherited property, `all: inherit`), the root element's `font` (`rem`, the root
+/// metrics of `rex` / `rch` / ...: an inherited group), the parent's `color` (a
+/// `currentcolor` in `color`: inherited) and its box parent's `display`
+/// (`parentBlockifies`: CSS Display 3 §2.7, the children of a flex or grid container are
+/// blockified; `BoxGen` does the same) — so not `box_style`, which holds `display`. A
+/// percentage computes to itself and a font-relative length resolves against the
+/// element's own font (CSS Values 4 §6.1): neither reads an ancestor's box. (`counters`
+/// change the text of other elements' ::before / ::after / ::marker, not their computed
+/// values: `counters.run` compares and reports those texts.)
+pub fn ownValuesGroup(comptime tag: zss.values.groups.Tag) bool {
+    if (comptime tag.inheritanceType() == .inherited) return false;
+    return tag != .box_style;
+}
+
+/// Whether what a descendant's layout can take from a change of `tag` on an element is
+/// checked by `Layout.reuse.tryReuse` for each range of boxes it takes over under the
+/// element (`Reach.own_layout`, with `keepsInlineSize`; the element itself and its
+/// ancestors are laid out again):
+/// - the groups that change no layout (`groupChange` other than `.layout`: colors,
+///   backgrounds, `opacity`, `z-index`, shadows, outlines, masks, text decorations,
+///   `object-*`, `animation-*`, `transition-*`, SVG stops): no box depends on them (the
+///   painter and the hit test order read them from computed values);
+/// - `transform` and `filter`: a transformed or filtered box is the containing block of
+///   its absolutely positioned and fixed descendants (CSS Transforms 1 §2, Filter Effects
+///   1 §5) and nothing else of their layout reads them (Transforms 1 §1: no effect on
+///   the flow). A range that holds a fixed box, or an absolutely positioned box whose
+///   containing block is outside it, is not taken (`selfContainedIfcCount`); the
+///   out-of-flow boxes not taken are generated again against the containing blocks
+///   their ancestors make now;
+/// - the block-axis edges and sizes (`vertical_edges`, `content_height`) and `insets`:
+///   they set the element's height and place (and, through an aspect ratio or as the
+///   insets of an absolutely positioned box, its width: `keepsInlineSize` must hold). A
+///   child's layout takes from that box its containing block's height when definite
+///   (`containing_block`: a range generated in another one is refused, refusal 18),
+///   the margins a `stretch` block size counts as zero (refusal 35), and the margin
+///   collapsing through its edges and the floats of its formatting context, which the
+///   element's own layout decides (it is generated again; `bfc_has_floats`).
+/// Not: the inline-axis edges and sizes (`horizontal_edges`, `content_width`): they set
+/// the width the element's children are laid out in; in normal flow a range at another
+/// width is refused (refusal 33), but under a flex item or an out-of-flow box it is laid
+/// out again by `Layout/relayout.zig`, which gives not every box what generation does
+/// (reuse-fresh-probe, s134: a fixed-width absolutely positioned box does not lay such a
+/// range out again at all; a relayout keeps a last child's margin collapsed through its
+/// parent in the parent's content extent; the longest line of a line box list stays the
+/// one generation measured). Nor `border_styles` (a `none` style zeroes the used width,
+/// and the collapsing border model resolves a table cell's borders with its neighbours',
+/// CSS 2.1 §17.6.2), `border_radii` and `clip_path` (the clip of the descendants' hit
+/// boxes: those of a range taken over are its previous ones, moved), `grid_template`
+/// and `multicol` (they place the children), `generated_content` and `counters`
+/// (generated boxes and text).
+pub fn ownLayoutGroup(comptime tag: zss.values.groups.Tag) bool {
+    return switch (comptime groupChange(tag)) {
+        .layout => switch (tag) {
+            .vertical_edges, .content_height, .insets, .filter => true,
+            else => false,
+        },
+        else => true,
+    };
 }
 
 /// Whether an element that inherits from `node` (CSS Cascade 5 §7.2: its children in
 /// the document — `StyleComputer` inherits through `NodeId.parent` — and the
 /// pseudo-element nodes of its box tree's view: ::marker, ::before, ::after) declares a
-/// property of `tag` `inherit`, itself or through `all: inherit`.
-fn childDeclaresInherit(env: *const Environment, node: Environment.NodeId, comptime tag: zss.values.groups.Tag) bool {
+/// property of a group in `tags` `inherit`, itself or through `all: inherit`.
+pub fn childDeclaresInherit(env: *const Environment, node: Environment.NodeId, tags: GroupSet) bool {
     var child = node.firstChild(env);
     while (child) |c| : (child = c.nextSibling(env)) {
-        if (declaresInherit(env, c, tag)) return true;
+        if (declaresInherit(env, c, tags)) return true;
     }
     var box_child = env.boxFirstChild(node);
     while (box_child) |c| : (box_child = env.boxNextSibling(c)) {
-        if (env.pseudoLink(c) != null and declaresInherit(env, c, tag)) return true;
+        if (env.pseudoLink(c) != null and declaresInherit(env, c, tags)) return true;
     }
     return false;
 }
 
-fn declaresInherit(env: *const Environment, node: Environment.NodeId, comptime tag: zss.values.groups.Tag) bool {
+fn declaresInherit(env: *const Environment, node: Environment.NodeId, tags: GroupSet) bool {
     if (env.getNodeProperty(.category, node) != .element) return false;
     const storage = env.cascade_db.getStorage(node) orelse return false;
     if (storage.all) |all| if (all == .inherit) return true;
-    const value = storage.group_map.getPtrConst(tag) orelse return false;
+    inline for (comptime std.enums.values(zss.values.groups.Tag)) |tag| {
+        if (tags.contains(tag)) {
+            if (groupDeclaresInherit(tag, storage.group_map)) return true;
+            // (An `rtl` element's flow-relative groups as it has them.)
+            if (comptime zss.Declarations.isFlowGroup(tag)) if (storage.rtl_active and groupDeclaresInherit(tag, storage.rtl_map)) return true;
+        }
+    }
+    return false;
+}
+
+fn groupDeclaresInherit(comptime tag: zss.values.groups.Tag, map: Database.Storage.Map) bool {
+    const value = map.getPtrConst(tag) orelse return false;
     const CascadedValues = tag.CascadedValues();
     const values: *const CascadedValues = if (comptime Database.Storage.canFitWithinUsize(CascadedValues))
         @ptrCast(value)
@@ -2389,6 +2558,22 @@ fn declaresInherit(env: *const Environment, node: Environment.NodeId, comptime t
 
 /// Whether `group` has the same cascaded values in the two maps (values
 /// that hold slices compare their pointers: a copy counts as different).
+/// Whether a restyled element (`storage`, with its values before the restyle in
+/// `previous`) has the same cascaded values of `tag` as before: in the group map, and for
+/// a flow-relative group (`Declarations.isFlowGroup`) also as an `rtl` element has them
+/// (`Database.Storage.rtl_map` once a block declares a logical property, else the group
+/// map; CSS Logical 1 §4). One of the two can stay the same where the other changes: a
+/// logical declaration replaced by the physical one it maps to in `ltr` (`inset-inline-start:
+/// 5px` by `left: 5px`) moves an `rtl` element.
+fn sameGroup(comptime tag: zss.values.groups.Tag, previous: *const Change.Previous, storage: *const Database.Storage) bool {
+    if (!groupEql(tag, previous.group_map, storage.group_map)) return false;
+    if (comptime !zss.Declarations.isFlowGroup(tag)) return true;
+    if (!previous.rtl_active and !storage.rtl_active) return true;
+    const before = if (previous.rtl_active) previous.rtl_map else previous.group_map;
+    const after = if (storage.rtl_active) storage.rtl_map else storage.group_map;
+    return groupEql(tag, before, after);
+}
+
 fn groupEql(comptime tag: zss.values.groups.Tag, a: Database.Storage.Map, b: Database.Storage.Map) bool {
     const a_value = a.getPtrConst(tag);
     const b_value = b.getPtrConst(tag);
@@ -2564,6 +2749,9 @@ pub fn restyle(indexes: *const RestyleIndexes, env: *Environment, requested: []c
         if (changed != null) previous = .{
             .group_map = storage.group_map,
             .all = storage.all,
+            .rtl_map = storage.rtl_map,
+            .rtl_active = storage.rtl_active,
+            .computed_custom = storage.computed_custom,
         };
         // The computed custom properties stay until they are resolved again:
         // `custom_properties.resolveSubtrees` compares the new ones with them.

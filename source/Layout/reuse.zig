@@ -16,15 +16,19 @@
 //! The copy is what generating the element again would produce when:
 //! - neither the element, nor a descendant, nor an ancestor's style changed
 //!   (`Incremental.blocked`, from the host's change records) — except an
-//!   ancestor's change that gives no other element other computed values
-//!   (`cascade.changesOwnValuesOnly`: only its vertical edges, which no child
-//!   declares `inherit`): that ancestor's boxes are generated again, and what
-//!   the element's layout takes from it is checked below — the containing block
-//!   (its height changes with a border-box height), the margins a `stretch`
-//!   block size counts as zero, out-of-flow boxes whose containing block it is,
-//!   floats around (its own margins collapse through the parent's top or bottom
-//!   edge in the parent's layout, `flow.offsetChildBlocks`, which places the
-//!   copy anew);
+//!   ancestor's change that gives no other element other computed values and
+//!   whose effect on a descendant's layout is checked here
+//!   (`cascade.changeReach` `.own_layout`: its vertical edges, height, insets,
+//!   transform, filter or paint values, none of which a child declares
+//!   `inherit`, and its width stays, `cascade.keepsInlineSize`): that
+//!   ancestor's boxes are generated again, and what the element's layout takes
+//!   from it is checked below — the containing block (its width; its height
+//!   when definite, which changes with a border-box height), the margins a
+//!   `stretch` block size counts as zero, out-of-flow boxes whose containing
+//!   block it is (a transformed or filtered ancestor is one for fixed boxes
+//!   too: a range with a fixed box is never taken), floats around (its own
+//!   margins collapse through the parent's top or bottom edge in the parent's
+//!   layout, `flow.offsetChildBlocks`, which places the copy anew);
 //! - it is generated in normal flow against the containing block it was last
 //!   laid out in (`containing_block`, which `relayout.relayoutBlock` writes
 //!   too), and no ancestor is a grid or table container, a float or an
@@ -106,6 +110,11 @@ pub const Repaint = struct {
     svg_paint: bool = false,
     /// `text-shadow` changed: it inherits (as `svg_paint`).
     text_shadow: bool = false,
+    /// The change gives no other element other values and what a descendant's layout
+    /// takes from it is checked by `tryReuse` (`cascade.changeReach` `.own_layout`): when
+    /// the element is laid out again (a `transform` change outside
+    /// `Layout.repaintInPlace`), its descendants' boxes can be taken over.
+    own_layout: bool = false,
 };
 
 /// A paint-only change that still needs layout: a table's collapsing border
@@ -367,8 +376,9 @@ pub const State = struct {
 /// their descendants (computed values inherit), and the ancestors of those
 /// and of the `changed` nodes (an element whose children or text changed,
 /// a text node whose data changed, an element restyled with a change that
-/// gives no other element other computed values,
-/// `cascade.changesOwnValuesOnly`). Returns a table indexed by node value.
+/// gives no other element other computed values and whose effect on a
+/// descendant's layout `tryReuse` checks, `cascade.changeReach`
+/// `.own_layout`). Returns a table indexed by node value.
 pub fn markBlocked(env: *const Environment, allocator: Allocator, restyled: []const NodeId, changed: []const NodeId) ![]bool {
     const blocked = try allocator.alloc(bool, env.node_count);
     @memset(blocked, false);
