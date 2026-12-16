@@ -465,6 +465,12 @@ pub const IntrinsicFlags = struct {
         /// The containing block's `direction` is `rtl`: CSS 2.1 §10.3.3 solves the left
         /// margin of an over-constrained block (`solve.inlineMargins`), not the right one.
         cb_rtl: bool = false,
+        /// The block-start / block-end margins that counted as zero in the stretch fit
+        /// of the box's block size when it was generated (CSS Sizing 3 §4.2,
+        /// `flow.inFlowStretchMargins`: its parent had no border or padding at that
+        /// edge). Read only with a `stretch` block size keyword: `reuse.tryReuse`
+        /// compares them with the ones the parent gives now.
+        stretch_margins: [2]bool = .{ false, false },
         /// A range of boxes taken over from the layout before (`Layout/reuse.zig`)
         /// is in this box with the width it was laid out in then, not the one this
         /// box was generated in: `relayout.resizeItem` and `relayout.relayoutBlock`

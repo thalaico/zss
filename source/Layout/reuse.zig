@@ -15,7 +15,16 @@
 //!
 //! The copy is what generating the element again would produce when:
 //! - neither the element, nor a descendant, nor an ancestor's style changed
-//!   (`Incremental.blocked`, from the host's change records);
+//!   (`Incremental.blocked`, from the host's change records) — except an
+//!   ancestor's change that gives no other element other computed values
+//!   (`cascade.changesOwnValuesOnly`: only its vertical edges, which no child
+//!   declares `inherit`): that ancestor's boxes are generated again, and what
+//!   the element's layout takes from it is checked below — the containing block
+//!   (its height changes with a border-box height), the margins a `stretch`
+//!   block size counts as zero, out-of-flow boxes whose containing block it is,
+//!   floats around (its own margins collapse through the parent's top or bottom
+//!   edge in the parent's layout, `flow.offsetChildBlocks`, which places the
+//!   copy anew);
 //! - it is generated in normal flow against the containing block it was last
 //!   laid out in (`containing_block`, which `relayout.relayoutBlock` writes
 //!   too), and no ancestor is a grid or table container, a float or an
@@ -357,7 +366,9 @@ pub const State = struct {
 /// previous layout, for `Incremental.blocked`: `restyled` elements and
 /// their descendants (computed values inherit), and the ancestors of those
 /// and of the `changed` nodes (an element whose children or text changed,
-/// a text node whose data changed). Returns a table indexed by node value.
+/// a text node whose data changed, an element restyled with a change that
+/// gives no other element other computed values,
+/// `cascade.changesOwnValuesOnly`). Returns a table indexed by node value.
 pub fn markBlocked(env: *const Environment, allocator: Allocator, restyled: []const NodeId, changed: []const NodeId) ![]bool {
     const blocked = try allocator.alloc(bool, env.node_count);
     @memset(blocked, false);
@@ -521,6 +532,19 @@ pub fn tryReuse(box_gen: *BoxGen, node: NodeId, box_style: BoxTree.BoxStyle) !bo
     // width); anywhere else the containing block changed.
     const at_other_width = old_cb[0] != cb.width;
     if (at_other_width and !under_flex) return refuse(33);
+    // A `stretch` block size in a definite containing block height counts the root's
+    // block margins as zero where its parent has no border or padding at that edge (CSS
+    // Sizing 3 §4.2, `flow.inFlowStretchMargins`): a parent whose vertical edges changed
+    // (its own restyle: its children are not blocked, `markBlocked`) gives the root
+    // another size in a containing block of the same height. (Without such a keyword the
+    // margins are not read: the copy gets the ones generation would record, below.)
+    const stretch_margins = @import("flow.zig").inFlowStretchMargins(box_gen);
+    if (cb.height != null) {
+        const flags = old_view.items(.intrinsic)[ref.index];
+        if (flags.height_keyword == .stretch or flags.min_height_keyword == .stretch or flags.max_height_keyword == .stretch) {
+            if (flags.stretch_margins[0] != stretch_margins.start or flags.stretch_margins[1] != stretch_margins.end) return refuse(35);
+        }
+    }
 
     // No floats in its block formatting context (that of the nearest BFC
     // root among its ancestors, as `BoxGen.markFloat` finds it), nor in the
@@ -583,6 +607,7 @@ pub fn tryReuse(box_gen: *BoxGen, node: NodeId, box_style: BoxTree.BoxStyle) !bo
         @memcpy(new_view.items(field)[start..][0..skip], old_view.items(field)[ref.index..][0..skip]);
     }
     const delta: i32 = @as(i32, @intCast(start)) - @as(i32, ref.index);
+    new_view.items(.intrinsic)[start].stretch_margins = .{ stretch_margins.start, stretch_margins.end };
     try state.ranges.append(layout.allocator, .{ .root = node, .block = .{ .subtree = new_subtree.id, .index = @intCast(start) }, .laid_out_width = old_cb[0] });
     if (at_other_width) {
         // The root was laid out in the width a flex item or an out-of-flow box had in

@@ -2326,6 +2326,67 @@ pub fn inheritsPaintGroup(storage: *const Database.Storage) bool {
     return false;
 }
 
+/// Whether `change` gives no element but `change.node` other computed values, so the
+/// node's descendants keep theirs (`Layout.reuse.markBlocked` need not block them): its
+/// cascaded values differ only in `vertical_edges` (`padding-top` / `-bottom`,
+/// `border-top-width` / `-bottom-width`, `margin-top` / `-bottom`), and no element whose
+/// inheritance parent it is declares one of them `inherit`.
+///
+/// Those properties are not inherited (CSS 2.1 §8.3, §8.4, §8.5.1; CSS Cascade 5 §7.2:
+/// a child takes their initial value, or its own) and no other property's computed
+/// value is derived from them (a border width's from its own style; `em` from the
+/// element's own font). An element takes the node's value only by declaring `inherit`
+/// (§7.3.3), for the property or through `all`, and only an element that inherits from
+/// the node can (`childDeclaresInherit`): one that does not declare it has no value of
+/// the node's to pass on. (The node's layout still changes: its boxes are generated
+/// again, and what of its descendants' layout depends on its box is for
+/// `Layout.reuse.tryReuse` to check.)
+pub fn changesOwnValuesOnly(env: *const Environment, change: *const Change) bool {
+    const previous = change.previous orelse return false;
+    const storage = env.cascade_db.getStorage(change.node) orelse return false;
+    if (!std.meta.eql(previous.all, storage.all)) return false;
+    var any = false;
+    inline for (comptime std.enums.values(zss.values.groups.Tag)) |tag| {
+        if (!groupEql(tag, previous.group_map, storage.group_map)) {
+            if (tag != .vertical_edges) return false;
+            any = true;
+        }
+    }
+    return any and !childDeclaresInherit(env, change.node, .vertical_edges);
+}
+
+/// Whether an element that inherits from `node` (CSS Cascade 5 §7.2: its children in
+/// the document — `StyleComputer` inherits through `NodeId.parent` — and the
+/// pseudo-element nodes of its box tree's view: ::marker, ::before, ::after) declares a
+/// property of `tag` `inherit`, itself or through `all: inherit`.
+fn childDeclaresInherit(env: *const Environment, node: Environment.NodeId, comptime tag: zss.values.groups.Tag) bool {
+    var child = node.firstChild(env);
+    while (child) |c| : (child = c.nextSibling(env)) {
+        if (declaresInherit(env, c, tag)) return true;
+    }
+    var box_child = env.boxFirstChild(node);
+    while (box_child) |c| : (box_child = env.boxNextSibling(c)) {
+        if (env.pseudoLink(c) != null and declaresInherit(env, c, tag)) return true;
+    }
+    return false;
+}
+
+fn declaresInherit(env: *const Environment, node: Environment.NodeId, comptime tag: zss.values.groups.Tag) bool {
+    if (env.getNodeProperty(.category, node) != .element) return false;
+    const storage = env.cascade_db.getStorage(node) orelse return false;
+    if (storage.all) |all| if (all == .inherit) return true;
+    const value = storage.group_map.getPtrConst(tag) orelse return false;
+    const CascadedValues = tag.CascadedValues();
+    const values: *const CascadedValues = if (comptime Database.Storage.canFitWithinUsize(CascadedValues))
+        @ptrCast(value)
+    else
+        @ptrFromInt(value.*);
+    inline for (std.meta.fields(CascadedValues)) |field| {
+        if (@field(values, field.name) == .inherit) return true;
+    }
+    return false;
+}
+
 /// Whether `group` has the same cascaded values in the two maps (values
 /// that hold slices compare their pointers: a copy counts as different).
 fn groupEql(comptime tag: zss.values.groups.Tag, a: Database.Storage.Map, b: Database.Storage.Map) bool {

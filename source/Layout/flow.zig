@@ -87,25 +87,10 @@ fn blockElementIn(box_gen: *BoxGen, node: NodeId, inner_block: BoxStyle.InnerBlo
             const parent_is_grid = position != .absolute and position != .fixed and
                 (if (box_gen.stacks.block_info.top) |parent_info| parent_info.is_grid_container else false);
             const containing_height: ?Unit = if (parent_is_grid) null else containing_block_size.height;
-            // CSS Sizing 3 §4.2, an in-flow block-level box whose containing block
-            // has no border or padding at a block edge and is no independent
-            // formatting context: its margin at that edge counts as zero in the
-            // stretch fit of its block size (it would collapse with the parent's).
-            const stretch_margins: StretchMargins = blk: {
-                if (position == .absolute or position == .fixed or parent_is_flex_or_grid or box_style_specified.float != .none) break :blk .{};
-                const stack = &box_gen.stacks.block_info;
-                const parent = stack.top orelse break :blk .{};
-                const grandparent: ?*const BoxGen.BlockInfo = if (stack.rest.items.len > 0) &stack.rest.items[stack.rest.items.len - 1] else null;
-                // (The root element and a flex or grid item are formatting context roots.)
-                const independent = parent.is_bfc or parent.out_of_flow or parent.float_side != .none or
-                    parent.is_flex_container or parent.is_grid_container or parent.table_role != .none or parent.inline_level or
-                    stack.rest.items.len <= 1 or (if (grandparent) |g| g.is_flex_container or g.is_grid_container else true);
-                if (independent) break :blk .{};
-                break :blk .{
-                    .start = parent.sizes.border_block_start == 0 and parent.sizes.padding_block_start == 0,
-                    .end = parent.sizes.border_block_end == 0 and parent.sizes.padding_block_end == 0,
-                };
-            };
+            const stretch_margins: StretchMargins = if (position == .absolute or position == .fixed or parent_is_flex_or_grid or box_style_specified.float != .none)
+                .{}
+            else
+                inFlowStretchMargins(box_gen);
             // CSS 2.1 §10.3.3: the containing block's direction (an in-flow block's is its
             // parent's).
             const cb_rtl = if (box_gen.stacks.block_info.top) |parent| parent.direction == .rtl else false;
@@ -666,6 +651,28 @@ fn hasPercentEdges(specified: BlockComputedSizes) bool {
 /// The block margins that count as zero in a stretch fit (CSS Sizing 3 §4.2).
 pub const StretchMargins = struct { start: bool = false, end: bool = false };
 
+/// CSS Sizing 3 §4.2, an in-flow block-level box (not a float, not absolutely
+/// positioned, not a flex or grid item) about to be generated in the block on top of
+/// box generation's stack: where that containing block has no border or padding at a
+/// block edge and is no independent formatting context, the box's margin at that edge
+/// counts as zero in the stretch fit of its block size (it would collapse with the
+/// parent's). Kept on the box (`IntrinsicFlags.stretch_margins`): a box taken over
+/// from the layout before (`reuse.tryReuse`) was sized with the margins of then.
+pub fn inFlowStretchMargins(box_gen: *const BoxGen) StretchMargins {
+    const stack = &box_gen.stacks.block_info;
+    const parent = stack.top orelse return .{};
+    const grandparent: ?*const BoxGen.BlockInfo = if (stack.rest.items.len > 0) &stack.rest.items[stack.rest.items.len - 1] else null;
+    // (The root element and a flex or grid item are formatting context roots.)
+    const independent = parent.is_bfc or parent.out_of_flow or parent.float_side != .none or
+        parent.is_flex_container or parent.is_grid_container or parent.table_role != .none or parent.inline_level or
+        stack.rest.items.len <= 1 or (if (grandparent) |g| g.is_flex_container or g.is_grid_container else true);
+    if (independent) return .{};
+    return .{
+        .start = parent.sizes.border_block_start == 0 and parent.sizes.padding_block_start == 0,
+        .end = parent.sizes.border_block_end == 0 and parent.sizes.padding_block_end == 0,
+    };
+}
+
 pub fn solveAllSizes(
     computer: *StyleComputer,
     position: BoxTree.BoxStyle.Position,
@@ -715,6 +722,7 @@ pub fn solveAllSizesIn(
     sizes.intrinsic = intrinsicFlags(computer.env, specified_sizes);
     sizes.intrinsic.percent_edges = hasPercentEdges(specified_sizes);
     sizes.intrinsic.cb_rtl = cb_rtl;
+    sizes.intrinsic.stretch_margins = .{ stretch_margins.start, stretch_margins.end };
     setContainment(computer, &sizes.intrinsic);
     setContentAlignment(computer, &sizes.intrinsic);
     sizes.percent_width = percentWidth(computer.env, specified_sizes);
