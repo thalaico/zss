@@ -1311,7 +1311,18 @@ fn addTextByFace(layout: *Layout, ifc: *Ifc, box: Ifc.Size, text: []const u8, fo
     while (i < text.len) {
         const len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
         const end = @min(text.len, i + len);
-        const cp: u21 = std.unicode.utf8Decode(text[i..end]) catch std.unicode.replacement_character;
+        // White space is matched as a space (CSS Text 3 §4.1.1, Phase I: a collapsible tab
+        // or segment break becomes a space, CR is treated as a space; a preserved tab is a
+        // shift by the space advance of its face, `ifcAddText`; Blink's
+        // `Character::TreatAsSpace`). Matching U+0009 / U+000A / U+000D as themselves found
+        // no face with them in its character map before a face whose range declares them —
+        // Google Fonts' "symbols" subset (U+0001-000C): fetched and drawn for a line feed.
+        // The text keeps its characters: `ifcAddText` does the white space processing.
+        const raw: u21 = std.unicode.utf8Decode(text[i..end]) catch std.unicode.replacement_character;
+        const cp: u21 = switch (raw) {
+            '\t', '\n', '\r' => ' ',
+            else => raw,
+        };
         const next = if (cp >= 0x80) nextCodePoint(text, end) else 0;
         const choice: Fonts.Choice = if (current != null and followsPrevious(cp))
             current.?
