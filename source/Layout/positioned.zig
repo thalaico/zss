@@ -203,8 +203,10 @@ fn place(
     if (flags.width.keyword() != .none) {
         // Sized above.
     } else if (flags.width == .fixed) {
-        // A specified width within limits that follow the space.
-        if (flags.inlineLimitsVary() and flags.specified_inline_size >= 0) {
+        // A specified width within limits that follow the space, or content
+        // laid out at another width that a reuse left in the box
+        // (`content_width_stale`: `resizeItem` lays it out again).
+        if (flags.specified_inline_size >= 0 and (flags.inlineLimitsVary() or flags.content_width_stale)) {
             const bo_w = view.items(.box_offsets)[index];
             relayout.resizeItem(layout, view, subtree_id, index, relayout.clampBorderInlineSize(view, index, flags.specified_inline_size +| (bo_w.border_size.w -| bo_w.content_size.w)));
         }

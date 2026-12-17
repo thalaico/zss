@@ -390,6 +390,9 @@ fn relayoutIfc(layout: *Layout, subtree: Subtree.View, subtree_id: Subtree.Id, i
     if (subtree.items(.box_offsets)[index].content_size.w != width) inline_layout.resizeInlineBlocks(layout, subtree, subtree_id, ifc, width);
     ifc.line_boxes.clearRetainingCapacity();
     const result = inline_layout.splitIntoLineBoxes(layout, subtree, ifc, width, null) catch return;
+    // The longest line box (what intrinsic widths and shrink-to-fit read), as at
+    // generation (`inline.zig`).
+    ifc.longest_line_box_length = result.longest_line_box_length;
     // CSS 2.1 §9.2.2.1: an IFC with no visible content (inter-element white
     // space) contributes no height — the same rule inline.endMode applies at
     // generation.
@@ -539,14 +542,19 @@ fn relayoutContentAuto(layout: *Layout, subtree: Subtree.View, subtree_id: Subtr
     const end_edges = bo.border_size.h -| bo.content_pos.y -| bo.content_size.h;
     const auto_height = @max(flow.autoHeight(bfc_root, height_auto, end_edges, result), marker_floor);
     contentLaidOut(subtree, index, auto_height);
-    flow.setContentExtent(subtree, index, auto_height);
-    if (!height_auto) return;
-    // The last child's bottom margin collapses with this block's (§8.3.1).
+    if (!height_auto) {
+        flow.setContentExtent(subtree, index, auto_height);
+        return;
+    }
+    // The last child's bottom margin collapses with this block's (§8.3.1): it is
+    // not part of the content, and neither for content alignment.
     if (marker_floor == 0 and flow.collapsesBottomMargin(bfc_root, subtree.items(.intrinsic)[index].ratio.none(), end_edges, result, subtree.items(.min_block_size)[index], subtree.items(.max_block_size)[index])) {
         setContentHeight(subtree, index, result.content_end);
+        flow.setContentExtent(subtree, index, result.content_end);
         subtree.items(.margins)[index].bottom = result.trailing.with(subtree.items(.block_margins)[index][1]).sum();
         return;
     }
+    flow.setContentExtent(subtree, index, auto_height);
     setAutoHeight(subtree, index, auto_height);
 }
 
