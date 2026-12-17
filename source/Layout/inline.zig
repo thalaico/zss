@@ -1342,7 +1342,7 @@ fn addTextByFace(layout: *Layout, ifc: *Ifc, box: Ifc.Size, text: []const u8, fo
 }
 
 fn sameFace(a: Fonts.Choice, b: Fonts.Choice) bool {
-    return a.hb_font == b.hb_font and a.wght == b.wght and std.meta.eql(a.pending, b.pending);
+    return a.hb_font == b.hb_font and a.wght == b.wght and a.pending_mask == b.pending_mask and std.meta.eql(a.pending, b.pending);
 }
 
 /// A character that belongs with the character before it (a mark, a format control).
@@ -1696,6 +1696,7 @@ fn addFaceRun(layout: *Layout, ifc: *Ifc, box: Ifc.Size, primary_face: ?Fonts.FT
     if (glyph_end == glyph_start) return;
     const pending_family: zss.values.types.FontFamilyPending = if (choice.pending) |p| @enumFromInt(p.family) else .none;
     const pending_face: u16 = if (choice.pending) |p| p.face else 0;
+    const pending_mask = choice.pending_mask;
     const runs = &ifc.font_runs;
     if (runs.items.len > 0) {
         const last = &runs.items[runs.items.len - 1];
@@ -1708,6 +1709,7 @@ fn addFaceRun(layout: *Layout, ifc: *Ifc, box: Ifc.Size, primary_face: ?Fonts.FT
             last.font_size == size and
             last.pending_family == pending_family and
             last.pending_face == pending_face and
+            last.pending_mask == pending_mask and
             last.glyph_end == glyph_start)
         {
             last.glyph_end = glyph_end;
@@ -1727,6 +1729,7 @@ fn addFaceRun(layout: *Layout, ifc: *Ifc, box: Ifc.Size, primary_face: ?Fonts.FT
         .variation = variation,
         .pending_family = pending_family,
         .pending_face = pending_face,
+        .pending_mask = pending_mask,
     });
 }
 

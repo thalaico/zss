@@ -1044,6 +1044,10 @@ pub const InlineFormattingContext = struct {
         /// block period, by the host's choice.
         pending_family: values.types.FontFamilyPending = .none,
         pending_face: u16 = 0,
+        /// Every custom family whose face was skipped for this run's text
+        /// (`Fonts.Choice.pending_mask`): a face of any of them arriving changes
+        /// the matching, so the run is laid out again.
+        pending_mask: u32 = 0,
     };
 
     pub const Size = u16;

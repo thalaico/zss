@@ -871,6 +871,10 @@ pub const Choice = struct {
     /// (CSS Fonts 4 §4.4): its family and id. The text is drawn with the chosen face
     /// meanwhile, and not at all during the face's block period.
     pending: ?Pending = null,
+    /// Every custom family of the chain that had a face skipped for this character,
+    /// as a bit per family slot (`pending` keeps only the first): the text must be
+    /// laid out again when any of those faces arrives, not only the first one's.
+    pending_mask: u32 = 0,
     /// The `wght` axis value to shape and draw with (a variable face); 0: none set.
     wght: f32 = 0,
     /// The family of the font chain the face is of, a custom index (an @font-face or an
@@ -993,6 +997,7 @@ pub fn hasGlyph(font: *hb.hb_font_t, cp: u21) bool {
 /// Null only if `primary` has no font either.
 pub fn faceFor(fonts: *const Fonts, chain: []const types.FontFamily, primary: Handle, weight: types.FontWeight, style: types.FontStyle, cp: u21, next: u21) ?Choice {
     var pending: ?Choice.Pending = null;
+    var pending_mask: u32 = 0;
     for (chain) |family| {
         if (family == .custom) {
             if (fonts.compositeFor(family.custom, weight, style)) |faces| {
@@ -1000,6 +1005,7 @@ pub fn faceFor(fonts: *const Fonts, chain: []const types.FontFamily, primary: Ha
                     if (sub.failed or !sub.inRange(cp)) continue;
                     const hb_font = sub.hb_font orelse {
                         if (pending == null) pending = .{ .family = family.custom, .face = sub.id };
+                        if (family.custom < 32) pending_mask |= @as(u32, 1) << @intCast(family.custom);
                         continue;
                     };
                     if (!hasGlyph(hb_font, cp) or !servesSequence(hb_font, cp, next)) continue;
@@ -1007,7 +1013,7 @@ pub fn faceFor(fonts: *const Fonts, chain: []const types.FontFamily, primary: Ha
                     // descriptor's range, on its `wght` axis (Blink: the selection request's
                     // weight clamped to the face's capabilities).
                     const wght: f32 = if (sub.wght_axis) std.math.clamp(@as(f32, @floatFromInt(@intFromEnum(weight))), sub.weight_min, sub.weight_max) else 0;
-                    return .{ .hb_font = hb_font, .ft_face = sub.ft_face.?, .pending = pending, .wght = wght, .family = family.custom, .features = sub.features };
+                    return .{ .hb_font = hb_font, .ft_face = sub.ft_face.?, .pending = pending, .pending_mask = pending_mask, .wght = wght, .family = family.custom, .features = sub.features };
                 }
                 continue;
             }
@@ -1015,12 +1021,12 @@ pub fn faceFor(fonts: *const Fonts, chain: []const types.FontFamily, primary: Ha
         const entry = fonts.entryFor(familyToHandle(family)) orelse continue;
         const v = fonts.variantOf(entry, familyToHandle(family), weight, style);
         if (!hasGlyph(v.hb_font, cp) or !servesSequence(v.hb_font, cp, next)) continue;
-        return .{ .hb_font = v.hb_font, .ft_face = v.ft_face, .pending = pending, .family = if (family == .custom) family.custom else null };
+        return .{ .hb_font = v.hb_font, .ft_face = v.ft_face, .pending = pending, .pending_mask = pending_mask, .family = if (family == .custom) family.custom else null };
     }
-    if (fonts.systemFallbackFor(chain, weight, style, cp, emojiPresentation(cp, next))) |v| return .{ .hb_font = v.hb_font, .ft_face = v.ft_face, .pending = pending };
+    if (fonts.systemFallbackFor(chain, weight, style, cp, emojiPresentation(cp, next))) |v| return .{ .hb_font = v.hb_font, .ft_face = v.ft_face, .pending = pending, .pending_mask = pending_mask };
     const entry = fonts.entryFor(primary) orelse return null;
     const v = fonts.variantOf(entry, primary, weight, style);
-    return .{ .hb_font = v.hb_font, .ft_face = v.ft_face, .pending = pending };
+    return .{ .hb_font = v.hb_font, .ft_face = v.ft_face, .pending = pending, .pending_mask = pending_mask };
 }
 
 /// Whether `font`'s GSUB table has the feature `tag` for `script`'s OpenType script (or
