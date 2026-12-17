@@ -728,6 +728,13 @@ pub fn restyleInPlace(
             var up = node.parent(env);
             while (up) |u| : (up = u.parent(env)) depth += 1;
             try starts.append(allocator, .{ .node = node, .depth = depth });
+            // Its ::before / ::after nodes: the cascade reports a pseudo-element's
+            // change as its element's (the Change list holds the element), so their
+            // entry may have changed although the element's own did not - and then
+            // `childrenTakeChange` below does not reach them.
+            inline for (.{ .before, .after }) |pseudo| {
+                if (env.pseudoElementNode(node, pseudo)) |pn| try starts.append(allocator, .{ .node = pn, .depth = depth + 1 });
+            }
         }
         std.mem.sort(@TypeOf(starts.items[0]), starts.items, {}, struct {
             fn lessThan(_: void, a: @TypeOf(starts.items[0]), b: @TypeOf(starts.items[0])) bool {
