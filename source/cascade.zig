@@ -152,6 +152,15 @@ pub const Database = struct {
     /// Computed custom properties and substituted values
     /// (`zss.custom_properties`).
     custom_arena: std.heap.ArenaAllocator.State = .{},
+    /// Every computed custom property map ever made (`zss.custom_properties`):
+    /// their tables are the database's allocator's, not the arena's, so the sweep
+    /// can free the ones no storage references any more.
+    computed_maps: std.ArrayListUnmanaged(*anyopaque) = .empty,
+    /// Maps left by the last sweep (the sweep runs when the registry holds
+    /// more than twice as many), and table bytes it freed / left.
+    maps_live: usize = 0,
+    map_bytes_freed: usize = 0,
+    map_bytes_live: usize = 0,
 
     pub const PseudoKey = struct {
         node: Environment.NodeId,
@@ -191,6 +200,7 @@ pub const Database = struct {
         allocator.free(db.node_storage);
         db.node_storage = &.{};
         db.pseudo_map.deinit(allocator);
+        zss.custom_properties.freeMaps(db, allocator);
 
         var arena = db.arena.promote(allocator);
         defer db.arena = arena.state;
@@ -2656,6 +2666,9 @@ pub const RestyleIndexes = struct {
 /// cascaded values may differ from before: their applied declaration
 /// blocks changed, or they have or had ::before / ::after values.
 pub fn restyle(indexes: *const RestyleIndexes, env: *Environment, requested: []const Environment.NodeId, temp_allocator: Allocator, changed: ?*std.ArrayListUnmanaged(Change)) !void {
+    // The computed custom property maps no storage references any more: freed
+    // before this restyle replaces more (`zss.custom_properties.sweepMaps`).
+    try zss.custom_properties.sweepMaps(&env.cascade_db, env.allocator, temp_allocator);
     var ctx = RunContext{ .arena = .init(temp_allocator) };
     defer ctx.arena.deinit();
     const allocator = ctx.arena.allocator();

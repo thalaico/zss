@@ -52,6 +52,10 @@ const TokenLocation = std.meta.Tag(zss.syntax.SourceCode.Location);
 
 pub const Map = std.StringHashMapUnmanaged([]const u8);
 
+/// A map slot: the key, the value and a metadata byte (the table's metadata
+/// array is counted apart; `std.hash_map` keeps no public slot type).
+pub const map_slot_bytes = 2 * @sizeOf([]const u8) + 1;
+
 /// An element that `resolveSubtrees` resolved again without a restyle of its own
 /// (a descendant of an element whose computed custom properties changed, or a
 /// restyled element that kept its declarations) whose var() now substitute other
@@ -294,6 +298,52 @@ fn resolveSubtree(resolver: *Resolver, root: NodeId, root_parent_map: ?*const Ma
     }
 }
 
+    /// Frees the computed maps no storage references any more: marks every map a
+    /// storage slot holds (the maps of a parent are held by its descendants' slots
+    /// too, and a map's table is never read through another), frees the rest. Runs
+    /// between resolves (`cascade.restyle`), when no `Change` list, resolver or
+    /// cached parent map holds one. The values of the maps stay in the arena.
+    pub fn sweepMaps(db: *zss.cascade.Database, allocator: Allocator, temp: Allocator) !void {
+        if (db.computed_maps.items.len <= 2 * db.maps_live) return;
+        var marked: std.AutoHashMapUnmanaged(usize, void) = .empty;
+        for (db.node_storage) |*s| if (s.computed_custom) |m| try marked.put(temp, @intFromPtr(m), {});
+        var it = db.pseudo_map.valueIterator();
+        while (it.next()) |s| if (s.computed_custom) |m| try marked.put(temp, @intFromPtr(m), {});
+        var live: usize = 0;
+        var kept: usize = 0;
+        var i: usize = 0;
+        while (i < db.computed_maps.items.len) {
+            const map: *Map = @ptrCast(@alignCast(db.computed_maps.items[i]));
+            const bytes = @sizeOf(Map) + map.capacity() * map_slot_bytes;
+            if (marked.contains(@intFromPtr(map))) {
+                live += bytes;
+                kept += 1;
+                i += 1;
+            } else {
+                db.map_bytes_freed += bytes;
+                map.deinit(allocator);
+                allocator.destroy(map);
+                _ = db.computed_maps.swapRemove(i);
+            }
+        }
+        db.map_bytes_live = live;
+        db.maps_live = kept;
+    }
+
+    /// Frees every computed map (the database is going away).
+    pub fn freeMaps(db: *zss.cascade.Database, allocator: Allocator) void {
+        for (db.computed_maps.items) |p| {
+            const map: *Map = @ptrCast(@alignCast(p));
+            map.deinit(allocator);
+            allocator.destroy(map);
+        }
+        db.computed_maps.deinit(allocator);
+        db.computed_maps = .empty;
+        db.map_bytes_freed = 0;
+        db.map_bytes_live = 0;
+        db.maps_live = 0;
+    }
+
 const Resolver = struct {
     env: *Environment,
     /// Computed custom property maps and substituted strings (they live as
@@ -403,8 +453,9 @@ const Resolver = struct {
                 }
                 if (same) break :blk p;
             }
-            const allocator = r.arena.allocator();
+            const allocator = r.env.allocator;
             const map = try allocator.create(Map);
+            try registerMap(r, map);
             map.* = .empty;
             if (parent_map) |p| {
                 var it = p.iterator();
@@ -421,6 +472,13 @@ const Resolver = struct {
         return result;
     }
 
+    /// A new computed map is the database's (`Database.computed_maps`), not the
+    /// arena's: the sweep frees the ones no storage references any more. Its
+    /// values (slices) stay in the arena.
+    fn registerMap(r: *Resolver, map: *Map) !void {
+        try r.env.cascade_db.computed_maps.append(r.env.allocator, @ptrCast(map));
+    }
+
     /// Resolve one element's (or pseudo-element's) custom properties and pending
     /// declarations. `font_parent` is the element its font is inherited from.
     fn element(r: *Resolver, storage: *Storage, parent_map: ?*const Map, font_parent: ?NodeId) !?*const Map {
@@ -431,8 +489,9 @@ const Resolver = struct {
         @memset(done, false);
         var el: ElementState = .{ .storage = storage, .font_parent = font_parent, .pending_done = done };
         const map: ?*const Map = if (storage.custom_properties.count() == 0) base else blk: {
-            const allocator = r.arena.allocator();
+            const allocator = r.env.allocator;
             const computed = try allocator.create(Map);
+            try registerMap(r, computed);
             computed.* = .empty;
             if (base) |p| {
                 var it = p.iterator();
