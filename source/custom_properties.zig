@@ -97,7 +97,7 @@ pub fn valueOf(env: *const Environment, node: NodeId, name: []const u8, inherit_
 
 pub fn resolve(env: *Environment) !void {
     const root = env.root_node orelse return;
-    var resolver: Resolver = .{ .env = env, .arena = env.cascade_db.custom_arena.promote(env.allocator) };
+    var resolver: Resolver = .{ .env = env, .arena = env.cascade_db.custom_arena.promote(env.allocator), .scratch = .init(env.allocator) };
     defer resolver.deinit();
     try resolveSubtree(&resolver, root, null);
 }
@@ -113,7 +113,7 @@ pub fn resolve(env: *Environment) !void {
 /// was resolved again is covered by that. An element whose var() substitute other
 /// text than they did goes to `report` (`VarChange`).
 pub fn resolveSubtrees(env: *Environment, roots: []const NodeId, report: ?Report) !void {
-    var resolver: Resolver = .{ .env = env, .arena = env.cascade_db.custom_arena.promote(env.allocator), .report = report };
+    var resolver: Resolver = .{ .env = env, .arena = env.cascade_db.custom_arena.promote(env.allocator), .scratch = .init(env.allocator), .report = report };
     defer resolver.deinit();
     // Ancestors first: a root's parent is resolved before it.
     const Entry = struct { node: NodeId, depth: u32 };
@@ -349,6 +349,12 @@ const Resolver = struct {
     /// Computed custom property maps and substituted strings (they live as
     /// long as the cascade database's values reference them).
     arena: std.heap.ArenaAllocator,
+    /// The substituted text of the pending declarations, which nothing keeps
+    /// (`PendingValue.Resolved` holds the block): dropped with the resolver.
+    scratch: std.heap.ArenaAllocator,
+    /// Whether what is substituted now goes to `scratch` (resolving pending
+    /// declarations) instead of `arena` (computed custom property values).
+    scratch_output: bool = false,
     /// `inheritedMap` per parent map (by address; 0 for none).
     inherited_maps: std.AutoHashMapUnmanaged(usize, ?*const Map) = .empty,
     /// Computed font sizes of elements, for font-relative registered values.
@@ -405,13 +411,14 @@ const Resolver = struct {
         // Read once: applying the block can append to the list `pending` is in.
         const property = pending.property;
         const mask = pending.mask;
-        const now: Storage.PendingValue.Resolved = if (text) |t| .{ .text = t } else .invalid;
-        if (pending.resolved != .none and !pending.resolved.eql(now)) r.noteVarChange(property, pending.text);
-        pending.resolved = now;
         const env = r.env;
         const db = &env.cascade_db;
         const setFields = if (rtl) Storage.setFieldsRtl else Storage.setFields;
+        // The block is what is kept: the text it came from is scratch.
         const block = if (text) |t| try r.parse(property, t) else null;
+        const now: Storage.PendingValue.Resolved = if (block) |b| .{ .block = b } else .invalid;
+        if (pending.resolved != .none and !pending.resolved.eql(now)) r.noteVarChange(property, pending.text);
+        pending.resolved = now;
         if (block) |b| {
             try setFields(storage, db, env.allocator, property, mask, .undeclared, false);
             if (rtl)
@@ -429,6 +436,7 @@ const Resolver = struct {
         // The maps and strings stay referenced by the storages: the cascade
         // database owns them.
         r.env.cascade_db.custom_arena = r.arena.state;
+        r.scratch.deinit();
         r.inherited_maps.deinit(r.env.allocator);
         r.font_facts.deinit(r.env.allocator);
     }
@@ -519,6 +527,9 @@ const Resolver = struct {
         // declaration can append to the list (a substituted block with
         // pending declarations of its own) and its buffer may move.
         const pending_count = storage.pending.items.len;
+        // Their substituted text is kept by nothing (the block is): scratch.
+        r.scratch_output = true;
+        defer r.scratch_output = false;
         for (0..pending_count) |i| {
             if (done[i]) continue;
             const text = try r.substitute(storage.pending.items[i].text, .{ .computed = map });
@@ -616,7 +627,7 @@ const Resolver = struct {
         if (registration.syntax.universal) return text;
         var request: FontRequest = .{ .r = r, .own = own };
         var ctx: registered.Context = .{
-            .arena = r.arena.allocator(),
+            .arena = r.outputAllocator(),
             .gpa = env.allocator,
             .env = env,
             .viewport_width_px = @floatFromInt(env.viewport_width_px),
@@ -737,12 +748,18 @@ const Resolver = struct {
         }
     };
 
+    /// Where substituted text and computed registered values go: the scratch
+    /// arena while resolving pending declarations, else the database's arena.
+    fn outputAllocator(r: *Resolver) Allocator {
+        return if (r.scratch_output) r.scratch.allocator() else r.arena.allocator();
+    }
+
     /// CSS Variables 1 §3.1: replace each var(--name [, fallback]) in
     /// `text` by the value of --name, or by its substituted fallback; null
     /// if a reference has neither.
     fn substitute(r: *Resolver, text: []const u8, lookup: Lookup) error{OutOfMemory}!?[]const u8 {
         if (std.ascii.indexOfIgnoreCase(text, "var(") == null) return text;
-        const allocator = r.arena.allocator();
+        const allocator = r.outputAllocator();
         var out: std.ArrayListUnmanaged(u8) = .empty;
         var i: usize = 0;
         while (i < text.len) {

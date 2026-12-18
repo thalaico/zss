@@ -364,10 +364,12 @@ pub const Database = struct {
             property: zss.property.Property,
             text: []const u8,
             mask: u32,
-            /// What `zss.custom_properties` substituted for `text` the last time it
-            /// resolved this declaration (in its arena): a later resolve that
-            /// substitutes the same text gives the same cascaded values, and one
-            /// that does not is reported (`custom_properties.VarChange`).
+            /// The declaration block `zss.custom_properties` parsed `text` into
+            /// the last time it resolved this declaration: a later resolve that
+            /// gives the same block gives the same cascaded values, and one
+            /// that does not is reported (`custom_properties.VarChange`). The
+            /// block is interned by property and text (`substituted_blocks`),
+            /// so equal blocks are equal texts.
             resolved: Resolved = .none,
 
             pub const Resolved = union(enum) {
@@ -375,13 +377,14 @@ pub const Database = struct {
                 none,
                 /// Invalid at computed-value time (CSS Variables 1 §3.1).
                 invalid,
-                text: []const u8,
+                /// The block the substituted text parsed to.
+                block: zss.Declarations.Block,
 
                 pub fn eql(a: Resolved, b: Resolved) bool {
                     return switch (a) {
                         .none => b == .none,
                         .invalid => b == .invalid,
-                        .text => |t| b == .text and std.mem.eql(u8, t, b.text),
+                        .block => |id| b == .block and id == b.block,
                     };
                 }
             };
