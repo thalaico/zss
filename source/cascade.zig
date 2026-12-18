@@ -203,8 +203,31 @@ pub const Database = struct {
             db.pool.misses += 1;
             var arena = db.arena.promote(allocator);
             defer db.arena = arena.state;
-            const bytes = try arena.allocator().alignedAlloc(u8, .of(usize), @sizeOf(T));
+            // The whole class, so any block of the class serves any request in it.
+            const bytes = try arena.allocator().alignedAlloc(u8, .of(usize), classOf(@sizeOf(T)) * unit);
             return @ptrCast(bytes.ptr);
+        }
+
+        /// An array of `n` `T`: a released block of its size, else from the arena.
+        fn allocSlice(db: *Database, allocator: Allocator, comptime T: type, n: usize) ![]T {
+            comptime assert(@alignOf(T) <= @alignOf(usize));
+            if (n == 0) return &.{};
+            const requested = n * @sizeOf(T);
+            if (requested > max_pooled) {
+                var arena = db.arena.promote(allocator);
+                defer db.arena = arena.state;
+                return arena.allocator().alloc(T, n);
+            }
+            const list = &db.pool.lists[classOf(requested)];
+            if (list.pop()) |address| {
+                db.pool.hits += 1;
+                return @as([*]T, @ptrFromInt(address))[0..n];
+            }
+            db.pool.misses += 1;
+            var arena = db.arena.promote(allocator);
+            defer db.arena = arena.state;
+            const bytes = try arena.allocator().alignedAlloc(u8, .of(usize), classOf(requested) * unit);
+            return @as([*]T, @ptrCast(bytes.ptr))[0..n];
         }
 
         /// Return `ptr` to its size class.
@@ -212,8 +235,18 @@ pub const Database = struct {
             const T = @typeInfo(@TypeOf(ptr)).pointer.child;
             if (comptime @sizeOf(T) > max_pooled) return;
             const bytes: [*]u8 = @ptrCast(@constCast(ptr));
-            @memset(bytes[0..@sizeOf(T)], 0xAA);
+            @memset(bytes[0 .. classOf(@sizeOf(T)) * unit], 0xAA);
             try db.pool.lists[classOf(@sizeOf(T))].append(allocator, @intFromPtr(ptr));
+        }
+
+        /// Return a slice to its size class.
+        fn freeSlice(db: *Database, allocator: Allocator, slice: anytype) !void {
+            const T = @typeInfo(@TypeOf(slice)).pointer.child;
+            const requested = slice.len * @sizeOf(T);
+            if (requested == 0 or requested > max_pooled) return;
+            const bytes: [*]u8 = @ptrCast(@constCast(slice.ptr));
+            @memset(bytes[0 .. classOf(requested) * unit], 0xAA);
+            try db.pool.lists[classOf(requested)].append(allocator, @intFromPtr(slice.ptr));
         }
     };
 
@@ -410,17 +443,13 @@ pub const Database = struct {
                     if (pd.importance != importance) continue;
                     const won = storage.undeclaredFields(pd.property, pd.mask);
                     if (won == 0) continue;
-                    var arena = db.arena.promote(allocator);
-                    defer db.arena = arena.state;
-                    try storage.pending.append(arena.allocator(), .{ .property = pd.property, .text = pd.text, .mask = won });
+                    try storage.appendPending(db, allocator, .{ .property = pd.property, .text = pd.text, .mask = won });
                 }
                 if (storage.rtl_active) for (pending.items) |pd| {
                     if (pd.importance != importance) continue;
                     const won = storage.undeclaredFieldsRtl(pd.property, pd.mask);
                     if (won == 0) continue;
-                    var arena = db.arena.promote(allocator);
-                    defer db.arena = arena.state;
-                    try storage.rtl_pending.append(arena.allocator(), .{ .property = pd.property, .text = pd.text, .mask = won });
+                    try appendList(db, allocator, &storage.rtl_pending, &.{.{ .property = pd.property, .text = pd.text, .mask = won }});
                 };
             }
 
@@ -547,9 +576,7 @@ pub const Database = struct {
                 if (comptime !zss.Declarations.isFlowGroup(group)) continue;
                 if (storage.getPtr(group)) |from| (try storage.rtlGroupValues(db, allocator, group)).* = from.*;
             }
-            var arena = db.arena.promote(allocator);
-            defer db.arena = arena.state;
-            try storage.rtl_pending.appendSlice(arena.allocator(), storage.pending.items);
+            try appendList(db, allocator, &storage.rtl_pending, storage.pending.items);
         }
 
         /// The `rtl` cascaded values of flow-relative `group`, created (all undeclared)
@@ -688,8 +715,7 @@ pub const Database = struct {
 
         /// Return to the pool the group structs `storage` holds (what a restyle
         /// replaces), emptying the maps: the caller then applies the new
-        /// declaration blocks. The pending lists are not released (their
-        /// buffers stay in the arena).
+        /// declaration blocks.
         pub fn releaseGroups(storage: *Storage, db: *Database, allocator: Allocator) !void {
             inline for (.{ &storage.group_map, &storage.rtl_map }) |map| {
                 inline for (comptime std.enums.values(groups.Tag)) |tag| {
@@ -703,6 +729,40 @@ pub const Database = struct {
                 map.* = .{};
             }
             storage.rtl_active = false;
+        }
+
+        /// Return to the pool everything `storage` holds (what a restyle
+        /// replaces): its group structs and its pending lists' buffers.
+        pub fn release(storage: *Storage, db: *Database, allocator: Allocator) !void {
+            try releaseGroups(storage, db, allocator);
+            try releaseList(db, allocator, &storage.pending);
+            try releaseList(db, allocator, &storage.rtl_pending);
+        }
+
+        /// Return a pending list's buffer to the pool.
+        pub fn releaseList(db: *Database, allocator: Allocator, list: *std.ArrayListUnmanaged(PendingValue)) !void {
+            if (list.capacity != 0) try Database.Pool.freeSlice(db, allocator, list.allocatedSlice());
+            list.* = .{};
+        }
+
+        /// Append to a pending list: its buffer grows from the pool, and the
+        /// old one goes back there (the list's holders keep none).
+        fn appendList(db: *Database, allocator: Allocator, list: *std.ArrayListUnmanaged(PendingValue), values: []const PendingValue) !void {
+            const needed = list.items.len + values.len;
+            if (needed > list.capacity) {
+                var capacity: usize = if (list.capacity == 0) 8 else list.capacity;
+                while (capacity < needed) capacity += capacity / 2 + 1;
+                const new = try Database.Pool.allocSlice(db, allocator, PendingValue, capacity);
+                @memcpy(new[0..list.items.len], list.items);
+                if (list.capacity != 0) try Database.Pool.freeSlice(db, allocator, list.allocatedSlice());
+                list.items = new[0..list.items.len];
+                list.capacity = capacity;
+            }
+            list.appendSliceAssumeCapacity(values);
+        }
+
+        fn appendPending(storage: *Storage, db: *Database, allocator: Allocator, value: PendingValue) !void {
+            try appendList(db, allocator, &storage.pending, &.{value});
         }
 
         pub fn reset(storage: *Storage) void {
@@ -2882,10 +2942,10 @@ pub fn restyle(indexes: *const RestyleIndexes, env: *Environment, requested: []c
         // The computed custom properties stay until they are resolved again:
         // `custom_properties.resolveSubtrees` compares the new ones with them.
         const computed_custom = storage.computed_custom;
-        // (The lists stay in the database's arena.)
-        const old_pending = storage.pending.items;
-        const old_rtl_pending = storage.rtl_pending.items;
-        // Their structs go back to the pool (the `Previous` above has copies).
+        // The lists' buffers go back to the pool after `keepResolved` reads them.
+        const old_pending = storage.pending;
+        const old_rtl_pending = storage.rtl_pending;
+        // Its structs go back to the pool (the `Previous` above has copies).
         try Database.Storage.releaseGroups(storage, &env.cascade_db, env.allocator);
         storage.reset();
         storage.computed_custom = computed_custom;
@@ -2916,7 +2976,7 @@ pub fn restyle(indexes: *const RestyleIndexes, env: *Environment, requested: []c
                 null;
             if (ctx.pseudo_to_decl_block_list.getPtr(key)) |blocks| {
                 const pseudo_storage = try env.cascade_db.addPseudoStorage(env.allocator, node, pseudo);
-                try Database.Storage.releaseGroups(pseudo_storage, &env.cascade_db, env.allocator);
+                try Database.Storage.release(pseudo_storage, &env.cascade_db, env.allocator);
                 pseudo_storage.reset();
                 pseudo_storage.applied_hash = 0;
                 try applyInCascadeOrder(env, pseudo_storage, blocks.items);
@@ -2924,7 +2984,7 @@ pub fn restyle(indexes: *const RestyleIndexes, env: *Environment, requested: []c
             } else if (env.cascade_db.pseudo_map.fetchRemove(key)) |removed| {
                 var storage_copy = removed.value;
                 storage_copy.custom_properties.deinit(env.allocator);
-                try Database.Storage.releaseGroups(&storage_copy, &env.cascade_db, env.allocator);
+                try Database.Storage.release(&storage_copy, &env.cascade_db, env.allocator);
                 pseudo_changed = true;
             } else if (old_pseudo_hash != null) {
                 // Its node stays until `Environment.discardStalePseudoNodesOf`.
@@ -2935,9 +2995,11 @@ pub fn restyle(indexes: *const RestyleIndexes, env: *Environment, requested: []c
         // (an ancestor's custom properties changed), so `custom_properties`
         // compares that with what it substituted before.
         if (storage.applied_hash == old_hash) {
-            Database.Storage.keepResolved(storage.pending.items, old_pending);
-            Database.Storage.keepResolved(storage.rtl_pending.items, old_rtl_pending);
+            Database.Storage.keepResolved(storage.pending.items, old_pending.items);
+            Database.Storage.keepResolved(storage.rtl_pending.items, old_rtl_pending.items);
         }
+        if (old_pending.capacity != 0) try Database.Pool.freeSlice(&env.cascade_db, env.allocator, old_pending.allocatedSlice());
+        if (old_rtl_pending.capacity != 0) try Database.Pool.freeSlice(&env.cascade_db, env.allocator, old_rtl_pending.allocatedSlice());
         if (changed) |list_out| {
             if (pseudo_changed or storage.applied_hash != old_hash) {
                 if (pseudo_changed) {

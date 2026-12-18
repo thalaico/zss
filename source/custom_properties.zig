@@ -298,51 +298,51 @@ fn resolveSubtree(resolver: *Resolver, root: NodeId, root_parent_map: ?*const Ma
     }
 }
 
-    /// Frees the computed maps no storage references any more: marks every map a
-    /// storage slot holds (the maps of a parent are held by its descendants' slots
-    /// too, and a map's table is never read through another), frees the rest. Runs
-    /// between resolves (`cascade.restyle`), when no `Change` list, resolver or
-    /// cached parent map holds one. The values of the maps stay in the arena.
-    pub fn sweepMaps(db: *zss.cascade.Database, allocator: Allocator, temp: Allocator) !void {
-        if (db.computed_maps.items.len <= 2 * db.maps_live) return;
-        var marked: std.AutoHashMapUnmanaged(usize, void) = .empty;
-        for (db.node_storage) |*s| if (s.computed_custom) |m| try marked.put(temp, @intFromPtr(m), {});
-        var it = db.pseudo_map.valueIterator();
-        while (it.next()) |s| if (s.computed_custom) |m| try marked.put(temp, @intFromPtr(m), {});
-        var live: usize = 0;
-        var kept: usize = 0;
-        var i: usize = 0;
-        while (i < db.computed_maps.items.len) {
-            const map: *Map = @ptrCast(@alignCast(db.computed_maps.items[i]));
-            const bytes = @sizeOf(Map) + map.capacity() * map_slot_bytes;
-            if (marked.contains(@intFromPtr(map))) {
-                live += bytes;
-                kept += 1;
-                i += 1;
-            } else {
-                db.map_bytes_freed += bytes;
-                map.deinit(allocator);
-                allocator.destroy(map);
-                _ = db.computed_maps.swapRemove(i);
-            }
-        }
-        db.map_bytes_live = live;
-        db.maps_live = kept;
-    }
-
-    /// Frees every computed map (the database is going away).
-    pub fn freeMaps(db: *zss.cascade.Database, allocator: Allocator) void {
-        for (db.computed_maps.items) |p| {
-            const map: *Map = @ptrCast(@alignCast(p));
+/// Frees the computed maps no storage references any more: marks every map a
+/// storage slot holds (the maps of a parent are held by its descendants' slots
+/// too, and a map's table is never read through another), frees the rest. Runs
+/// between resolves (`cascade.restyle`), when no `Change` list, resolver or
+/// cached parent map holds one. The values of the maps stay in the arena.
+pub fn sweepMaps(db: *zss.cascade.Database, allocator: Allocator, temp: Allocator) !void {
+    if (db.computed_maps.items.len <= 2 * db.maps_live) return;
+    var marked: std.AutoHashMapUnmanaged(usize, void) = .empty;
+    for (db.node_storage) |*s| if (s.computed_custom) |m| try marked.put(temp, @intFromPtr(m), {});
+    var it = db.pseudo_map.valueIterator();
+    while (it.next()) |s| if (s.computed_custom) |m| try marked.put(temp, @intFromPtr(m), {});
+    var live: usize = 0;
+    var kept: usize = 0;
+    var i: usize = 0;
+    while (i < db.computed_maps.items.len) {
+        const map: *Map = @ptrCast(@alignCast(db.computed_maps.items[i]));
+        const bytes = @sizeOf(Map) + map.capacity() * map_slot_bytes;
+        if (marked.contains(@intFromPtr(map))) {
+            live += bytes;
+            kept += 1;
+            i += 1;
+        } else {
+            db.map_bytes_freed += bytes;
             map.deinit(allocator);
             allocator.destroy(map);
+            _ = db.computed_maps.swapRemove(i);
         }
-        db.computed_maps.deinit(allocator);
-        db.computed_maps = .empty;
-        db.map_bytes_freed = 0;
-        db.map_bytes_live = 0;
-        db.maps_live = 0;
     }
+    db.map_bytes_live = live;
+    db.maps_live = kept;
+}
+
+/// Frees every computed map (the database is going away).
+pub fn freeMaps(db: *zss.cascade.Database, allocator: Allocator) void {
+    for (db.computed_maps.items) |p| {
+        const map: *Map = @ptrCast(@alignCast(p));
+        map.deinit(allocator);
+        allocator.destroy(map);
+    }
+    db.computed_maps.deinit(allocator);
+    db.computed_maps = .empty;
+    db.map_bytes_freed = 0;
+    db.map_bytes_live = 0;
+    db.maps_live = 0;
+}
 
 const Resolver = struct {
     env: *Environment,
@@ -402,23 +402,26 @@ const Resolver = struct {
     /// (CSS Variables 1 §3.1). The fields may hold the value of a resolve before
     /// (an element resolved again without a restyle): every field is written.
     fn settle(r: *Resolver, storage: *Storage, pending: *Storage.PendingValue, text: ?[]const u8, comptime rtl: bool) !void {
+        // Read once: applying the block can append to the list `pending` is in.
+        const property = pending.property;
+        const mask = pending.mask;
         const now: Storage.PendingValue.Resolved = if (text) |t| .{ .text = t } else .invalid;
-        if (pending.resolved != .none and !pending.resolved.eql(now)) r.noteVarChange(pending.property, pending.text);
+        if (pending.resolved != .none and !pending.resolved.eql(now)) r.noteVarChange(property, pending.text);
         pending.resolved = now;
         const env = r.env;
         const db = &env.cascade_db;
         const setFields = if (rtl) Storage.setFieldsRtl else Storage.setFields;
-        const block = if (text) |t| try r.parse(pending.property, t) else null;
+        const block = if (text) |t| try r.parse(property, t) else null;
         if (block) |b| {
-            try setFields(storage, db, env.allocator, pending.property, pending.mask, .undeclared, false);
+            try setFields(storage, db, env.allocator, property, mask, .undeclared, false);
             if (rtl)
                 try storage.applyDeclBlockRtl(db, env.allocator, &env.decls, b, .normal)
             else
                 try storage.applyDeclBlock(db, env.allocator, &env.decls, b, .normal);
             // A value its parser rejects is invalid at computed-value time.
-            try setFields(storage, db, env.allocator, pending.property, pending.mask, .unset, true);
+            try setFields(storage, db, env.allocator, property, mask, .unset, true);
         } else {
-            try setFields(storage, db, env.allocator, pending.property, pending.mask, .unset, false);
+            try setFields(storage, db, env.allocator, property, mask, .unset, false);
         }
     }
 
@@ -512,13 +515,20 @@ const Resolver = struct {
         };
         storage.computed_custom = map;
 
-        for (storage.pending.items, 0..) |*pending, i| {
+        // By index, the pointer taken again after each call: settling a
+        // declaration can append to the list (a substituted block with
+        // pending declarations of its own) and its buffer may move.
+        const pending_count = storage.pending.items.len;
+        for (0..pending_count) |i| {
             if (done[i]) continue;
-            try r.settle(storage, pending, try r.substitute(pending.text, .{ .computed = map }), false);
+            const text = try r.substitute(storage.pending.items[i].text, .{ .computed = map });
+            try r.settle(storage, &storage.pending.items[i], text, false);
         }
         // The `rtl` cascade's (`Storage.rtl_map`; its flow-relative groups only).
-        for (storage.rtl_pending.items) |*pending| {
-            try r.settle(storage, pending, try r.substitute(pending.text, .{ .computed = map }), true);
+        const rtl_count = storage.rtl_pending.items.len;
+        for (0..rtl_count) |i| {
+            const text = try r.substitute(storage.rtl_pending.items[i].text, .{ .computed = map });
+            try r.settle(storage, &storage.rtl_pending.items[i], text, true);
         }
         return map;
     }
@@ -635,14 +645,16 @@ const Resolver = struct {
                 .unresolved => {
                     // The element's own font declarations with var() first.
                     el.font = .resolving;
-                    for (el.storage.pending.items, 0..) |*pending, i| {
-                        if (pending.property != .font and pending.property != .@"font-size") continue;
+                    const count = el.storage.pending.items.len;
+                    for (0..count) |i| {
+                        const property = el.storage.pending.items[i].property;
+                        if (property != .font and property != .@"font-size") continue;
                         if (el.pending_done[i]) continue;
                         el.pending_done[i] = true;
                         const lookup: Lookup = .{ .own = req.own };
-                        const text = try r.substitute(pending.text, lookup);
+                        const text = try r.substitute(el.storage.pending.items[i].text, lookup);
                         // A font that took part in a cycle stays unset (inherited).
-                        r.settle(el.storage, pending, if (el.font == .cycle) null else text, false) catch |err| switch (err) {
+                        r.settle(el.storage, &el.storage.pending.items[i], if (el.font == .cycle) null else text, false) catch |err| switch (err) {
                             error.OutOfMemory => return error.OutOfMemory,
                             else => zss.log.warn("custom properties: a font declaration not applied: {}", .{err}),
                         };
