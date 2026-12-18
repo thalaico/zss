@@ -2612,6 +2612,17 @@ pub fn resetNodeProperties(env: *Environment, node: NodeId) void {
     if (index < env.node_properties.nodes.len) env.node_properties.nodes[index] = .{};
 }
 
+/// Return to the pool what the cascade held for `node`, which is gone for good
+/// (a NodeId is not reused): its storage's cascaded values and pending lists.
+pub fn releaseNodeStorage(env: *Environment, node: NodeId) void {
+    const index: usize = @intCast(node.value);
+    if (index >= env.cascade_db.node_storage.len) return;
+    const storage = &env.cascade_db.node_storage[index];
+    storage.custom_properties.deinit(env.allocator);
+    cascade.Database.Storage.release(storage, &env.cascade_db, env.allocator) catch {};
+    storage.* = .{};
+}
+
 /// Remove every ::before / ::after node `createPseudoNodes` made (before a
 /// full cascade over a retained environment; the cascade creates them
 /// anew). Their NodeId values are reused.
@@ -2843,6 +2854,8 @@ pub fn setPseudoTextRuns(env: *Environment, node: NodeId, runs: []const []const 
 
 fn freePseudoNode(env: *Environment, element: NodeId) void {
     _ = env.markers.remove(element.value);
+    // Its cascaded values go with it (the NodeId is reused: a new node starts empty).
+    env.releaseNodeStorage(element);
     // Anonymous table objects that hold it or are made among its children go:
     // `zss.table_fixup` makes them again.
     if (env.table_wrapper_children.count() != 0 and !env.table_wrappers.contains(element.value)) {
