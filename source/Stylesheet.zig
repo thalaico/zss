@@ -13,6 +13,12 @@ property_arena: std.heap.ArenaAllocator.State = .{},
 font_feature_values: zss.font_feature_values.Table = .{},
 /// The valid `@property` rules while the sheets are processed, in order.
 property_rules: std.ArrayListUnmanaged(PropertyRule) = .empty,
+/// The cascade layers of this source (CSS Cascade 5 §6.4): kept, a sheet
+/// appended later is ranked against them (`appendSheets`).
+layers: Layers = .{},
+/// Per appended sheet, the lengths it started at (a `Mark`): `removeTailSheet`
+/// truncates to one.
+marks: std.ArrayListUnmanaged(Mark) = .empty,
 
 const PropertyRule = struct {
     name: []const u8,
@@ -62,6 +68,8 @@ pub fn deinit(stylesheet: *Stylesheet, allocator: Allocator) void {
     stylesheet.property_rules.deinit(allocator);
     stylesheet.property_arena.promote(allocator).deinit();
     stylesheet.font_feature_values.deinit(allocator);
+    stylesheet.layers.deinit(allocator);
+    stylesheet.marks.deinit(allocator);
 }
 
 /// `registrations` from the `@property` rules collected (`property_rules`).
@@ -127,11 +135,9 @@ pub fn collectFontFaceRules(
         .env = env,
         .stylesheet = &stylesheet,
         .selector_parser = selectors.Parser.init(env, allocator, source_code, ast, &stylesheet.namespaces),
-        .unsorted_selectors = .{},
         .font_faces = &collector,
     };
     defer ctx.selector_parser.deinit();
-    defer ctx.unsorted_selectors.deinit(allocator);
     try ctx.processRuleList(rule_list_index);
     return collector.rules.items;
 }
@@ -181,13 +187,11 @@ pub fn collectKeyframesRules(
         .env = env,
         .stylesheet = &stylesheet,
         .selector_parser = selectors.Parser.init(env, allocator, source_code, ast, &stylesheet.namespaces),
-        .unsorted_selectors = .{},
         // Collecting: qualified rules and @namespace are skipped.
         .font_faces = &font_faces,
         .keyframes = &collector,
     };
     defer ctx.selector_parser.deinit();
-    defer ctx.unsorted_selectors.deinit(allocator);
     try ctx.processRuleList(rule_list_index);
     return collector.rules.items;
 }
@@ -292,13 +296,114 @@ pub fn createFromSheets(allocator: Allocator, sheets: []const Sheet, env: *Envir
         .cascade_source = .{},
     };
     errdefer stylesheet.deinit(allocator);
-    var unsorted_selectors: @FieldType(RuleProcessor, "unsorted_selectors") = .{};
-    defer unsorted_selectors.deinit(allocator);
-    // One layer order for the document's sheets (CSS Cascade 5 §6.4.3).
-    var layers: Layers = .{};
-    defer layers.deinit(allocator);
+    _ = try appendSheets(allocator, &stylesheet, sheets, env);
+    return stylesheet;
+}
 
+/// What appended sheets held that the incremental path cannot update in place.
+pub const AppendResult = struct {
+    /// At-rules whose effects the environment is set up with once: web fonts,
+    /// CSS animations, registered properties, font feature values, imports.
+    font_face: bool = false,
+    keyframes: bool = false,
+    property: bool = false,
+    font_feature_values: bool = false,
+    import_rules: bool = false,
+
+    pub fn blocked(result: AppendResult) bool {
+        return result.font_face or result.keyframes or result.property or result.font_feature_values or result.import_rules;
+    }
+};
+
+/// A `Stylesheet`'s state before a sheet was appended, for `removeTailSheet`.
+pub const Mark = struct {
+    first_block: Declarations.Block,
+    selector_data: usize,
+    container_conditions: usize,
+    layers: usize,
+};
+
+/// The at-rules of `sheet` that `appendSheets` cannot update in place (fonts,
+/// animations, registrations, font features, imports), found before appending
+/// anything: every rule list, nested ones included.
+pub fn scanAppend(ast: Ast, rule_list_index: Ast.Index, result: *AppendResult) Allocator.Error!void {
+    var rules = rule_list_index.children(ast);
+    while (rules.nextSkipSpaces(ast)) |index| switch (index.tag(ast)) {
+        .at_rule => {
+            if (index.extra(ast).at_rule) |at_rule| switch (at_rule) {
+                .import => result.import_rules = true,
+                .@"font-face" => result.font_face = true,
+                .keyframes, .@"-webkit-keyframes" => result.keyframes = true,
+                .property => result.property = true,
+                .@"font-feature-values" => result.font_feature_values = true,
+                else => {},
+            };
+            var children = index.children(ast);
+            while (children.nextKeepSpaces(ast)) |child| switch (child.tag(ast)) {
+                .rule_list => try scanAppend(ast, child, result),
+                .style_block => try scanAppendBlock(ast, child, result),
+                else => {},
+            };
+        },
+        .qualified_rule => {
+            const prelude = ast.qualifiedRulePrelude(index);
+            if (prelude.end.tag(ast) == .style_block) try scanAppendBlock(ast, prelude.end, result);
+        },
+        else => {},
+    };
+}
+
+fn scanAppendBlock(ast: Ast, block: Ast.Index, result: *AppendResult) Allocator.Error!void {
+    var children = block.children(ast);
+    while (children.nextSkipSpaces(ast)) |index| switch (index.tag(ast)) {
+        .at_rule => {
+            if (index.extra(ast).at_rule) |at_rule| switch (at_rule) {
+                .import => result.import_rules = true,
+                .@"font-face" => result.font_face = true,
+                .keyframes, .@"-webkit-keyframes" => result.keyframes = true,
+                .property => result.property = true,
+                .@"font-feature-values" => result.font_feature_values = true,
+                else => {},
+            };
+            var nested = index.children(ast);
+            while (nested.nextKeepSpaces(ast)) |child| switch (child.tag(ast)) {
+                .rule_list => try scanAppend(ast, child, result),
+                .style_block => try scanAppendBlock(ast, child, result),
+                else => {},
+            };
+        },
+        .qualified_rule => {
+            const prelude = ast.qualifiedRulePrelude(index);
+            if (prelude.end.tag(ast) == .style_block) try scanAppendBlock(ast, prelude.end, result);
+        },
+        else => {},
+    };
+}
+
+/// The mark of the next sheet to append (its blocks and selectors will be newer
+/// than everything in the stylesheet now).
+pub fn mark(stylesheet: *const Stylesheet, env: *const Environment) Mark {
+    return .{
+        .first_block = env.decls.nextBlock(),
+        .selector_data = stylesheet.cascade_source.selector_data.items.len,
+        .container_conditions = stylesheet.cascade_source.container_conditions.items.len,
+        .layers = stylesheet.layers.nodes.items.len,
+    };
+}
+
+/// Append `sheets` to `stylesheet`'s cascade source (CSSOM "add a CSS style
+/// sheet"): their rules come after the ones already there, and both selector
+/// lists are sorted again by layer, specificity and order of appearance. The
+/// layers are the stylesheet's, kept across calls. Only a sheet appended at the
+/// end can be appended (and only it removed, `removeTailSheet`). Free nothing:
+/// the stylesheet keeps the strings.
+pub fn appendSheets(allocator: Allocator, stylesheet: *Stylesheet, sheets: []const Sheet, env: *Environment) !AppendResult {
+    var result: AppendResult = .{};
     for (sheets) |sheet| {
+        try stylesheet.marks.append(allocator, mark(stylesheet, env));
+        // The URLs parsed here are numbered after every URL the environment has
+        // (others were parsed since the last sheet): `commit` starts from now.
+        stylesheet.decl_urls.clear(env);
         stylesheet.namespaces.deinit(allocator);
         stylesheet.namespaces = .{};
         var ctx = RuleProcessor{
@@ -306,24 +411,41 @@ pub fn createFromSheets(allocator: Allocator, sheets: []const Sheet, env: *Envir
             .ast = sheet.ast,
             .source_code = sheet.source_code,
             .env = env,
-            .stylesheet = &stylesheet,
+            .stylesheet = stylesheet,
             .selector_parser = selectors.Parser.init(env, allocator, sheet.source_code, sheet.ast, &stylesheet.namespaces),
-            .unsorted_selectors = unsorted_selectors,
-            .layers = &layers,
+            .layers = &stylesheet.layers,
+            .appended = &result,
         };
         defer ctx.selector_parser.deinit();
         defer ctx.parents.deinit(allocator);
-        ctx.processRuleList(sheet.rule_list_index) catch |err| {
-            unsorted_selectors = ctx.unsorted_selectors;
-            return err;
-        };
-        unsorted_selectors = ctx.unsorted_selectors;
+        try ctx.processRuleList(sheet.rule_list_index);
         stylesheet.decl_urls.recordTexts(env, sheet.source_code);
         stylesheet.decl_urls.commit(env);
         stylesheet.decl_urls.clear(env);
     }
-    try sortSelectors(allocator, &stylesheet, unsorted_selectors.slice(), &layers);
-    return stylesheet;
+    try sortSelectors(allocator, stylesheet);
+    return result;
+}
+
+/// Drop what the sheet appended at `mark` added (the tail sheet): its selector
+/// entries (their blocks are at or after the mark's), its selector data, its
+/// container conditions and the layers it first named. Then sorts again.
+pub fn removeTailSheet(stylesheet: *Stylesheet, allocator: Allocator, k: usize) !void {
+    const marked = stylesheet.marks.items[k];
+    stylesheet.marks.shrinkRetainingCapacity(k);
+    for ([_]*std.MultiArrayList(cascade.Source.SelectorBlock){ &stylesheet.cascade_source.selectors_important, &stylesheet.cascade_source.selectors_normal }) |list| {
+        var i: usize = 0;
+        while (i < list.len) {
+            if (@intFromEnum(list.items(.block)[i]) >= @intFromEnum(marked.first_block)) {
+                _ = list.swapRemove(i); // order does not matter, it is sorted again
+            } else i += 1;
+        }
+    }
+    stylesheet.cascade_source.selector_data.shrinkRetainingCapacity(marked.selector_data);
+    stylesheet.cascade_source.container_conditions.shrinkRetainingCapacity(marked.container_conditions);
+    for (stylesheet.layers.nodes.items[marked.layers..]) |node| allocator.free(node.name);
+    stylesheet.layers.nodes.shrinkRetainingCapacity(marked.layers);
+    try sortSelectors(allocator, stylesheet);
 }
 
 /// Create a `Stylesheet` from an Ast `rule_list` node.
@@ -365,9 +487,6 @@ fn createWith(
     };
     errdefer stylesheet.deinit(allocator);
 
-    var layers: Layers = .{};
-    defer layers.deinit(allocator);
-
     var ctx = RuleProcessor{
         .allocator = allocator,
         .ast = ast,
@@ -375,24 +494,22 @@ fn createWith(
         .env = env,
         .stylesheet = &stylesheet,
         .selector_parser = selectors.Parser.init(env, allocator, source_code, ast, &stylesheet.namespaces),
-        .unsorted_selectors = .{},
-        .layers = &layers,
+        .layers = &stylesheet.layers,
     };
     ctx.selector_parser.user_agent = user_agent;
     defer ctx.selector_parser.deinit();
-    defer ctx.unsorted_selectors.deinit(allocator);
     defer ctx.parents.deinit(allocator);
 
     try ctx.processRuleList(rule_list_index);
 
     stylesheet.decl_urls.commit(env);
 
-    try sortSelectors(allocator, &stylesheet, ctx.unsorted_selectors.slice(), &layers);
+    try sortSelectors(allocator, &stylesheet);
     return stylesheet;
 }
 
-fn sortSelectors(allocator: Allocator, stylesheet: *Stylesheet, unsorted_selectors_slice: anytype, layers: *const Layers) !void {
-    const layer_order = try layers.order(allocator);
+fn sortSelectors(allocator: Allocator, stylesheet: *Stylesheet) !void {
+    const layer_order = try stylesheet.layers.order(allocator);
     defer allocator.free(layer_order);
     try stylesheet.settleRegistrations(allocator, layer_order);
     // Sort the selectors such that items with a higher cascade order appear earlier in each list:
@@ -405,7 +522,6 @@ fn sortSelectors(allocator: Allocator, stylesheet: *Stylesheet, unsorted_selecto
             .normal => &stylesheet.cascade_source.selectors_normal,
         };
         const SortContext = struct {
-            selector_number: []const selectors.Data.ListIndex,
             blocks: []const Declarations.Block,
             specificities: []const Specificity,
             layers: []const Layers.Id,
@@ -413,12 +529,10 @@ fn sortSelectors(allocator: Allocator, stylesheet: *Stylesheet, unsorted_selecto
             important: bool,
 
             pub fn lessThan(sort_ctx: @This(), a_index: usize, b_index: usize) bool {
-                const a_layer = sort_ctx.layer_order[sort_ctx.layers[sort_ctx.selector_number[a_index]]];
-                const b_layer = sort_ctx.layer_order[sort_ctx.layers[sort_ctx.selector_number[b_index]]];
+                const a_layer = sort_ctx.layer_order[sort_ctx.layers[a_index]];
+                const b_layer = sort_ctx.layer_order[sort_ctx.layers[b_index]];
                 if (a_layer != b_layer) return (a_layer > b_layer) != sort_ctx.important;
-                const a_spec = sort_ctx.specificities[sort_ctx.selector_number[a_index]];
-                const b_spec = sort_ctx.specificities[sort_ctx.selector_number[b_index]];
-                switch (a_spec.order(b_spec)) {
+                switch (sort_ctx.specificities[a_index].order(sort_ctx.specificities[b_index])) {
                     .lt => return false,
                     .gt => return true,
                     .eq => {},
@@ -430,19 +544,13 @@ fn sortSelectors(allocator: Allocator, stylesheet: *Stylesheet, unsorted_selecto
             }
         };
         list.sortUnstable(SortContext{
-            .selector_number = list.items(.selector),
             .blocks = list.items(.block),
-            .specificities = unsorted_selectors_slice.items(.specificity),
-            .layers = unsorted_selectors_slice.items(.layer),
+            .specificities = list.items(.specificity),
+            .layers = list.items(.layer),
             .layer_order = layer_order,
             .important = importance == .important,
         });
-
-        for (list.items(.selector)) |*selector_index| {
-            selector_index.* = unsorted_selectors_slice.items(.index)[selector_index.*];
-        }
     }
-
 }
 
 /// Mutable context for processing CSS rules during stylesheet creation.
@@ -454,7 +562,9 @@ const RuleProcessor = struct {
     env: *Environment,
     stylesheet: *Stylesheet,
     selector_parser: selectors.Parser,
-    unsorted_selectors: std.MultiArrayList(struct { index: selectors.Data.ListIndex, specificity: Specificity, layer: Layers.Id = 0 }),
+    /// Set while appending sheets: what the new text holds that cannot be
+    /// updated in place (`AppendResult`).
+    appended: ?*AppendResult = null,
     /// The layers of the cascade source being built; null in the passes that
     /// collect `@font-face` / `@keyframes` rules or evaluate a condition.
     layers: ?*Layers = null,
@@ -576,9 +686,6 @@ const RuleProcessor = struct {
                 zss.log.warn("Selector specificity/data mismatch — skipping remaining selectors in rule", .{});
                 break;
             }
-            const selector_number: selectors.Data.ListIndex = @intCast(ctx.unsorted_selectors.len);
-            try ctx.unsorted_selectors.append(ctx.allocator, .{ .index = index_of_complex_selector, .specificity = specificity, .layer = ctx.layer });
-
             for ([_]Importance{ .important, .normal }) |importance| {
                 const destination_list = switch (importance) {
                     .important => &ctx.stylesheet.cascade_source.selectors_important,
@@ -587,10 +694,11 @@ const RuleProcessor = struct {
                 if (!ctx.env.decls.hasValues(decl_block, importance)) continue;
 
                 try destination_list.append(ctx.allocator, .{
-                    // Temporarily store the selector number; after sorting, this is replaced with the selector index.
-                    .selector = selector_number,
+                    .selector = index_of_complex_selector,
                     .block = decl_block,
                     .condition = ctx.container,
+                    .specificity = specificity,
+                    .layer = ctx.layer,
                 });
             }
 
@@ -712,6 +820,14 @@ const RuleProcessor = struct {
 
     /// Handle a recognized at-rule.
     fn handleAtRule(ctx: *RuleProcessor, at_rule: AtRule, at_rule_index: Ast.Index) !void {
+        if (ctx.appended) |appended| switch (at_rule) {
+            .import => appended.import_rules = true,
+            .@"font-face" => appended.font_face = true,
+            .keyframes, .@"-webkit-keyframes" => appended.keyframes = true,
+            .property => appended.property = true,
+            .@"font-feature-values" => appended.font_feature_values = true,
+            else => {},
+        };
         switch (at_rule) {
             .import => return error.UnrecognizedAtRule,
             .namespace => {
@@ -1271,10 +1387,8 @@ fn evaluateSupportsCondition(allocator: Allocator, env: *Environment, text: []co
         .env = env,
         .stylesheet = &stylesheet,
         .selector_parser = selectors.Parser.init(env, allocator, source, ast, &stylesheet.namespaces),
-        .unsorted_selectors = .{},
     };
     defer ctx.selector_parser.deinit();
-    defer ctx.unsorted_selectors.deinit(allocator);
     var sequence = list.children(ast);
     return ctx.supportsCondition(&sequence);
 }
@@ -1471,4 +1585,45 @@ test "@media rule processing" {
         stylesheet.cascade_source.selectors_important.len;
     // div + #hnmain = 2 normal selectors (no !important)
     try std.testing.expect(total_selectors == 2);
+}
+
+test "a sheet appended at the end equals parsing it with the others, and removing it undoes that" {
+    const allocator = std.testing.allocator;
+    var env = Environment.init(allocator, &.empty_document, .all_insensitive, .no_quirks);
+    defer env.deinit();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const SheetOf = struct {
+        fn make(a: Allocator, text: []const u8) !Sheet {
+            const source_code = try SourceCode.init(text);
+            var parser = zss.syntax.Parser.init(source_code, a);
+            defer parser.deinit();
+            const ast, const rule_list = try parser.parseCssStylesheet(a);
+            return .{ .ast = ast, .rule_list_index = rule_list, .source_code = source_code };
+        }
+    };
+    const first = try SheetOf.make(arena.allocator(), "@layer base, utilities; @layer utilities { .a { color: red } } div { margin: 1px }");
+    const second = try SheetOf.make(arena.allocator(), "@layer utilities { @layer theme { .b { color: blue } } } div { padding: 2px }");
+    const sameSelectors = struct {
+        fn check(a: *const Stylesheet, b: *const Stylesheet) !void {
+            for ([_][2]@TypeOf(a.cascade_source.selectors_normal){ .{ a.cascade_source.selectors_normal, b.cascade_source.selectors_normal }, .{ a.cascade_source.selectors_important, b.cascade_source.selectors_important } }) |pair| {
+                try std.testing.expectEqual(pair[0].len, pair[1].len);
+                for (pair[0].items(.selector), pair[1].items(.selector)) |x, y| try std.testing.expectEqual(x, y);
+                for (pair[0].items(.specificity), pair[1].items(.specificity)) |x, y| try std.testing.expect(x.order(y) == .eq);
+                for (pair[0].items(.layer), pair[1].items(.layer)) |x, y| try std.testing.expectEqual(x, y);
+            }
+        }
+    }.check;
+
+    var both = try createFromSheets(allocator, &.{ first, second }, &env);
+    defer both.deinit(allocator);
+    var appended = try createFromSheets(allocator, &.{first}, &env);
+    defer appended.deinit(allocator);
+    const result = try appendSheets(allocator, &appended, &.{second}, &env);
+    try std.testing.expect(!result.blocked());
+    try sameSelectors(&both, &appended);
+    try removeTailSheet(&appended, allocator, 1);
+    var only_first = try createFromSheets(allocator, &.{first}, &env);
+    defer only_first.deinit(allocator);
+    try sameSelectors(&only_first, &appended);
 }

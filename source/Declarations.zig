@@ -182,6 +182,12 @@ pub fn noteDisablesNativeAppearance(decls: *Declarations) void {
     decls.current.meta.disables_native_appearance = true;
 }
 
+/// The block `openBlock` gives next (for a host that records where a style
+/// sheet's blocks begin).
+pub fn nextBlock(decls: *const Declarations) Block {
+    return @enumFromInt(decls.current.block);
+}
+
 pub fn openBlock(decls: *Declarations, allocator: Allocator) !Block {
     decls.debug.openBlock();
     if (decls.current.block == std.math.maxInt(std.meta.Tag(Block))) return error.OutOfDeclBlockIds;

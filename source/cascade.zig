@@ -108,6 +108,11 @@ pub const Source = struct {
         /// applies to an element the selector matches only if it holds for the
         /// element (`zss.containers.holds`).
         condition: zss.containers.Condition.Id = 0,
+        /// The selector's specificity and cascade layer: the list's sort keys,
+        /// kept because a host that appends a style sheet sorts it again
+        /// (`zss.Stylesheet.appendSheets`).
+        specificity: selectors.Specificity = .{},
+        layer: u32 = 0,
     };
 
     /// The user-action pseudo-classes any selector of this source observes
@@ -781,14 +786,20 @@ pub const Database = struct {
     };
 };
 
-const SelectorKey = union(enum) {
+pub const SelectorKey = union(enum) {
     id: Environment.IdName,
     class: Environment.ClassName,
     type_name: Environment.TypeName,
     universal,
+    /// The compound's only constraint is a non-negated `:root` (Selectors 4 §13.1):
+    /// the root element alone matches it.
+    root,
 };
 
-fn extractRightmostKey(data: []const selectors.Data, complex_selector_index: selectors.Data.ListIndex) SelectorKey {
+/// The key of a complex selector's rightmost compound: what an element must have
+/// to match it (`Targets`). A host that appends a style sheet uses it to find the
+/// elements new or removed rules can restyle.
+pub fn extractRightmostKey(data: []const selectors.Data, complex_selector_index: selectors.Data.ListIndex) SelectorKey {
     const last_trailing_idx = data[complex_selector_index].next_complex_selector - 1;
     const trailing = data[last_trailing_idx].trailing;
     const start = trailing.compound_selector_start;
@@ -797,6 +808,7 @@ fn extractRightmostKey(data: []const selectors.Data, complex_selector_index: sel
     var found_id: ?Environment.IdName = null;
     var found_class: ?Environment.ClassName = null;
     var found_type: ?Environment.TypeName = null;
+    var found_root = false;
 
     var idx = start;
     while (idx < end) : (idx += 1) {
@@ -826,6 +838,7 @@ fn extractRightmostKey(data: []const selectors.Data, complex_selector_index: sel
             },
             .pseudo_class => {
                 idx += 1;
+                if (data[idx].pseudo_class_selector == .root) found_root = true;
                 idx += selectors.pseudoClassPayload(data[idx].pseudo_class_selector);
             },
             .pseudo_element => {
@@ -846,7 +859,7 @@ fn extractRightmostKey(data: []const selectors.Data, complex_selector_index: sel
                         .type_name => |tn| {
                             if (found_type == null) found_type = tn;
                         },
-                        .universal => {},
+                        .universal, .root => {},
                     }
                 }
                 var skip_idx = list.start;
@@ -870,7 +883,7 @@ fn extractRightmostKey(data: []const selectors.Data, complex_selector_index: sel
                         .type_name => |tn| {
                             if (found_type == null) found_type = tn;
                         },
-                        .universal => {},
+                        .universal, .root => {},
                     }
                 }
                 var skip_idx = list.start;
@@ -885,6 +898,7 @@ fn extractRightmostKey(data: []const selectors.Data, complex_selector_index: sel
     if (found_id) |id| return .{ .id = id };
     if (found_class) |cls| return .{ .class = cls };
     if (found_type) |tn| return .{ .type_name = tn };
+    if (found_root) return .root;
     return .universal;
 }
 
@@ -2060,7 +2074,8 @@ const RuleIndex = struct {
                         if (!gop.found_existing) gop.value_ptr.* = .{};
                         try gop.value_ptr.append(allocator, entry);
                     },
-                    .universal => try index.universal.append(allocator, entry),
+                    // A `:root`-only selector matches only the root: the matcher tests it.
+                    .universal, .root => try index.universal.append(allocator, entry),
                 }
             }
         }
