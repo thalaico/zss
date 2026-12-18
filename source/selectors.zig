@@ -555,7 +555,7 @@ pub const InvalidationFeatures = struct {
                     },
                 }
             }
-            var tests = try makeAnchor(allocator, data, null, start, end, .{});
+            var tests = try makeAnchor(allocator, data, null, start, end, .{}, null);
             errdefer tests.deinit(allocator);
             try b.arguments.append(allocator, .{
                 .tests = tests,
@@ -588,6 +588,11 @@ pub const InvalidationFeatures = struct {
         /// Scoping 1 §3.1). Without it a rule like `:host(:hover) .x` made every
         /// element of the document an anchor that reaches its subtree.
         host: bool = false,
+        /// The key of the subject compound of the selector the compound is in
+        /// (`Targets`): below an element matching the compound, only an element
+        /// with that key can match the selector. Null: any element can (a subject
+        /// that names nothing, or a compound nested right of a combinator).
+        target: ?Targets.Key = null,
 
         fn deinit(a: *Anchor, allocator: Allocator) void {
             allocator.free(a.ids);
@@ -672,12 +677,12 @@ pub const InvalidationFeatures = struct {
     /// argument lists this one is the rightmost compound of a selector in (`.a` for
     /// the `:last-child` of `.a:not(:last-child)`): both are compounds of one
     /// element, which passes the tests of both.
-    fn makeAnchor(allocator: Allocator, data: []const Data, subject: ?Range, start: Data.ListIndex, end: Data.ListIndex, right: Right) !Anchor {
+    fn makeAnchor(allocator: Allocator, data: []const Data, subject: ?Range, start: Data.ListIndex, end: Data.ListIndex, right: Right, key: ?Targets.Key) !Anchor {
         var tests: AnchorTests = .{};
         defer tests.deinit(allocator);
         if (subject) |outer| try tests.collect(allocator, data, outer.start, outer.end);
         try tests.collect(allocator, data, start, end);
-        var anchor: Anchor = .{ .element_type = tests.element_type, .descendants = right.descendants, .children = right.children, .siblings = right.siblings, .sibling_descendants = right.sibling_descendants };
+        var anchor: Anchor = .{ .element_type = tests.element_type, .descendants = right.descendants, .children = right.children, .siblings = right.siblings, .sibling_descendants = right.sibling_descendants, .target = key };
         anchor.host = compoundHasHost(data, start, end) or (if (subject) |outer| compoundHasHost(data, outer.start, outer.end) else false);
         anchor.ids = try tests.ids.toOwnedSlice(allocator);
         errdefer allocator.free(anchor.ids);
@@ -687,15 +692,15 @@ pub const InvalidationFeatures = struct {
         return anchor;
     }
 
-    fn addAnchor(list: *std.ArrayListUnmanaged(Anchor), allocator: Allocator, data: []const Data, subject: ?Range, start: Data.ListIndex, end: Data.ListIndex, right: Right) !void {
-        var anchor = try makeAnchor(allocator, data, subject, start, end, right);
+    fn addAnchor(list: *std.ArrayListUnmanaged(Anchor), allocator: Allocator, data: []const Data, subject: ?Range, start: Data.ListIndex, end: Data.ListIndex, right: Right, key: ?Targets.Key) !void {
+        var anchor = try makeAnchor(allocator, data, subject, start, end, right, key);
         errdefer anchor.deinit(allocator);
         try list.append(allocator, anchor);
     }
 
     /// Add what the complex selector at `complex_selector_index` observes.
     pub fn addSelector(f: *InvalidationFeatures, allocator: Allocator, env: *Environment, data: []const Data, complex_selector_index: Data.ListIndex) anyerror!void {
-        try f.addComplex(allocator, env, data, complex_selector_index, .{}, null);
+        try f.addComplex(allocator, env, data, complex_selector_index, .{}, null, null);
     }
 
     /// The combinators to the right of a compound (in its complex selector,
@@ -900,12 +905,17 @@ pub const InvalidationFeatures = struct {
         gop.value_ptr.* = if (gop.found_existing) gop.value_ptr.merge(right) else right;
     }
 
-    fn addComplex(f: *InvalidationFeatures, allocator: Allocator, env: *Environment, data: []const Data, complex_selector_index: Data.ListIndex, outer_right: Right, subject: ?Range) anyerror!void {
+    fn addComplex(f: *InvalidationFeatures, allocator: Allocator, env: *Environment, data: []const Data, complex_selector_index: Data.ListIndex, outer_right: Right, subject: ?Range, outer_key: ?Targets.Key) anyerror!void {
         const first_compound: Data.ListIndex = complex_selector_index + 1;
         const last_trailing = data[complex_selector_index].next_complex_selector - 1;
         // The subject's key (`Targets`): of this selector's rightmost compound when
-        // nothing is right of it; nested right of a combinator, none.
-        const key: ?Targets.Key = if (outer_right.any()) null else try compoundKey(env, data, data[last_trailing].trailing.compound_selector_start, last_trailing);
+        // nothing is right of it. Nested in a compound right of which there is a
+        // combinator, the key of the selector that compound is in (`outer_key`): an
+        // element that does not match a complex selector's rightmost compound
+        // matches the selector in no state of the document (Selectors 4 §4.1, §16:
+        // a complex selector represents the elements its last compound does, under
+        // the conditions its combinators add), whatever is nested where.
+        const key: ?Targets.Key = if (outer_right.any()) outer_key else try compoundKey(env, data, data[last_trailing].trailing.compound_selector_start, last_trailing);
         var trailing_idx = last_trailing;
         var right = outer_right;
         while (true) {
@@ -925,9 +935,9 @@ pub const InvalidationFeatures = struct {
     fn addCompound(f: *InvalidationFeatures, allocator: Allocator, env: *Environment, data: []const Data, start: Data.ListIndex, end: Data.ListIndex, right: Right, after_sibling: bool, subject: ?Range, key: ?Targets.Key) anyerror!void {
         const down = right.descendants or right.children != 0;
         if (right.any() and (compoundUserActionMask(data, start, end).any() or compoundTestsState(data, start, end))) {
-            try addAnchor(&f.state_anchors, allocator, data, subject, start, end, right);
+            try addAnchor(&f.state_anchors, allocator, data, subject, start, end, right, key);
         }
-        if (after_sibling) try addAnchor(&f.sibling_anchors, allocator, data, subject, start, end, right);
+        if (after_sibling) try addAnchor(&f.sibling_anchors, allocator, data, subject, start, end, right, key);
         var structural = false;
         var has: ?HasBuilder = null;
         defer if (has) |*b| b.deinit(allocator);
@@ -1023,19 +1033,19 @@ pub const InvalidationFeatures = struct {
                         // The rightmost compound of a selector in `:is()` / `:where()` / `:not()` is a
                         // compound of this element; an argument of `:has()` is of another.
                         const inner_subject: ?Range = if (tag == .has) null else (subject orelse Range{ .start = start, .end = end });
-                        try f.addComplex(allocator, env, data, sel_idx, right, inner_subject);
+                        try f.addComplex(allocator, env, data, sel_idx, right, inner_subject, key);
                         sel_idx = data[sel_idx].next_complex_selector;
                     }
                     idx = sel_idx - 1;
                 },
             }
         }
-        if (structural) try addAnchor(&f.structural_anchors, allocator, data, subject, start, end, right);
+        if (structural) try addAnchor(&f.structural_anchors, allocator, data, subject, start, end, right, key);
         // One anchor per compound, however many `:has()` it holds.
         if (has) |*b| {
             f.has = true;
             var anchor: HasAnchor = .{
-                .anchor = try makeAnchor(allocator, data, subject, start, end, right),
+                .anchor = try makeAnchor(allocator, data, subject, start, end, right, key),
                 .sibling_argument = b.sibling_argument,
                 .structural = b.structural,
                 .other_state = b.other_state,
