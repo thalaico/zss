@@ -2378,6 +2378,7 @@ pub fn createPseudoNodes(env: *Environment) !void {
         const removed = env.cascade_db.pseudo_map.fetchRemove(key).?;
         const slot = &env.cascade_db.node_storage[@intCast(element.value)];
         slot.custom_properties.deinit(allocator);
+        try cascade.Database.Storage.releaseGroups(slot, &env.cascade_db, allocator);
         slot.* = removed.value;
     }
 }
@@ -2789,6 +2790,7 @@ pub fn createPseudoNode(env: *Environment, parent: NodeId, kind: PseudoLink.Kind
     }
     const slot = &env.cascade_db.node_storage[@intCast(node.value)];
     slot.custom_properties.deinit(allocator);
+    try cascade.Database.Storage.releaseGroups(slot, &env.cascade_db, allocator);
     slot.* = .{};
     return node;
 }

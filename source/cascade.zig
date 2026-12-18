@@ -161,6 +161,61 @@ pub const Database = struct {
     maps_live: usize = 0,
     map_bytes_freed: usize = 0,
     map_bytes_live: usize = 0,
+    /// The group structs a restyle replaced: a released block is reused by the
+    /// next allocation of its size instead of piling up in `arena`.
+    pool: Pool = .{},
+
+    /// Free lists of released blocks by size class (8 bytes), as their
+    /// addresses. A block is poisoned when released: a reader of replaced
+    /// values traps instead of rendering them.
+    pub const Pool = struct {
+        lists: [class_count]std.ArrayListUnmanaged(usize) = [_]std.ArrayListUnmanaged(usize){.empty} ** class_count,
+        /// Blocks handed out from a free list / taken from the arena.
+        hits: usize = 0,
+        misses: usize = 0,
+
+        pub const class_count = 128;
+        const max_pooled = 8 * class_count;
+        const unit = 8;
+
+        fn classOf(len: usize) usize {
+            return (len + unit - 1) / unit;
+        }
+
+        fn deinit(pool: *Pool, allocator: Allocator) void {
+            for (&pool.lists) |*list| list.deinit(allocator);
+            pool.* = .{};
+        }
+
+        /// A block for `T`: one released before, else from the arena.
+        fn alloc(db: *Database, allocator: Allocator, comptime T: type) !*T {
+            comptime assert(@alignOf(T) <= @alignOf(usize));
+            if (comptime @sizeOf(T) > max_pooled) {
+                var arena = db.arena.promote(allocator);
+                defer db.arena = arena.state;
+                return arena.allocator().create(T);
+            }
+            const list = &db.pool.lists[classOf(@sizeOf(T))];
+            if (list.pop()) |address| {
+                db.pool.hits += 1;
+                return @ptrFromInt(address);
+            }
+            db.pool.misses += 1;
+            var arena = db.arena.promote(allocator);
+            defer db.arena = arena.state;
+            const bytes = try arena.allocator().alignedAlloc(u8, .of(usize), @sizeOf(T));
+            return @ptrCast(bytes.ptr);
+        }
+
+        /// Return `ptr` to its size class.
+        fn free(db: *Database, allocator: Allocator, ptr: anytype) !void {
+            const T = @typeInfo(@TypeOf(ptr)).pointer.child;
+            if (comptime @sizeOf(T) > max_pooled) return;
+            const bytes: [*]u8 = @ptrCast(@constCast(ptr));
+            @memset(bytes[0..@sizeOf(T)], 0xAA);
+            try db.pool.lists[classOf(@sizeOf(T))].append(allocator, @intFromPtr(ptr));
+        }
+    };
 
     pub const PseudoKey = struct {
         node: Environment.NodeId,
@@ -201,6 +256,7 @@ pub const Database = struct {
         db.node_storage = &.{};
         db.pseudo_map.deinit(allocator);
         zss.custom_properties.freeMaps(db, allocator);
+        db.pool.deinit(allocator);
 
         var arena = db.arena.promote(allocator);
         defer db.arena = arena.state;
@@ -386,10 +442,7 @@ pub const Database = struct {
                             },
                             false => blk: {
                                 if (needs_init) {
-                                    var arena = db.arena.promote(allocator);
-                                    defer db.arena = arena.state;
-
-                                    const values = try arena.allocator().create(CascadedValues);
+                                    const values = try Database.Pool.alloc(db, allocator, CascadedValues);
                                     values.* = .{};
                                     map_value.* = @intFromPtr(values);
                                 }
@@ -477,9 +530,7 @@ pub const Database = struct {
                 },
                 false => {
                     if (needs_init) {
-                        var arena = db.arena.promote(allocator);
-                        defer db.arena = arena.state;
-                        const values = try arena.allocator().create(CascadedValues);
+                        const values = try Database.Pool.alloc(db, allocator, CascadedValues);
                         values.* = .{};
                         map_value.* = @intFromPtr(values);
                     }
@@ -515,9 +566,7 @@ pub const Database = struct {
                 },
                 false => {
                     if (needs_init) {
-                        var arena = db.arena.promote(allocator);
-                        defer db.arena = arena.state;
-                        const values = try arena.allocator().create(CascadedValues);
+                        const values = try Database.Pool.alloc(db, allocator, CascadedValues);
                         values.* = .{};
                         map_value.* = @intFromPtr(values);
                     }
@@ -625,9 +674,7 @@ pub const Database = struct {
                     return values;
                 },
                 false => {
-                    var arena = db.arena.promote(allocator);
-                    defer db.arena = arena.state;
-                    const values = try arena.allocator().create(CascadedValues);
+                    const values = try Database.Pool.alloc(db, allocator, CascadedValues);
                     values.* = from.*;
                     map_value.* = @intFromPtr(values);
                     return values;
@@ -639,6 +686,25 @@ pub const Database = struct {
             return (@alignOf(T) <= @alignOf(usize) and @sizeOf(T) <= @sizeOf(usize));
         }
 
+        /// Return to the pool the group structs `storage` holds (what a restyle
+        /// replaces), emptying the maps: the caller then applies the new
+        /// declaration blocks. The pending lists are not released (their
+        /// buffers stay in the arena).
+        pub fn releaseGroups(storage: *Storage, db: *Database, allocator: Allocator) !void {
+            inline for (.{ &storage.group_map, &storage.rtl_map }) |map| {
+                inline for (comptime std.enums.values(groups.Tag)) |tag| {
+                    if (map.getPtr(tag)) |value| {
+                        const CascadedValues = tag.CascadedValues();
+                        if (comptime !canFitWithinUsize(CascadedValues)) {
+                            try Database.Pool.free(db, allocator, @as(*CascadedValues, @ptrFromInt(value.*)));
+                        }
+                    }
+                }
+                map.* = .{};
+            }
+            storage.rtl_active = false;
+        }
+
         pub fn reset(storage: *Storage) void {
             storage.pending = .{};
             storage.rtl_pending = .{};
@@ -646,7 +712,7 @@ pub const Database = struct {
             storage.rtl_active = false;
             storage.computed_custom = null;
             storage.custom_properties.clearRetainingCapacity();
-            storage.group_map = .{}; // TODO: Leaks memory (but okay, because of arena allocation)
+            storage.group_map = .{}; // its structs: `releaseGroups` before this
             storage.all = null;
         }
     };
@@ -2145,11 +2211,64 @@ pub const Change = struct {
         /// in the custom property arena): `changeReach` compares them with the ones
         /// `custom_properties.resolveSubtrees` gives it.
         computed_custom: ?*const std.StringHashMapUnmanaged([]const u8) = null,
+        /// Copies of the group structs `group_map` / `rtl_map` point to, in one
+        /// buffer of the allocator `init` took: the database reuses the
+        /// originals for the next restyle (`Database.Pool`).
+        owned: []align(group_align) u8 = &.{},
+
+        const group_align = blk: {
+            var a: usize = 1;
+            for (std.enums.values(zss.values.groups.Tag)) |tag| a = @max(a, @alignOf(tag.CascadedValues()));
+            break :blk a;
+        };
+
+        pub fn init(allocator: Allocator, storage: *const Database.Storage) !Previous {
+            var self: Previous = .{
+                .group_map = storage.group_map,
+                .all = storage.all,
+                .rtl_map = storage.rtl_map,
+                .rtl_active = storage.rtl_active,
+                .computed_custom = storage.computed_custom,
+            };
+            const maps: [2]*Database.Storage.Map = .{ &self.group_map, &self.rtl_map };
+            var size: usize = 0;
+            for (maps) |map| {
+                inline for (comptime std.enums.values(zss.values.groups.Tag)) |tag| {
+                    const CascadedValues = tag.CascadedValues();
+                    if (comptime !Database.Storage.canFitWithinUsize(CascadedValues)) {
+                        if (map.getPtr(tag) != null) size = std.mem.alignForward(usize, size, @alignOf(CascadedValues)) + @sizeOf(CascadedValues);
+                    }
+                }
+            }
+            if (size == 0) return self;
+            self.owned = try allocator.alignedAlloc(u8, std.mem.Alignment.fromByteUnits(group_align), size);
+            var offset: usize = 0;
+            for (maps) |map| {
+                inline for (comptime std.enums.values(zss.values.groups.Tag)) |tag| {
+                    const CascadedValues = tag.CascadedValues();
+                    if (comptime !Database.Storage.canFitWithinUsize(CascadedValues)) {
+                        if (map.getPtr(tag)) |value| {
+                            offset = std.mem.alignForward(usize, offset, @alignOf(CascadedValues));
+                            const copy: *CascadedValues = @ptrCast(@alignCast(&self.owned[offset]));
+                            copy.* = @as(*const CascadedValues, @ptrFromInt(value.*)).*;
+                            value.* = @intFromPtr(copy);
+                            offset += @sizeOf(CascadedValues);
+                        }
+                    }
+                }
+            }
+            return self;
+        }
+
+        pub fn deinit(previous: *Previous, allocator: Allocator) void {
+            if (previous.owned.len != 0) allocator.free(previous.owned);
+            previous.owned = &.{};
+        }
     };
 
     pub fn deinit(change: *Change, allocator: Allocator) void {
-        _ = change;
-        _ = allocator;
+        if (change.previous) |*previous| previous.deinit(allocator);
+        change.previous = null;
     }
 };
 
@@ -2759,19 +2878,15 @@ pub fn restyle(indexes: *const RestyleIndexes, env: *Environment, requested: []c
         const storage = try env.cascade_db.addStorage(env.allocator, node);
         const old_hash = storage.applied_hash;
         var previous: ?Change.Previous = null;
-        if (changed != null) previous = .{
-            .group_map = storage.group_map,
-            .all = storage.all,
-            .rtl_map = storage.rtl_map,
-            .rtl_active = storage.rtl_active,
-            .computed_custom = storage.computed_custom,
-        };
+        if (changed != null) previous = try .init(temp_allocator, storage);
         // The computed custom properties stay until they are resolved again:
         // `custom_properties.resolveSubtrees` compares the new ones with them.
         const computed_custom = storage.computed_custom;
         // (The lists stay in the database's arena.)
         const old_pending = storage.pending.items;
         const old_rtl_pending = storage.rtl_pending.items;
+        // Their structs go back to the pool (the `Previous` above has copies).
+        try Database.Storage.releaseGroups(storage, &env.cascade_db, env.allocator);
         storage.reset();
         storage.computed_custom = computed_custom;
         storage.applied_hash = 0;
@@ -2801,6 +2916,7 @@ pub fn restyle(indexes: *const RestyleIndexes, env: *Environment, requested: []c
                 null;
             if (ctx.pseudo_to_decl_block_list.getPtr(key)) |blocks| {
                 const pseudo_storage = try env.cascade_db.addPseudoStorage(env.allocator, node, pseudo);
+                try Database.Storage.releaseGroups(pseudo_storage, &env.cascade_db, env.allocator);
                 pseudo_storage.reset();
                 pseudo_storage.applied_hash = 0;
                 try applyInCascadeOrder(env, pseudo_storage, blocks.items);
@@ -2808,6 +2924,7 @@ pub fn restyle(indexes: *const RestyleIndexes, env: *Environment, requested: []c
             } else if (env.cascade_db.pseudo_map.fetchRemove(key)) |removed| {
                 var storage_copy = removed.value;
                 storage_copy.custom_properties.deinit(env.allocator);
+                try Database.Storage.releaseGroups(&storage_copy, &env.cascade_db, env.allocator);
                 pseudo_changed = true;
             } else if (old_pseudo_hash != null) {
                 // Its node stays until `Environment.discardStalePseudoNodesOf`.
@@ -2823,11 +2940,16 @@ pub fn restyle(indexes: *const RestyleIndexes, env: *Environment, requested: []c
         }
         if (changed) |list_out| {
             if (pseudo_changed or storage.applied_hash != old_hash) {
-                if (pseudo_changed) previous = null;
+                if (pseudo_changed) {
+                    if (previous) |*p| p.deinit(temp_allocator);
+                    previous = null;
+                }
                 try list_out.append(temp_allocator, .{ .node = node, .previous = previous });
+                previous = null;
             }
-            previous = null;
         }
+        // No `Change` took it: its copies go.
+        if (previous) |*p| p.deinit(temp_allocator);
     }
 }
 
@@ -3223,8 +3345,8 @@ fn applySourceImpl(ctx: *RunContext, source: *const Source, env: *const Environm
                 element_collect.clearRetainingCapacity();
                 pseudo_before_collect.clearRetainingCapacity();
                 pseudo_after_collect.clearRetainingCapacity();
-        pseudo_marker_collect.clearRetainingCapacity();
-        pseudo_placeholder_collect.clearRetainingCapacity();
+                pseudo_marker_collect.clearRetainingCapacity();
+                pseudo_placeholder_collect.clearRetainingCapacity();
                 for (hit_merged.items) |entry| {
                     const bi = RunContext.BlockImportance{ .block = entry.block, .importance = entry.importance };
                     switch (entry.pseudo) {
@@ -3343,15 +3465,15 @@ fn applySourceImpl(ctx: *RunContext, source: *const Source, env: *const Environm
             const duped_elem = try allocator.dupe(RunContext.BlockImportance, element_collect.items);
             const duped_before = try allocator.dupe(RunContext.BlockImportance, pseudo_before_collect.items);
             const duped_after = try allocator.dupe(RunContext.BlockImportance, pseudo_after_collect.items);
-                const duped_marker = try allocator.dupe(RunContext.BlockImportance, pseudo_marker_collect.items);
-                const duped_placeholder = try allocator.dupe(RunContext.BlockImportance, pseudo_placeholder_collect.items);
+            const duped_marker = try allocator.dupe(RunContext.BlockImportance, pseudo_marker_collect.items);
+            const duped_placeholder = try allocator.dupe(RunContext.BlockImportance, pseudo_placeholder_collect.items);
             try full_cache.put(allocator, full_key, .{
                 .facts = facts,
                 .element_blocks = duped_elem,
                 .pseudo_before_blocks = duped_before,
                 .pseudo_after_blocks = duped_after,
-                    .pseudo_marker_blocks = duped_marker,
-                    .pseudo_placeholder_blocks = duped_placeholder,
+                .pseudo_marker_blocks = duped_marker,
+                .pseudo_placeholder_blocks = duped_placeholder,
             });
             // Populate L2 (cross cache) if first encounter of this (tag, classes)
             if (!cross_cache.contains(cross_key)) {

@@ -271,6 +271,7 @@ fn setStorage(env: *Environment, node: NodeId, block: zss.Declarations.Block) !v
     const db = &env.cascade_db;
     const slot = &db.node_storage[@intCast(node.value)];
     slot.custom_properties.deinit(env.allocator);
+    try zss.cascade.Database.Storage.releaseGroups(slot, db, env.allocator);
     slot.* = .{};
     try slot.applyDeclBlock(db, env.allocator, &env.decls, block, .normal);
 }

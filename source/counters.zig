@@ -653,6 +653,7 @@ fn buildStorage(env: *Environment, element: NodeId, node: NodeId, ua: MarkerUa) 
     const db = &env.cascade_db;
     const slot = &db.node_storage[@intCast(node.value)];
     slot.custom_properties.deinit(env.allocator);
+    try Storage.releaseGroups(slot, db, env.allocator);
     slot.* = .{};
     if (db.getPseudoStorage(element, .marker)) |src| {
         _ = try slot.copyGroup(db, env.allocator, src, .color);
