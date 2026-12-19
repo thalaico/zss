@@ -2561,6 +2561,25 @@ pub const Reach = enum {
     /// keeps its used width (`keepsInlineSize`): the element is laid out again with its
     /// ancestors, its descendants' boxes can be taken over.
     own_layout,
+    /// As `own_layout`, and the element's computed custom properties reach its
+    /// descendants (CSS Variables 1 §2: custom properties inherit): their custom values
+    /// may differ, and a `transition-property` may name one of them (CSS Transitions 1
+    /// §3), so the host still compares the subtree. Their standard computed values
+    /// change only where their var() substitutes other text
+    /// (`custom_properties.VarChange` names each of those, laid out with its subtree).
+    own_layout_custom,
+
+    /// Whether the element is laid out again with its ancestors while its descendants'
+    /// boxes can be taken over (`own_layout`, `own_layout_custom`).
+    pub fn ownLayout(self: Reach) bool {
+        return self == .own_layout or self == .own_layout_custom;
+    }
+
+    /// Whether another element may get other computed values: by inheritance
+    /// (`subtree`), or through the custom properties (`own_layout_custom`).
+    pub fn reachesDescendants(self: Reach) bool {
+        return self == .subtree or self == .own_layout_custom;
+    }
 };
 
 /// What `change` can change besides `change.node` (`Reach`). Its element takes the
@@ -2582,12 +2601,19 @@ pub fn changeReach(env: *const Environment, change: *const Change) Reach {
             if (comptime !ownLayoutGroup(tag)) layout_checked = false;
         }
     }
-    // A custom property inherits (CSS Variables 1 §2), and what var() substitutes in a
-    // descendant follows it (`custom_properties.VarChange` reports those, but a
-    // descendant's own value of it is compared too: `transition-property: --x`).
-    if (!zss.custom_properties.sameForOtherElements(env, change.node, previous.computed_custom, storage.computed_custom)) return .subtree;
     if (changed.count() != 0 and childDeclaresInherit(env, change.node, changed)) return .subtree;
-    return if (layout_checked and keepsInlineSize(storage, changed)) .own_layout else .own_values;
+    const own_layout = layout_checked and keepsInlineSize(storage, changed);
+    // A custom property inherits (CSS Variables 1 §2): its new value reaches every
+    // descendant that does not shadow it, so a descendant's custom values can change,
+    // and with them what its var() substitutes and what a `transition-property` of one
+    // of them compares (`custom_properties.VarChange` names each element whose
+    // substitution changed, and the host lays each of those out with its subtree). A
+    // descendant whose substitution did not change has the computed values it had,
+    // its boxes can be taken over: for layout the element alone is blocked, as with
+    // `.own_layout`; the transitions still compare the subtree.
+    const custom_reaches = !zss.custom_properties.sameForOtherElements(env, change.node, previous.computed_custom, storage.computed_custom);
+    if (custom_reaches) return if (own_layout) .own_layout_custom else .subtree;
+    return if (own_layout) .own_layout else .own_values;
 }
 
 /// Whether the element of `storage`, restyled with a change of the groups `changed` (each
