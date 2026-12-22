@@ -150,7 +150,19 @@ pub const Source = struct {
 
 /// A structure capable of storing the cascaded values of all CSS properties for every document node.
 pub const Database = struct {
-    node_storage: []Storage = &.{},
+    /// Node value -> storage id (`no_storage`: none), 4 bytes a node. The
+    /// storages themselves are dense, one per node that has cascaded values
+    /// (elements and pseudo-elements), in `storage_blocks`: indexed by every
+    /// node value, a full Storage (640 B) per slot cost a text node as much as
+    /// an element.
+    node_index: []u32 = &.{},
+    /// `Storage`s in fixed-size blocks: appending a storage never moves the
+    /// ones before it, so a `*Storage` stays valid while the database lives.
+    storage_blocks: std.ArrayListUnmanaged([]Storage) = .empty,
+    storage_count: u32 = 0,
+    /// What `getStorage` answers for a node without storage: an empty storage,
+    /// as the per-node array always gave. Read only - never written.
+    empty_storage: Storage = .{},
     /// Cascaded values for pseudo-elements (::before/::after) keyed by (node, pseudo).
     pseudo_map: std.AutoHashMapUnmanaged(PseudoKey, Storage) = .empty,
     arena: std.heap.ArenaAllocator.State = .{},
@@ -261,8 +273,8 @@ pub const Database = struct {
     };
 
     pub fn initNodes(db: *Database, allocator: Allocator, node_count: u32) !void {
-        db.node_storage = try allocator.alloc(Storage, node_count);
-        @memset(db.node_storage, .{});
+        db.node_index = try allocator.alloc(u32, node_count);
+        @memset(db.node_index, no_storage);
     }
 
     /// The bytes the database's arenas hold (cascaded and custom property
@@ -275,23 +287,27 @@ pub const Database = struct {
 
     /// Make room for `node_count` nodes, keeping the cascaded values held.
     pub fn ensureNodes(db: *Database, allocator: Allocator, node_count: u32) !void {
-        if (db.node_storage.len >= node_count) return;
-        const old = db.node_storage.len;
-        db.node_storage = try allocator.realloc(db.node_storage, @max(node_count, old + old / 2));
-        @memset(db.node_storage[old..], .{});
+        if (db.node_index.len >= node_count) return;
+        const old = db.node_index.len;
+        db.node_index = try allocator.realloc(db.node_index, @max(node_count, old + old / 2));
+        @memset(db.node_index[old..], no_storage);
     }
 
     pub fn deinit(db: *Database, allocator: Allocator) void {
-        for (db.node_storage) |*storage| {
-            storage.custom_properties.deinit(allocator);
+        for (0..db.storage_blocks.items.len) |b| {
+            const block = db.storageBlock(b) orelse break;
+            for (block) |*storage| storage.custom_properties.deinit(allocator);
         }
+        for (db.storage_blocks.items) |block| allocator.free(block);
+        db.storage_blocks.deinit(allocator);
+        db.storage_count = 0;
         var pseudo_it = db.pseudo_map.valueIterator();
         while (pseudo_it.next()) |storage| {
             storage.custom_properties.deinit(allocator);
         }
 
-        allocator.free(db.node_storage);
-        db.node_storage = &.{};
+        allocator.free(db.node_index);
+        db.node_index = &.{};
         db.pseudo_map.deinit(allocator);
         zss.custom_properties.freeMaps(db, allocator);
         db.pool.deinit(allocator);
@@ -304,14 +320,55 @@ pub const Database = struct {
         custom_arena.deinit();
     }
 
-    pub fn addStorage(db: *Database, _: Allocator, node: Environment.NodeId) !*Storage {
-        return &db.node_storage[@intCast(node.value)];
+    pub const storage_block = 256;
+    pub const no_storage = std.math.maxInt(u32);
+
+    /// The id-th storage (its address is stable).
+    pub fn storageAt(db: *const Database, id: u32) *Storage {
+        return &db.storage_blocks.items[id / storage_block][id % storage_block];
     }
 
+    /// The used storages of block `b` (`storage_count` bounds the last block),
+    /// or null past the last used one.
+    pub fn storageBlock(db: *const Database, b: usize) ?[]Storage {
+        const first = b * storage_block;
+        if (first >= db.storage_count) return null;
+        return db.storage_blocks.items[b][0..@min(storage_block, db.storage_count - first)];
+    }
+
+    /// The storage of `node` for writing: the one it has, or a new one.
+    pub fn addStorage(db: *Database, allocator: Allocator, node: Environment.NodeId) !*Storage {
+        const value: u32 = @intCast(node.value);
+        if (value >= db.node_index.len) {
+            const old = db.node_index.len;
+            db.node_index = try allocator.realloc(db.node_index, @max(@as(usize, value) + 1, old + old / 2));
+            @memset(db.node_index[old..], no_storage);
+        }
+        if (db.node_index[value] != no_storage) return db.storageAt(db.node_index[value]);
+        const id = db.storage_count;
+        if (id == db.storage_blocks.items.len * storage_block) {
+            const block = try allocator.alloc(Storage, storage_block);
+            @memset(block, .{});
+            try db.storage_blocks.append(allocator, block);
+        }
+        db.storage_count = id + 1;
+        db.node_index[value] = id;
+        return db.storageAt(id);
+    }
+
+    /// The storage of `node`, or an empty one it never had (`empty_storage`,
+    /// for reading only), or null past the node values the database covers.
     pub fn getStorage(db: *const Database, node: Environment.NodeId) ?*Storage {
-        const index: u32 = @intCast(node.value);
-        if (index >= db.node_storage.len) return null;
-        return &db.node_storage[index];
+        return db.ownStorage(node) orelse @constCast(&db.empty_storage);
+    }
+
+    /// The storage of `node` if it has one (for a writer or a releaser).
+    pub fn ownStorage(db: *const Database, node: Environment.NodeId) ?*Storage {
+        const value: u32 = @intCast(node.value);
+        if (value >= db.node_index.len) return null;
+        const id = db.node_index[value];
+        if (id == no_storage) return null;
+        return db.storageAt(id);
     }
 
     pub fn addPseudoStorage(db: *Database, allocator: Allocator, node: Environment.NodeId, pseudo: selectors.PseudoElement) !*Storage {

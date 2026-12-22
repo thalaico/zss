@@ -2342,11 +2342,6 @@ pub fn createPseudoNodes(env: *Environment) !void {
         env.node_properties.nodes = try allocator.realloc(env.node_properties.nodes, total);
         @memset(env.node_properties.nodes[old..], .{});
     }
-    if (env.cascade_db.node_storage.len < total) {
-        const old = env.cascade_db.node_storage.len;
-        env.cascade_db.node_storage = try allocator.realloc(env.cascade_db.node_storage, total);
-        @memset(env.cascade_db.node_storage[old..], .{});
-    }
 
     for (keys.items, texts.items, runs.items, lists.items) |key, text, n, list| {
         const kept = env.pseudo_nodes.contains(key);
@@ -2376,7 +2371,7 @@ pub fn createPseudoNodes(env: *Environment) !void {
         // and reports a change).
         if (!(kept and list)) env.node_properties.nodes[@intCast(text_node.value)] = .{ .category = .text, .text = text };
         const removed = env.cascade_db.pseudo_map.fetchRemove(key).?;
-        const slot = &env.cascade_db.node_storage[@intCast(element.value)];
+        const slot = try env.cascade_db.addStorage(allocator, element);
         slot.custom_properties.deinit(allocator);
         try cascade.Database.Storage.release(slot, &env.cascade_db, allocator);
         slot.* = removed.value;
@@ -2615,9 +2610,7 @@ pub fn resetNodeProperties(env: *Environment, node: NodeId) void {
 /// Return to the pool what the cascade held for `node`, which is gone for good
 /// (a NodeId is not reused): its storage's cascaded values and pending lists.
 pub fn releaseNodeStorage(env: *Environment, node: NodeId) void {
-    const index: usize = @intCast(node.value);
-    if (index >= env.cascade_db.node_storage.len) return;
-    const storage = &env.cascade_db.node_storage[index];
+    const storage = env.cascade_db.ownStorage(node) orelse return;
     storage.custom_properties.deinit(env.allocator);
     cascade.Database.Storage.release(storage, &env.cascade_db, env.allocator) catch {};
     storage.* = .{};
@@ -2656,7 +2649,8 @@ pub fn addTableWrapper(env: *Environment, parent: NodeId, kind: TableWrapper.Kin
     const allocator = env.allocator;
     const node = try env.createPseudoNode(parent, .table_wrapper, null);
     const db = &env.cascade_db;
-    try db.node_storage[@intCast(node.value)].applyDeclBlock(db, allocator, &env.decls, block, .normal);
+    const storage = try db.addStorage(allocator, node);
+    try storage.applyDeclBlock(db, allocator, &env.decls, block, .normal);
     var owned: std.ArrayListUnmanaged(NodeId) = .empty;
     try owned.appendSlice(allocator, run);
     try env.table_wrappers.put(allocator, node.value, .{ .kind = kind, .parent = parent, .run = owned });
@@ -2786,11 +2780,6 @@ pub fn createPseudoNode(env: *Environment, parent: NodeId, kind: PseudoLink.Kind
         env.node_properties.nodes = try allocator.realloc(env.node_properties.nodes, total);
         @memset(env.node_properties.nodes[old..], .{});
     }
-    if (env.cascade_db.node_storage.len < total) {
-        const old = env.cascade_db.node_storage.len;
-        env.cascade_db.node_storage = try allocator.realloc(env.cascade_db.node_storage, total);
-        @memset(env.cascade_db.node_storage[old..], .{});
-    }
     const node: NodeId = .{ .group = group, .value = env.allocPseudoValue() };
     const text_node: ?NodeId = if (text != null) .{ .group = group, .value = env.allocPseudoValue() } else null;
     try env.pseudo_links.put(allocator, node.value, .{ .parent = parent, .child = text_node, .kind = kind });
@@ -2799,7 +2788,7 @@ pub fn createPseudoNode(env: *Environment, parent: NodeId, kind: PseudoLink.Kind
         try env.pseudo_links.put(allocator, t.value, .{ .parent = node, .child = null, .kind = .text });
         env.node_properties.nodes[@intCast(t.value)] = .{ .category = .text, .text = text.? };
     }
-    const slot = &env.cascade_db.node_storage[@intCast(node.value)];
+    const slot = try env.cascade_db.addStorage(allocator, node);
     slot.custom_properties.deinit(allocator);
     try cascade.Database.Storage.release(slot, &env.cascade_db, allocator);
     slot.* = .{};
@@ -2826,11 +2815,6 @@ pub fn setPseudoTextRuns(env: *Environment, node: NodeId, runs: []const []const 
             const len = env.node_properties.nodes.len;
             env.node_properties.nodes = try allocator.realloc(env.node_properties.nodes, total);
             @memset(env.node_properties.nodes[len..], .{});
-        }
-        if (env.cascade_db.node_storage.len < total) {
-            const len = env.cascade_db.node_storage.len;
-            env.cascade_db.node_storage = try allocator.realloc(env.cascade_db.node_storage, total);
-            @memset(env.cascade_db.node_storage[len..], .{});
         }
     }
     var prev: ?NodeId = null;

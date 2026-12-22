@@ -306,7 +306,10 @@ fn resolveSubtree(resolver: *Resolver, root: NodeId, root_parent_map: ?*const Ma
 pub fn sweepMaps(db: *zss.cascade.Database, allocator: Allocator, temp: Allocator) !void {
     if (db.computed_maps.items.len <= 2 * db.maps_live) return;
     var marked: std.AutoHashMapUnmanaged(usize, void) = .empty;
-    for (db.node_storage) |*s| if (s.computed_custom) |m| try marked.put(temp, @intFromPtr(m), {});
+    for (0..db.storage_blocks.items.len) |b| {
+        const block = db.storageBlock(b) orelse break;
+        for (block) |*s| if (s.computed_custom) |m| try marked.put(temp, @intFromPtr(m), {});
+    }
     var it = db.pseudo_map.valueIterator();
     while (it.next()) |s| if (s.computed_custom) |m| try marked.put(temp, @intFromPtr(m), {});
     var live: usize = 0;

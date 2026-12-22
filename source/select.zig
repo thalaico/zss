@@ -269,7 +269,7 @@ pub fn prune(env: *Environment, seen: *const std.AutoHashMapUnmanaged(usize, voi
 
 fn setStorage(env: *Environment, node: NodeId, block: zss.Declarations.Block) !void {
     const db = &env.cascade_db;
-    const slot = &db.node_storage[@intCast(node.value)];
+    const slot = try db.addStorage(env.allocator, node);
     slot.custom_properties.deinit(env.allocator);
     try zss.cascade.Database.Storage.release(slot, db, env.allocator);
     slot.* = .{};

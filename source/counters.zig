@@ -651,7 +651,7 @@ fn reconcile(env: *Environment, allocator: Allocator, arena: Allocator, wanted: 
 /// to a marker, then the UA rules under them.
 fn buildStorage(env: *Environment, element: NodeId, node: NodeId, ua: MarkerUa) !void {
     const db = &env.cascade_db;
-    const slot = &db.node_storage[@intCast(node.value)];
+    const slot = try db.addStorage(env.allocator, node);
     slot.custom_properties.deinit(env.allocator);
     try Storage.release(slot, db, env.allocator);
     slot.* = .{};
