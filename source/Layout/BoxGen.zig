@@ -1437,7 +1437,7 @@ pub fn propagatesOverflowToViewport(layout: *Layout, node: NodeId) bool {
     if (parent.parent(env) != null) return false;
     const body = propagatingBody(layout, parent) orelse return false;
     if (body.value != node.value) return false;
-    const root_bgc = layout.computer.box_gen_stage.nodes[@intCast(parent.value)];
+    const root_bgc = layout.computer.stageEntry(.box_gen, parent) orelse return true;
     const root_bs = root_bgc.box_style orelse return true;
     const computed_root, _ = solve.boxStyle(root_bs, .root, false);
     return zss.values.types.OverflowAxes.of(computed_root).isVisible();
@@ -1452,7 +1452,7 @@ fn writeBlockCosmetic(
     containing_block_height: ?math.Unit,
     position: BoxTree.BoxStyle.Position,
 ) !void {
-    const bgc = layout.computer.box_gen_stage.nodes[@intCast(node.value)];
+    const bgc = layout.computer.stageEntry(.box_gen, node) orelse return;
 
     const color_specified = bgc.color orelse return;
     _, const used_color = solve.colorProperty(color_specified);
@@ -1542,7 +1542,7 @@ pub fn writeBlockBackground(layout: *Layout, subtree: Subtree.View, index: Subtr
         background_ptr.* = .{};
         return;
     };
-    const entry = layout.computer.box_gen_stage.nodes[@intCast(source.value)];
+    const entry = layout.computer.stageEntry(.box_gen, source) orelse return;
     const color = entry.color orelse return;
     const bg_color = entry.background_color orelse return;
     const bg_clip = entry.background_clip orelse return;
@@ -1599,7 +1599,7 @@ pub fn propagatingBody(layout: *Layout, root: NodeId) ?NodeId {
 /// Whether any containment is active on element `node` (CSS Contain 2 §2: `contain`,
 /// or what `content-visibility` and `container-type` turn on).
 fn containmentActive(layout: *Layout, node: NodeId, comptime place: enum { root, not_root }) bool {
-    const entry = layout.computer.box_gen_stage.nodes[@intCast(node.value)];
+    const entry = layout.computer.stageEntry(.box_gen, node) orelse return false;
     const specified = entry.box_style orelse return false;
     const computed, _ = solve.boxStyle(specified, switch (place) {
         .root => .root,
@@ -1611,7 +1611,7 @@ fn containmentActive(layout: *Layout, node: NodeId, comptime place: enum { root,
 
 /// `background-image: none` on every layer and a transparent `background-color`.
 fn transparentBackground(layout: *Layout, node: NodeId) bool {
-    const entry = layout.computer.box_gen_stage.nodes[@intCast(node.value)];
+    const entry = layout.computer.stageEntry(.box_gen, node) orelse return true;
     const bg = entry.background orelse return true;
     for (bg.image) |image| if (image != .none) return false;
     const bg_color = entry.background_color orelse return true;

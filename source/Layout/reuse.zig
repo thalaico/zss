@@ -239,7 +239,7 @@ fn repaintBlock(layout: *Layout, ref: BlockRef, node: NodeId) !void {
     const tree = layout.box_tree.ptr;
     const view = tree.getSubtree(ref.subtree).view();
     if (view.items(.type)[ref.index] != .block) return;
-    const entry = layout.computer.box_gen_stage.nodes[@intCast(node.value)];
+    const entry = layout.computer.stageEntry(.box_gen, node) orelse return;
     const color = entry.color orelse return;
     const solve = @import("solve.zig");
     _, const used_color = solve.colorProperty(color);

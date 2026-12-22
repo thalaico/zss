@@ -19,6 +19,10 @@ const ComputedValues = groups.Tag.ComputedValues;
 const solve = @import("./solve.zig");
 const form_controls = @import("./form_controls.zig");
 
+/// `StageData.current_entry`: the current node keeps no entry in the table
+/// (a text node, whose computed values are transient).
+const no_entry = std.math.maxInt(u32);
+
 const StyleComputer = @This();
 
 pub const Stage = enum {
@@ -36,20 +40,36 @@ pub const Stage = enum {
 /// layout pass did not compute it for this element.
 pub const NodeComputedValues = BoxGenComputedValues;
 
-/// The per-element computed values retained after layout, indexed by
-/// `NodeId.value`. Owned by the `BoxTree` that layout produced; freed by
-/// `BoxTree.deinit`. Slices inside the values (multi-value groups such as
-/// `background`) point into the `Environment`'s cascade storage, so the
-/// table is only valid while that `Environment` is alive. It may be longer
-/// than the document's node count (empty entries; `adoptTable`).
+/// The per-element computed values retained after layout. `entries` holds
+/// one entry per node that has computed values (elements and pseudo-elements,
+/// in the order they were first computed); `index` maps a node value to its
+/// entry (`none`: no computed values - text nodes, and the values past the
+/// document a table reserves for future nodes). A node-indexed table of full
+/// entries cost every Lexbor node a slot (~2.5 KB each, text nodes included);
+/// this keeps 4 bytes a node for the slots and the entry bytes for the
+/// ~2300 elements of a page. Slices inside the values (multi-value groups
+/// such as `background`) point into the `Environment`'s cascade storage, so
+/// the table is only valid while that `Environment` is alive.
 pub const ComputedStyles = struct {
-    nodes: []NodeComputedValues = &.{},
+    entries: []NodeComputedValues = &.{},
+    index: []u32 = &.{},
 
     pub const empty: ComputedStyles = .{};
+    pub const none: u32 = std.math.maxInt(u32);
 
     pub fn deinit(cs: *ComputedStyles, allocator: Allocator) void {
-        allocator.free(cs.nodes);
-        cs.nodes = &.{};
+        allocator.free(cs.entries);
+        allocator.free(cs.index);
+        cs.* = .empty;
+    }
+
+    /// The stored entry of `value` (mutable), for a caller that restores one
+    /// it saved (`PageLayout.dropStyleOnly`).
+    pub fn entryOf(cs: *ComputedStyles, value: u32) ?*NodeComputedValues {
+        if (value >= cs.index.len) return null;
+        const e = cs.index[value];
+        if (e == none) return null;
+        return &cs.entries[e];
     }
 
     /// The computed values for `node`, or `null` if layout never computed
@@ -59,8 +79,10 @@ pub const ComputedStyles = struct {
     /// nodes have no entry (computed values belong to elements).
     pub fn get(cs: *const ComputedStyles, node: NodeId) ?*const NodeComputedValues {
         const index = node.value;
-        if (index >= cs.nodes.len) return null;
-        const values = &cs.nodes[index];
+        if (index >= cs.index.len) return null;
+        const e = cs.index[index];
+        if (e == none) return null;
+        const values = &cs.entries[e];
         if (values.box_style == null) return null;
         return values;
     }
@@ -126,9 +148,16 @@ box_gen_stage: StageData(.box_gen) = .{},
 
 fn StageData(comptime stage: Stage) type {
     return struct {
-        nodes: []stage.ComputedValues() = &.{},
+        /// As `ComputedStyles.entries`: dense, grown by append.
+        entries: ArrayListUnmanaged(stage.ComputedValues()) = .empty,
+        /// As `ComputedStyles.index`: node value -> entry (`ComputedStyles.none`).
+        /// Grown to cover every node value a layout visits (pseudo-element
+        /// values go past the document's count).
+        index: []u32 = &.{},
         current_computed: stage.ComputedValues() = undefined,
+        /// The node value and the entry of `current_computed`.
         current_index: u32 = 0,
+        current_entry: u32 = 0,
         /// The nodes this layout has visited: their entries were reset on
         /// the first visit (`setCurrentNode`).
         visited: std.DynamicBitSetUnmanaged = .{},
@@ -140,21 +169,55 @@ fn StageData(comptime stage: Stage) type {
         /// Indexed by node value; values past its end count as blocked.
         blocked: ?[]const bool = null,
 
+        fn entryAt(s: *const @This(), value: usize) ?u32 {
+            if (value >= s.index.len) return null;
+            const e = s.index[value];
+            return if (e == ComputedStyles.none) null else e;
+        }
+
+        /// The entry of `value`, appended when it has none. The entries grow in
+        /// fixed chunks: the c_allocator never gives spare capacity back (its
+        /// resize accepts a shrink without freeing), so a 1.5x growth step
+        /// would stay resident; a chunk wastes at most 255 entries and costs
+        /// one copy per 256 new ones.
+        fn ensureEntry(s: *@This(), allocator: Allocator, value: usize) !u32 {
+            if (s.entryAt(value)) |e| return e;
+            if (s.entries.items.len == s.entries.capacity) {
+                const want = std.mem.alignForward(usize, s.entries.items.len + 1, 256);
+                try s.entries.ensureTotalCapacityPrecise(allocator, want);
+            }
+            try s.entries.append(allocator, .{});
+            const e: u32 = @intCast(s.entries.items.len - 1);
+            s.index[value] = e;
+            return e;
+        }
+
+        /// Make `index` cover `value` (the node value), filling new slots with none.
+        fn ensureIndex(s: *@This(), allocator: Allocator, value: u32) !void {
+            if (value < s.index.len) return;
+            const old_len = s.index.len;
+            const new_len = @max(@as(usize, value) + 1, old_len + old_len / 4);
+            s.index = try allocator.realloc(s.index, new_len);
+            @memset(s.index[old_len..], ComputedStyles.none);
+        }
+
         /// The current-node state, for computing another element's values
         /// in the middle of the current one's (`Layout.commitContents`).
         pub const SavedCurrent = struct {
             computed: stage.ComputedValues(),
             index: u32,
+            entry: u32,
             saved: stage.ComputedValues(),
         };
 
         pub fn saveCurrent(s: *const @This()) SavedCurrent {
-            return .{ .computed = s.current_computed, .index = s.current_index, .saved = s.saved };
+            return .{ .computed = s.current_computed, .index = s.current_index, .entry = s.current_entry, .saved = s.saved };
         }
 
         pub fn restoreCurrent(s: *@This(), c: SavedCurrent) void {
             s.current_computed = c.computed;
             s.current_index = c.index;
+            s.current_entry = c.entry;
             s.saved = c.saved;
         }
     };
@@ -190,21 +253,20 @@ fn stageConst(sc: *const StyleComputer, comptime stage: Stage) *const StageData(
     };
 }
 
-/// Allocate the per-node table for `stage` with `allocator` — the allocator
+/// Allocate the per-node index for `stage` with `allocator` — the allocator
 /// that will own the table once `takeStage` hands it to the `BoxTree`.
 pub fn ensureCapacity(sc: *StyleComputer, comptime stage: Stage, allocator: Allocator, count: u32) !void {
     const s = sc.stagePtr(stage);
-    // Raw allocation: `Allocator.alloc` fills new memory with 0xAA in safe
-    // builds, and the table (~880 B per node, 13 MB for a 15k-node page)
-    // is overwritten with `.{}` on the next line anyway.
-    // The table is a quarter longer than the document (empty entries), so
-    // the incremental layouts after DOM insertions grow into it rather than
-    // copying it (`adoptTable`).
-    const T = stage.ComputedValues();
+    // The index is a quarter longer than the document: pseudo-element values
+    // (::before / ::after / ::marker and their text runs) go past the
+    // document's node count, and the incremental layouts after DOM insertions
+    // grow into it rather than copying it (`adoptTable`). Entries are
+    // allocated as they are computed: a text node costs its 4-byte index slot
+    // only, not a full entry.
     const len = count + count / 4;
-    const bytes = allocator.rawAlloc(@sizeOf(T) * len, .of(T), @returnAddress()) orelse return error.OutOfMemory;
-    s.nodes = @as([*]T, @ptrCast(@alignCast(bytes)))[0..len];
-    @memset(s.nodes, .{});
+    s.index = try allocator.alloc(u32, len);
+    @memset(s.index, ComputedStyles.none);
+    s.entries = .empty;
     try s.visited.resize(sc.allocator, count, false);
     s.visited.unsetAll();
     s.blocked = null;
@@ -219,23 +281,23 @@ pub fn ensureCapacity(sc: *StyleComputer, comptime stage: Stage, allocator: Allo
 pub fn adoptTable(sc: *StyleComputer, comptime stage: Stage, allocator: Allocator, previous: *ComputedStyles, count: u32, blocked: []const bool) !void {
     comptime assert(stage == .box_gen);
     const s = sc.stagePtr(stage);
-    var nodes = previous.nodes;
-    previous.nodes = &.{};
-    // The table may be longer than the document (entries past the node
-    // count are empty); it grows by a quarter at a time, as mutations add
-    // nodes a few at a time and each growth copies it (~1 KB per node).
-    if (nodes.len < count) {
-        const old_len = nodes.len;
+    s.entries = .{ .items = previous.entries, .capacity = previous.entries.len };
+    previous.entries = &.{};
+    s.index = previous.index;
+    previous.index = &.{};
+    // The table may be longer than the document (values past the node count
+    // are pseudo-elements'); it grows by a quarter at a time, as mutations
+    // add nodes a few at a time and each growth copies the index only.
+    if (s.index.len < count) {
+        const old_len = s.index.len;
         const new_len = @max(count, old_len + old_len / 4);
-        nodes = allocator.realloc(nodes, new_len) catch |err| {
-            allocator.free(nodes);
-            return err;
-        };
-        @memset(nodes[old_len..], .{});
+        s.index = try allocator.realloc(s.index, new_len);
+        @memset(s.index[old_len..], ComputedStyles.none);
     }
-    s.nodes = nodes;
-    for (nodes[0..count], 0..) |*entry, value| {
-        if (value >= blocked.len or blocked[value]) entry.* = .{};
+    for (0..@min(count, s.index.len)) |value| {
+        if (value >= blocked.len or blocked[value]) {
+            if (s.entryAt(value)) |e| s.entries.items[e] = .{};
+        }
     }
     try s.visited.resize(sc.allocator, count, false);
     s.visited.unsetAll();
@@ -248,10 +310,8 @@ pub fn adoptTable(sc: *StyleComputer, comptime stage: Stage, allocator: Allocato
 /// (`Layout/reuse.zig` repaint). Its parent's entry must be current.
 pub fn refreshPaintValues(sc: *StyleComputer, comptime stage: Stage, node: NodeId) void {
     const s = sc.stagePtr(stage);
-    const index: usize = @intCast(node.value);
-    if (index >= s.nodes.len) return;
     if (sc.env.getNodeProperty(.category, node) != .element) return;
-    const entry = &s.nodes[index];
+    const entry = &s.entries.items[s.entryAt(node.value) orelse return];
     if (entry.box_style == null) return;
     const cascaded: *const CascadeStorage = sc.env.cascade_db.getStorage(node) orelse &.{};
     entry.color = sc.getSpecifiedValueForElement(stage, .color, node, cascaded);
@@ -290,23 +350,28 @@ pub fn visitedNode(sc: *const StyleComputer, comptime stage: Stage, node: NodeId
 /// and treat it as not visited (its table entry is complete).
 pub fn keepCurrentNode(sc: *StyleComputer, comptime stage: Stage) void {
     const s = sc.stagePtr(stage);
-    s.nodes[s.current_index] = s.saved;
+    if (s.current_entry == no_entry) return;
+    s.entries.items[s.current_entry] = s.saved;
     s.visited.unset(s.current_index);
 }
 
 pub fn deinitStage(sc: *StyleComputer, comptime stage: Stage, allocator: Allocator) void {
-    allocator.free(sc.stagePtr(stage).nodes);
-    sc.stagePtr(stage).nodes = &.{};
+    const s = sc.stagePtr(stage);
+    s.entries.deinit(allocator);
+    if (s.index.len > 0) allocator.free(s.index);
+    s.index = &.{};
 }
 
-/// Move the box-generation stage's per-node table out of the computer so it
+/// Move the box-generation stage's table out of the computer so it
 /// outlives layout. The caller (`Layout.run`) stores it on the `BoxTree`.
 pub fn takeStage(sc: *StyleComputer, comptime stage: Stage) ComputedStyles {
     comptime assert(stage == .box_gen);
     const s = sc.stagePtr(stage);
-    const nodes = s.nodes;
-    s.nodes = &.{};
-    return .{ .nodes = nodes };
+    const entries = s.entries.items;
+    s.entries = .empty;
+    const index = s.index;
+    s.index = &.{};
+    return .{ .entries = entries, .index = index };
 }
 
 /// Stage whichever of the inherited/cosmetic groups of the current element
@@ -374,15 +439,36 @@ pub fn setCurrentNode(sc: *StyleComputer, comptime stage: Stage, node: NodeId) !
     const index: u32 = @intCast(node.value);
     const s = sc.stagePtr(stage);
     s.current_index = index;
+    // Only elements keep computed values in the table: a text node's are
+    // transient (nothing reads them back after its visit; `InheritedValue`
+    // reads its parent's entry). Creating one would cost a full entry per
+    // text node - the slots this table no longer has.
+    if (sc.env.getNodeProperty(.category, node) != .element) {
+        s.current_entry = no_entry;
+        s.current_computed = .{};
+        return;
+    }
+    try s.ensureIndex(sc.allocator, index);
     if (s.visited.isSet(index)) {
-        s.current_computed = s.nodes[index];
+        s.current_entry = s.index[index];
+        s.current_computed = s.entries.items[s.current_entry];
     } else {
         // First visit in this layout: start from no computed values, as a
         // fresh table would (a retained table holds the previous layout's).
         s.visited.set(index);
-        if (s.blocked != null) {
-            s.saved = s.nodes[index];
-            s.nodes[index] = .{};
+        if (s.entryAt(index)) |e| {
+            s.current_entry = e;
+            if (s.blocked != null) {
+                s.saved = s.entries.items[e];
+                s.entries.items[e] = .{};
+            }
+        } else {
+            // No entry yet: append one. (`ensureEntry` may move the entries;
+            // no pointer into them is held across this call.)
+            s.current_entry = s.ensureEntry(sc.allocator, index) catch |err| {
+                s.visited.unset(index);
+                return err;
+            };
         }
         s.current_computed = .{};
     }
@@ -390,7 +476,8 @@ pub fn setCurrentNode(sc: *StyleComputer, comptime stage: Stage, node: NodeId) !
 
 pub fn commitNode(sc: *StyleComputer, comptime stage: Stage) void {
     const s = sc.stagePtr(stage);
-    s.nodes[s.current_index] = s.current_computed;
+    if (s.current_entry == no_entry) return;
+    s.entries.items[s.current_entry] = s.current_computed;
 }
 
 /// Fill in the groups layout itself never stages (it reads their specified
@@ -624,7 +711,7 @@ pub fn computeTransform(specified: SpecifiedValues(.transform), basis: types.Fon
 /// parent on the fly, so node order does not matter.
 pub fn completeTable(sc: *StyleComputer, comptime stage: Stage, group: Environment.NodeGroup) !void {
     const s = sc.stagePtr(stage);
-    for (0..@min(s.nodes.len, sc.env.node_count)) |index| {
+    for (0..@min(s.index.len, sc.env.node_count)) |index| {
         // Pseudo-element nodes share the document's node values in a group of their
         // own: completed under the document's group they would have no parent, and
         // their `rem` would take their own font size as the root's.
@@ -690,20 +777,23 @@ pub fn restyleInPlace(
 ) !void {
     const count: usize = env.node_count;
     assert(computed.len >= count and box_unknown.len >= count);
-    if (table.nodes.len < count) {
+    if (table.index.len < count) {
         // As `adoptTable`: a quarter at a time.
-        const old_len = table.nodes.len;
-        table.nodes = try allocator.realloc(table.nodes, @max(count, old_len + old_len / 4));
-        @memset(table.nodes[old_len..], .{});
+        const old_len = table.index.len;
+        table.index = try allocator.realloc(table.index, @max(count, old_len + old_len / 4));
+        @memset(table.index[old_len..], ComputedStyles.none);
     }
-    const nodes = table.nodes;
     var sc = StyleComputer.init(env, allocator);
     sc.fonts = fonts;
     defer sc.deinit();
     sc.active_stage = .box_gen;
     const s = &sc.box_gen_stage;
-    s.nodes = nodes;
-    defer s.nodes = &.{};
+    s.entries = .{ .items = table.entries, .capacity = table.entries.len };
+    defer s.entries = .empty;
+    defer table.entries = s.entries.items;
+    s.index = table.index;
+    defer s.index = &.{};
+    defer table.index = s.index;
     try s.visited.resize(allocator, count, false);
     s.visited.unsetAll();
     // (`setCurrentNode` empties an entry at its first visit, as for a blocked node.)
@@ -721,7 +811,9 @@ pub fn restyleInPlace(
         const doc_group = root.group;
         for (0..count) |value| {
             const listed = value < restyled.?.len and restyled.?[value];
-            if (!listed and nodes[value].box_style != null) continue;
+            if (!listed) {
+                if (s.entryAt(value)) |e| if (s.entries.items[e].box_style != null) continue;
+            }
             const node: NodeId = .{ .group = if (env.pseudo_group) |g| (if (env.pseudo_links.contains(value)) g else doc_group) else doc_group, .value = value };
             if (env.getNodeProperty(.category, node) != .element) continue;
             var depth: u32 = 0;
@@ -754,7 +846,7 @@ pub fn restyleInPlace(
             if (value >= count or done.isSet(value)) continue;
             done.set(value);
             if (env.getNodeProperty(.category, node) != .element) continue;
-            const before = nodes[value];
+            const before: NodeComputedValues = if (s.entryAt(value)) |e| s.entries.items[e] else .{};
             if (!saved.contains(@intCast(value))) try saved.put(allocator, @intCast(value), before);
             const is_root = root.eql(node);
             // Box generation visits it unless a box ancestor is `display: none`, or it
@@ -764,7 +856,7 @@ pub fn restyleInPlace(
             var up = env.boxParent(node);
             while (up) |a| : (up = env.boxParent(a)) {
                 top = a;
-                if (a.value < nodes.len) if (nodes[a.value].box_style) |b| if (b.display == .none) {
+                if (s.entryAt(a.value)) |e| if (s.entries.items[e].box_style) |b| if (b.display == .none) {
                     visited = false;
                 };
             }
@@ -785,7 +877,7 @@ pub fn restyleInPlace(
                     const c, _ = solve.boxStyle(specified, .root, false);
                     break :blk c;
                 }
-                const c, _ = solve.boxStyle(specified, .not_root, parentBlockifies(env, nodes, node));
+                const c, _ = solve.boxStyle(specified, .not_root, parentBlockifies(env, s, node));
                 break :blk c;
             };
             sc.setComputedValue(.box_gen, .box_style, sc.withBoxStyleMetrics(.box_gen, node, box_style));
@@ -801,14 +893,15 @@ pub fn restyleInPlace(
                 if (b.display != box_style.display or b.position != box_style.position or b.content_visibility != box_style.content_visibility) box_unknown[value] = true;
             } else box_unknown[value] = true;
 
-            const changed = !std.meta.eql(before, nodes[value]);
+            const after = s.entries.items[s.current_entry];
+            const changed = !std.meta.eql(before, after);
             // `rem` everywhere follows the root's font size.
             if (is_root and changed and !all) {
                 const font_before: ?f32 = if (before.font) |f| f.font_size.px_val() else null;
-                const font_now: ?f32 = if (nodes[value].font) |f| f.font_size.px_val() else null;
+                const font_now: ?f32 = if (after.font) |f| f.font_size.px_val() else null;
                 if (font_before != font_now) all = true;
             }
-            if (!all and !(changed and childrenTakeChange(env, node, &before, &nodes[value]))) continue;
+            if (!all and !(changed and childrenTakeChange(env, node, &before, &after))) continue;
             // The children (in the document, then in the box tree's view, which is
             // walked first).
             var child = node.firstChild(env);
@@ -841,17 +934,25 @@ fn childrenTakeChange(env: *const Environment, node: NodeId, before: *const Node
 
 /// Whether box generation blockifies `node` (CSS Display 3 §2.7): its nearest box
 /// ancestor, through `display: contents` elements, is a flex or grid container.
-fn parentBlockifies(env: *const Environment, nodes: []const NodeComputedValues, node: NodeId) bool {
+fn parentBlockifies(env: *const Environment, s: *const StageData(.box_gen), node: NodeId) bool {
     var parent = env.boxParent(node) orelse return false;
     while (true) {
-        if (parent.value >= nodes.len) return false;
-        const b = nodes[parent.value].box_style orelse return false;
+        const e = s.entryAt(parent.value) orelse return false;
+        const b = s.entries.items[e].box_style orelse return false;
         switch (b.display) {
             .flex, .inline_flex, .webkit_box, .webkit_inline_box, .grid, .inline_grid => return true,
             .contents => parent = env.boxParent(parent) orelse return false,
             else => return false,
         }
     }
+}
+
+/// The committed entry of `node` in the stage's table (null if it has none),
+/// for a reader outside the computer.
+pub fn stageEntry(sc: *const StyleComputer, comptime stage: Stage, node: NodeId) ?*const stage.ComputedValues() {
+    const s = sc.stageConst(stage);
+    const e = s.entryAt(node.value) orelse return null;
+    return &s.entries.items[e];
 }
 
 pub fn getText(sc: *const StyleComputer) []const u8 {
@@ -1009,9 +1110,8 @@ pub fn computedFont(sc: *const StyleComputer, comptime stage: Stage) ComputedVal
 /// in this stage (null if it was not committed).
 pub fn committedValue(sc: *const StyleComputer, comptime stage: Stage, comptime group: groups.Tag, node: NodeId) ?ComputedValues(group) {
     const s = sc.stageConst(stage);
-    const index: usize = @intCast(node.value);
-    if (index >= s.nodes.len) return null;
-    return @field(s.nodes[index], @tagName(group));
+    const value = s.entryAt(node.value) orelse return null;
+    return @field(s.entries.items[value], @tagName(group));
 }
 
 /// The current element's computed value for `group`, if it has been set
@@ -1231,9 +1331,8 @@ fn InheritedValue(comptime group: groups.Tag) type {
 
             const s = sc.stageConst(stage);
             self.value = if (inheritanceParent(sc.env, self.node)) |parent| blk: {
-                const parent_index: u32 = @intCast(parent.value);
-                if (parent_index < s.nodes.len) {
-                    if (@field(s.nodes[parent_index], @tagName(group))) |inherited_value| {
+                if (s.entryAt(parent.value)) |e| {
+                    if (@field(s.entries.items[e], @tagName(group))) |inherited_value| {
                         break :blk inherited_value;
                     }
                 }
@@ -1447,8 +1546,7 @@ fn fontRootFontSizePx(comptime stage: Stage, sc: *const StyleComputer, node: Nod
     // The root's own `rem` refers to the initial font size.
     if (root.value == node.value) return 16.0;
     const s = sc.stageConst(stage);
-    const index: usize = @intCast(root.value);
-    if (index < s.nodes.len) if (s.nodes[index].font) |font| return font.font_size.px_val();
+    if (s.entryAt(root.value)) |e| if (s.entries.items[e].font) |font| return font.font_size.px_val();
     const cascaded_values: *const CascadeStorage = sc.env.cascade_db.getStorage(root) orelse &.{};
     const specified = sc.getSpecifiedValueForElement(stage, .font, root, cascaded_values);
     return computeFont(stage, specified, sc, root).font_size.px_val();
