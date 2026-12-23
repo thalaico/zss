@@ -403,12 +403,12 @@ pub const Database = struct {
         /// `zss.custom_properties.resolve` substitutes and parses them).
         pending: std.ArrayListUnmanaged(PendingValue) = .{},
         /// CSS Logical 1 §4 / Cascade 5 §6.4: the cascaded values of the flow-relative
-        /// groups (`Declarations.isFlowGroup`) as an element whose `direction` is `rtl`
-        /// has them (blocks applied with their `rtl_headers`). Kept only from the first
-        /// block that declares a logical property (`rtl_active`; until then both are
-        /// the same: started as a copy). `StyleComputer` takes them for an `rtl`
-        /// element.
-        rtl_map: Map = .{},
+        /// groups (`Declarations.isFlowGroup`) as an element whose `direction` is
+        /// `rtl` has them (blocks applied with their `rtl_headers`). Allocated only
+        /// from the first block that declares a logical property (`startRtl`; until
+        /// then both are the same). Most elements never declare one, and a full
+        /// Map is 272 bytes of the 640 a Storage costs.
+        rtl_map: ?*Map = null,
         rtl_active: bool = false,
         /// `pending` as the `rtl` cascade has it (the fields it won in `rtl_map`;
         /// those of a logical property mirrored, `rtlField`).
@@ -637,6 +637,10 @@ pub const Database = struct {
         /// of the pending declarations cascaded so far.
         fn startRtl(storage: *Storage, db: *Database, allocator: Allocator) !void {
             storage.rtl_active = true;
+            if (storage.rtl_map == null) {
+                storage.rtl_map = try Database.Pool.alloc(db, allocator, Map);
+                storage.rtl_map.?.* = .{};
+            }
             inline for (comptime std.enums.values(groups.Tag)) |group| {
                 if (comptime !zss.Declarations.isFlowGroup(group)) continue;
                 if (storage.getPtr(group)) |from| (try storage.rtlGroupValues(db, allocator, group)).* = from.*;
@@ -647,8 +651,13 @@ pub const Database = struct {
         /// The `rtl` cascaded values of flow-relative `group`, created (all undeclared)
         /// if absent.
         pub fn rtlGroupValues(storage: *Storage, db: *Database, allocator: Allocator, comptime group: groups.Tag) !*group.CascadedValues() {
-            const needs_init = !storage.rtl_map.contains(group);
-            const map_value = if (needs_init) storage.rtl_map.putUninitialized(group) else storage.rtl_map.getPtrAssertContains(group);
+            if (storage.rtl_map == null) {
+                storage.rtl_map = try Database.Pool.alloc(db, allocator, Map);
+                storage.rtl_map.?.* = .{};
+            }
+            const map = storage.rtl_map.?;
+            const needs_init = !map.contains(group);
+            const map_value = if (needs_init) map.putUninitialized(group) else map.getPtrAssertContains(group);
             const CascadedValues = group.CascadedValues();
             switch (comptime canFitWithinUsize(CascadedValues)) {
                 true => {
@@ -669,7 +678,8 @@ pub const Database = struct {
 
         /// The `rtl` cascaded values of flow-relative `group` (`rtl_map`), or null.
         pub fn getPtrRtl(storage: *const Storage, comptime group: groups.Tag) ?*const group.CascadedValues() {
-            const map_value_ptr = storage.rtl_map.getPtrConst(group) orelse return null;
+            const map = storage.rtl_map orelse return null;
+            const map_value_ptr = map.getPtrConst(group) orelse return null;
             const CascadedValues = group.CascadedValues();
             return switch (comptime canFitWithinUsize(CascadedValues)) {
                 true => @ptrCast(map_value_ptr),
@@ -782,7 +792,7 @@ pub const Database = struct {
         /// replaces), emptying the maps: the caller then applies the new
         /// declaration blocks.
         pub fn releaseGroups(storage: *Storage, db: *Database, allocator: Allocator) !void {
-            inline for (.{ &storage.group_map, &storage.rtl_map }) |map| {
+            inline for (.{&storage.group_map}) |map| {
                 inline for (comptime std.enums.values(groups.Tag)) |tag| {
                     if (map.getPtr(tag)) |value| {
                         const CascadedValues = tag.CascadedValues();
@@ -792,6 +802,19 @@ pub const Database = struct {
                     }
                 }
                 map.* = .{};
+            }
+            if (storage.rtl_map) |map| {
+                inline for (comptime std.enums.values(groups.Tag)) |tag| {
+                    if (map.getPtr(tag)) |value| {
+                        const CascadedValues = tag.CascadedValues();
+                        if (comptime !canFitWithinUsize(CascadedValues)) {
+                            try Database.Pool.free(db, allocator, @as(*CascadedValues, @ptrFromInt(value.*)));
+                        }
+                    }
+                }
+                map.* = .{};
+                try Database.Pool.free(db, allocator, map);
+                storage.rtl_map = null;
             }
             storage.rtl_active = false;
         }
@@ -833,7 +856,8 @@ pub const Database = struct {
         pub fn reset(storage: *Storage) void {
             storage.pending = .{};
             storage.rtl_pending = .{};
-            storage.rtl_map = .{};
+            // Its block: `releaseGroups` before this (returns it to the pool).
+            storage.rtl_map = null;
             storage.rtl_active = false;
             storage.computed_custom = null;
             storage.custom_properties.clearRetainingCapacity();
@@ -2361,7 +2385,7 @@ pub const Change = struct {
             var self: Previous = .{
                 .group_map = storage.group_map,
                 .all = storage.all,
-                .rtl_map = storage.rtl_map,
+                .rtl_map = if (storage.rtl_map) |m| m.* else .{},
                 .rtl_active = storage.rtl_active,
                 .computed_custom = storage.computed_custom,
             };
@@ -2827,7 +2851,7 @@ fn declaresInherit(env: *const Environment, node: Environment.NodeId, tags: Grou
         if (tags.contains(tag)) {
             if (groupDeclaresInherit(tag, storage.group_map)) return true;
             // (An `rtl` element's flow-relative groups as it has them.)
-            if (comptime zss.Declarations.isFlowGroup(tag)) if (storage.rtl_active and groupDeclaresInherit(tag, storage.rtl_map)) return true;
+            if (comptime zss.Declarations.isFlowGroup(tag)) if (storage.rtl_active and storage.rtl_map != null and groupDeclaresInherit(tag, storage.rtl_map.?.*)) return true;
         }
     }
     return false;
@@ -2860,7 +2884,7 @@ fn sameGroup(comptime tag: zss.values.groups.Tag, previous: *const Change.Previo
     if (comptime !zss.Declarations.isFlowGroup(tag)) return true;
     if (!previous.rtl_active and !storage.rtl_active) return true;
     const before = if (previous.rtl_active) previous.rtl_map else previous.group_map;
-    const after = if (storage.rtl_active) storage.rtl_map else storage.group_map;
+    const after = if (storage.rtl_active) (if (storage.rtl_map) |m| m.* else Database.Storage.Map{}) else storage.group_map;
     return groupEql(tag, before, after);
 }
 
